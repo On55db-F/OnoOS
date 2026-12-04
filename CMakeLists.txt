@@ -86,6 +86,7 @@ configure_file(include/onoos/version.h.in ${CMAKE_BINARY_DIR}/include/onoos/vers
 
 add_subdirectory(boot)
 add_subdirectory(kernel)
+add_subdirectory(drivers)
 add_subdirectory(dll)
 add_subdirectory(programs)
 

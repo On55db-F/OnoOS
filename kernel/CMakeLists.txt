@@ -43,3 +43,15 @@ target_link_options(onokrnl PRIVATE
     -Wl,/base:0xFFFFF80000000000
     -Wl,/dynamicbase:no
 )
+
+# I/O system: ACPI tables, PCI, I/O manager. Built-in drivers are added by
+# drivers/CMakeLists.txt.
+target_sources(onokrnl PRIVATE
+    hal/acpi.c
+    hal/pci.c
+    io/iomgr.c
+    io/partition.c
+    io/file.c
+    io/console.c
+    io/ioinit.c
+)

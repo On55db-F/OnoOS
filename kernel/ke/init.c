@@ -8,6 +8,7 @@
 #include <onoos/mm.h>
 #include <onoos/amd64.h>
 #include <onoos/version.h>
+#include <onoos/io.h>
 
 
 static void PrintBanner(void)
@@ -222,6 +223,9 @@ static void KiPhase1Initialize(LOADER_BLOCK *Lb)
 {
     RunSelfTests();
 
+    // ACPI, PCI, storage, file systems, keyboard.
+    IoInitSystem(Lb);
+
     uint64_t InUse, Reserved, Count;
     ExGetPoolStatistics(&InUse, &Reserved, &Count);
     KdPrint("\nMemory: %llu MiB free of %llu MiB usable, pool %llu KiB reserved\n",
@@ -231,6 +235,7 @@ static void KiPhase1Initialize(LOADER_BLOCK *Lb)
     VidSetColor(VID_COLOR_OK, VID_COLOR_BG);
     KdPrint("\nOnoOS: boot complete\n");
     VidSetColor(VID_COLOR_TEXT, VID_COLOR_BG);
+    IoStartConsoleEcho();   // keyboard echo test in its own thread, if a keyboard exists
     KdPrint("Nothing more to run yet: the system is idle. You can turn off the VM.\n");
     KeTerminateThread(STATUS_SUCCESS);
 }
