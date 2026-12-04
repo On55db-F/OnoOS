@@ -12,11 +12,12 @@
 #include <stddef.h>
 
 // UEFI on x86-64 uses the Microsoft x64 calling convention, which is also the
-// default for our x86_64-unknown-windows target.
+// default for our x86_64-unknown-windows target. (The IA32 notice stub,
+// built for i686-unknown-windows, uses cdecl, the UEFI IA32 convention.)
 #define EFIAPI
 
-typedef uint64_t UINTN;
-typedef uint64_t EFI_STATUS;
+typedef uintptr_t UINTN;
+typedef UINTN EFI_STATUS;
 typedef void    *EFI_HANDLE;
 typedef void    *EFI_EVENT;
 typedef uint16_t CHAR16;
@@ -24,7 +25,7 @@ typedef uint8_t  BOOLEAN;
 typedef uint64_t EFI_PHYSICAL_ADDRESS;
 typedef uint64_t EFI_VIRTUAL_ADDRESS;
 
-#define EFI_ERROR_BIT        0x8000000000000000ULL
+#define EFI_ERROR_BIT        ((UINTN)1 << (sizeof(UINTN) * 8 - 1))
 #define EFI_ERROR(s)         (((EFI_STATUS)(s)) & EFI_ERROR_BIT)
 #define EFI_SUCCESS          0ULL
 #define EFI_LOAD_ERROR       (EFI_ERROR_BIT | 1)

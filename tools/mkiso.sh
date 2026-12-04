@@ -6,7 +6,7 @@
 #
 # Layout:
 #   ISO 9660 + Joliet, El Torito UEFI boot entry -> efiboot.img (FAT ESP)
-#   efiboot.img:  EFI/BOOT/BOOTX64.EFI, ONOOS/SYSTEM/ONOKRNL.EXE, WARNING.txt
+#   efiboot.img:  EFI/BOOT/BOOTX64.EFI, EFI/BOOT/BOOTIA32.EFI (notice only), ONOOS/SYSTEM/ONOKRNL.EXE, WARNING.txt
 #   ISO root:     WARNING.txt, efiboot.img
 # The image is also a hybrid GPT disk, so it can be attached as a disk.
 #
@@ -16,15 +16,16 @@
 set -euo pipefail
 
 usage() {
-    echo "usage: $0 --loader BOOTX64.EFI --kernel ONOKRNL.EXE --warning WARNING.txt" \
+    echo "usage: $0 --loader BOOTX64.EFI [--ia32-notice BOOTIA32.EFI] --kernel ONOKRNL.EXE --warning WARNING.txt" \
          "--version X.Y.Z --work DIR --output FILE.iso" >&2
     exit 2
 }
 
-LOADER= KERNEL= WARNING= VERSION= WORK= OUTPUT=
+LOADER= IA32= KERNEL= WARNING= VERSION= WORK= OUTPUT=
 while [ $# -gt 0 ]; do
     case "$1" in
         --loader)  LOADER=$2; shift 2 ;;
+        --ia32-notice) IA32=$2; shift 2 ;;
         --kernel)  KERNEL=$2; shift 2 ;;
         --warning) WARNING=$2; shift 2 ;;
         --version) VERSION=$2; shift 2 ;;
@@ -49,7 +50,7 @@ mkdir -p "$WORK/root"
 ESP="$WORK/root/efiboot.img"
 
 # FAT ESP image: size = payload + 1 MiB of slack, at least 4 MiB.
-payload_kib=$(( ( $(stat -c %s "$LOADER") + $(stat -c %s "$KERNEL") + $(stat -c %s "$WARNING") ) / 1024 ))
+payload_kib=$(( ( $(stat -c %s "$LOADER") + ${IA32:+$(stat -c %s "$IA32") +} $(stat -c %s "$KERNEL") + $(stat -c %s "$WARNING") ) / 1024 ))
 esp_kib=$(( payload_kib + 1024 ))
 [ "$esp_kib" -lt 4096 ] && esp_kib=4096
 
@@ -57,6 +58,9 @@ truncate -s "${esp_kib}K" "$ESP"
 mkfs.fat -F 12 -n "ONOOS_ESP" -i 4F4E4F4F --invariant "$ESP" >/dev/null
 mmd   -i "$ESP" ::/EFI ::/EFI/BOOT ::/ONOOS ::/ONOOS/SYSTEM
 mcopy -i "$ESP" -m "$LOADER"  ::/EFI/BOOT/BOOTX64.EFI
+if [ -n "$IA32" ]; then
+    mcopy -i "$ESP" -m "$IA32" ::/EFI/BOOT/BOOTIA32.EFI
+fi
 mcopy -i "$ESP" -m "$KERNEL"  ::/ONOOS/SYSTEM/ONOKRNL.EXE
 mcopy -i "$ESP" -m "$WARNING" ::/WARNING.TXT
 

@@ -14,3 +14,15 @@ target_link_options(osloader PRIVATE
     -Wl,/subsystem:efi_application
     -Wl,/entry:OnoLoaderMain
 )
+
+# 32-bit UEFI notice (\EFI\BOOT\BOOTIA32.EFI). Not an IA32 port of OnoOS:
+# it only tells users of a 32-bit VM to switch to a 64-bit one.
+add_executable(ia32notice uefi/ia32stub.c)
+set_target_properties(ia32notice PROPERTIES OUTPUT_NAME "BOOTIA32" SUFFIX ".EFI")
+target_compile_options(ia32notice PRIVATE ${ONOOS_FREESTANDING_FLAGS} -fshort-wchar --target=i686-unknown-windows)
+target_link_options(ia32notice PRIVATE
+    ${ONOOS_LINK_FLAGS}
+    --target=i686-unknown-windows
+    -Wl,/subsystem:efi_application
+    -Wl,/entry:OnoIa32Notice
+)
