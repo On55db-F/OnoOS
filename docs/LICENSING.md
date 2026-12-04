@@ -76,7 +76,7 @@ You may add your own `SPDX-FileCopyrightText` line with your name. Files that ca
 ## 5. Applications and drivers
 
 - **Applications** that run on OnoOS (Windows executables) are separate works. Running them on OnoOS, or linking them against the LGPL DLLs, does not put them under an OnoOS licence.
-- **Third-party drivers** are a harder case, because they run inside a GPL kernel. Depending on the driver's licence and how tightly it is tied to the kernel, a proprietary driver (for example a GPU vendor's Windows driver) can raise GPL compliance questions. **Open point:** add an explicit exception to the kernel licence for drivers that use only the documented Windows driver interfaces (similar in spirit to the Linux kernel's system-call note). This must be decided before the first outside contribution to `kernel/` or `drivers/`, because adding an exception later needs every contributor's agreement.
+- **Third-party drivers** are a harder case, because they run inside a GPL kernel. Depending on the driver's licence and how tightly it is tied to the kernel, a proprietary driver (for example a GPU vendor's Windows driver) can raise GPL compliance questions. **Recommendation (2026-12-04, waiting for the maintainer's sign-off on the wording):** add an explicit exception to the kernel licence for drivers that use only the documented Windows driver interfaces (WDM, KMDF, NDIS, WDDM…), similar in spirit to the Linux kernel's system-call note. It is needed to load vendor Windows drivers (GPU, Wi-Fi), which is a core goal. It must be added before the first outside contribution to `kernel/` or `drivers/`, because adding an exception later needs every contributor's agreement. Until it is approved, only the maintainer contributes to `kernel/` and `drivers/`.
 
 ## 6. Third-party material
 
@@ -91,7 +91,11 @@ Third-party code, data, fonts, images or sounds may only enter the repository if
 | --- | --- | --- | --- | --- |
 | *(none)* | | | | |
 
-**Wine DLLs.** Wine is LGPL-2.1-or-later, so its code is licence-compatible with `dll/`. Reusing it would still be an **exception to the clean-room rule** (OnoOS is written from scratch, see [CONTRIBUTING.md](../CONTRIBUTING.md#clean-room-and-provenance-policy)). It needs the maintainer's explicit approval for each component, and an entry in the table above.
+**Policy (recommendation, 2026-12-04):** no third-party code by default. A component is considered only if it is large, well isolated, would take years to rewrite, and has a compatible licence. Candidates to evaluate when their phase starts: DXVK and VKD3D-Proton (graphics translation, Phase 5) and an ACPI interpreter such as ACPICA or uACPI (Phase 6). Each one still needs approval and a row in the table above.
+
+**Wine DLLs.** Wine is LGPL-2.1-or-later, so its code is licence-compatible with `dll/`. Reusing it would still be an **exception to the clean-room rule** (OnoOS is written from scratch, see [CONTRIBUTING.md](../CONTRIBUTING.md#clean-room-and-provenance-policy)). **Recommendation: not imported**; Wine stays a reference for documentation and behaviour only.
+
+**Windows API headers.** OnoOS writes its own headers in `include/`. Microsoft SDK/WDK headers are never redistributed, and MinGW-w64 headers are not imported. Host toolchains (LLVM, CMake, Ninja, `xorriso`, `mtools`, QEMU, OVMF) are build tools used from outside the repository, not part of OnoOS.
 
 **Never allowed**, whatever the licence claims: Microsoft proprietary or leaked source code, trade secrets, redistributed Microsoft SDK/WDK headers or binaries, any GPL code in `dll/` or `include/`, and anywhere in the repository any code under a licence that is not compatible with GPL-2.0-or-later and LGPL-2.1-or-later (for example GPL-3.0-only, AGPL-3.0 or Apache-2.0, which would force the kernel onto GPL-3.0 only).
 

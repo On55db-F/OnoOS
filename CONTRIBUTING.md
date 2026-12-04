@@ -24,6 +24,8 @@ Only the maintainer merges into `test` and `main` and publishes releases.
 - Keep pull requests small and focused on one change.
 - Describe what changed and why, and how it was tested.
 - Code, comments, commit messages, and documentation are written in **English**.
+- OnoOS targets **x86-64 only**. Do not add 32-bit code paths, 32-bit builds or legacy BIOS support; 32-bit applications will come later through a WoW64-like layer (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#target-platform)).
+- Code is C17 (plus minimal assembly) built with LLVM/Clang and `lld-link`; see [docs/BUILDING.md](docs/BUILDING.md).
 
 ## Commit messages
 

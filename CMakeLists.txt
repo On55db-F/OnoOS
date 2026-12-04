@@ -1,0 +1,96 @@
+# SPDX-FileCopyrightText: 2026 OnoOS contributors
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+cmake_minimum_required(VERSION 3.20)
+
+if(NOT CMAKE_TOOLCHAIN_FILE)
+    set(CMAKE_TOOLCHAIN_FILE "${CMAKE_CURRENT_SOURCE_DIR}/cmake/toolchain-x86_64-onoos.cmake"
+        CACHE FILEPATH "OnoOS cross toolchain")
+endif()
+
+project(OnoOS VERSION 0.1.0 LANGUAGES C ASM)
+
+# LLVM version used by CI and tools/docker (see cmake/toolchain-x86_64-onoos.cmake).
+set(ONOOS_PINNED_LLVM_MAJOR 18)
+string(REGEX MATCH "^[0-9]+" _onoos_llvm_major "${CMAKE_C_COMPILER_VERSION}")
+if(NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")
+    message(FATAL_ERROR "OnoOS must be built with Clang (found ${CMAKE_C_COMPILER_ID})")
+elseif(NOT _onoos_llvm_major EQUAL ONOOS_PINNED_LLVM_MAJOR)
+    message(WARNING "OnoOS is tested with LLVM ${ONOOS_PINNED_LLVM_MAJOR}; found Clang ${CMAKE_C_COMPILER_VERSION}")
+endif()
+
+set(CMAKE_C_STANDARD 17)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS ON)
+
+set(ONOOS_ISO_NAME "onoos-${PROJECT_VERSION}-x86_64-vm-test-only.iso")
+
+# Flags shared by every freestanding image (loader and kernel).
+set(ONOOS_FREESTANDING_FLAGS
+    -ffreestanding
+    -nostdlibinc
+    -fno-builtin
+    -fno-stack-protector
+    -fno-strict-aliasing
+    -fno-asynchronous-unwind-tables
+    -mno-stack-arg-probe
+    -mno-red-zone
+    -mgeneral-regs-only
+    -Wall -Wextra -Werror=implicit-function-declaration
+    -Wno-unused-parameter
+)
+
+# CMake does not forward CMAKE_<LANG>_COMPILER_TARGET for a Generic system; be explicit.
+add_compile_options(--target=x86_64-unknown-windows)
+
+# lld-link flags shared by every image.
+set(ONOOS_LINK_FLAGS
+    --target=x86_64-unknown-windows
+    -nostdlib
+    -fuse-ld=lld
+    -Wl,/nodefaultlib
+    -Wl,/Brepro
+    -Wl,/debug:none
+)
+
+include_directories(
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_BINARY_DIR}/include
+)
+
+configure_file(include/onoos/version.h.in ${CMAKE_BINARY_DIR}/include/onoos/version.h @ONLY)
+
+add_subdirectory(boot)
+add_subdirectory(kernel)
+
+# ---------------------------------------------------------------------------
+# Bootable ISO (VM / test only) and QEMU helpers.
+# ---------------------------------------------------------------------------
+set(ONOOS_ISO ${CMAKE_BINARY_DIR}/${ONOOS_ISO_NAME})
+
+add_custom_command(
+    OUTPUT ${ONOOS_ISO}
+    COMMAND ${CMAKE_SOURCE_DIR}/tools/mkiso.sh
+            --loader $<TARGET_FILE:osloader>
+            --kernel $<TARGET_FILE:onokrnl>
+            --warning ${CMAKE_SOURCE_DIR}/tools/iso/WARNING.txt
+            --version ${PROJECT_VERSION}
+            --work ${CMAKE_BINARY_DIR}/iso
+            --output ${ONOOS_ISO}
+    DEPENDS osloader onokrnl
+            ${CMAKE_SOURCE_DIR}/tools/mkiso.sh
+            ${CMAKE_SOURCE_DIR}/tools/iso/WARNING.txt
+    COMMENT "Building ${ONOOS_ISO_NAME}"
+    VERBATIM)
+
+add_custom_target(iso ALL DEPENDS ${ONOOS_ISO})
+
+add_custom_target(run
+    COMMAND ${CMAKE_SOURCE_DIR}/tools/run-qemu.sh ${ONOOS_ISO}
+    DEPENDS iso
+    USES_TERMINAL)
+
+add_custom_target(smoke-test
+    COMMAND ${CMAKE_SOURCE_DIR}/tools/smoke-test.sh ${ONOOS_ISO}
+    DEPENDS iso
+    USES_TERMINAL)

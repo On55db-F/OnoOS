@@ -1,0 +1,434 @@
+// SPDX-FileCopyrightText: 2026 OnoOS contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// OnoOS UEFI boot loader (x86-64).
+//
+// 1. Reads \ONOOS\SYSTEM\ONOKRNL.EXE (a PE32+ image) from the volume the
+//    loader itself was started from, and places it in physical memory.
+// 2. Collects the GOP framebuffer, the ACPI RSDP and the command line.
+// 3. Builds long-mode page tables: identity map + direct map of physical
+//    memory (2 MiB pages) and the kernel image at its preferred base.
+// 4. Exits boot services, switches to the new page tables and jumps to the
+//    kernel entry point with RCX = physical address of the LOADER_BLOCK.
+
+#include "efi.h"
+#include <onoos/loaderblock.h>
+#include <onoos/pe.h>
+#include <onoos/version.h>
+
+void *memset(void *Dest, int Value, size_t Count);
+void *memcpy(void *Dest, const void *Src, size_t Count);
+
+#define PAGE_SIZE 4096ULL
+#define PAGES(bytes) (((bytes) + PAGE_SIZE - 1) / PAGE_SIZE)
+
+#define PTE_PRESENT  0x001ULL
+#define PTE_WRITE    0x002ULL
+#define PTE_LARGE    0x080ULL
+#define PTE_ADDR     0x000FFFFFFFFFF000ULL
+
+#define GIB (1ULL << 30)
+
+static const CHAR16 KernelPath[] = L"\\ONOOS\\SYSTEM\\ONOKRNL.EXE";
+
+static EFI_SYSTEM_TABLE  *gST;
+static EFI_BOOT_SERVICES *gBS;
+static EFI_HANDLE         gImage;
+
+// --- Console helpers --------------------------------------------------------
+
+static void Print(const CHAR16 *Text)
+{
+    gST->ConOut->OutputString(gST->ConOut, Text);
+}
+
+static void PrintHex(uint64_t Value)
+{
+    CHAR16 Buffer[19];
+    Buffer[0] = L'0';
+    Buffer[1] = L'x';
+    for (int i = 0; i < 16; i++) {
+        unsigned Nibble = (Value >> ((15 - i) * 4)) & 0xF;
+        Buffer[2 + i] = (CHAR16)(Nibble < 10 ? L'0' + Nibble : L'A' + Nibble - 10);
+    }
+    Buffer[18] = 0;
+    Print(Buffer);
+}
+
+static EFI_STATUS Fail(const CHAR16 *What, EFI_STATUS Status)
+{
+    gST->ConOut->SetAttribute(gST->ConOut, EFI_TEXT_ATTR(EFI_YELLOW, EFI_BLACK));
+    Print(L"\r\nOnoOS loader error: ");
+    Print(What);
+    Print(L" (status ");
+    PrintHex(Status);
+    Print(L")\r\nThe system cannot start. Returning to the firmware in 30 seconds.\r\n");
+    gBS->Stall(30ULL * 1000 * 1000);
+    return Status;
+}
+
+static int GuidEqual(const EFI_GUID *A, const EFI_GUID *B)
+{
+    const uint8_t *X = (const uint8_t *)A, *Y = (const uint8_t *)B;
+    for (size_t i = 0; i < sizeof(EFI_GUID); i++)
+        if (X[i] != Y[i])
+            return 0;
+    return 1;
+}
+
+// --- Memory helpers ---------------------------------------------------------
+
+static void *AllocPages(UINTN Count, EFI_MEMORY_TYPE Type)
+{
+    EFI_PHYSICAL_ADDRESS Address = 0;
+    if (EFI_ERROR(gBS->AllocatePages(AllocateAnyPages, Type, Count, &Address)))
+        return NULL;
+    memset((void *)Address, 0, Count * PAGE_SIZE);
+    return (void *)Address;
+}
+
+static uint64_t *AllocTable(void)
+{
+    return AllocPages(1, EfiLoaderData);
+}
+
+// Returns the next-level table for Table[Index], creating it if needed.
+static uint64_t *NextTable(uint64_t *Table, unsigned Index)
+{
+    if (!(Table[Index] & PTE_PRESENT)) {
+        uint64_t *New = AllocTable();
+        if (!New)
+            return NULL;
+        Table[Index] = (uint64_t)New | PTE_PRESENT | PTE_WRITE;
+    }
+    return (uint64_t *)(Table[Index] & PTE_ADDR);
+}
+
+static int MapPage4K(uint64_t *Pml4, uint64_t Va, uint64_t Pa)
+{
+    uint64_t *Pdpt = NextTable(Pml4, (Va >> 39) & 511);
+    if (!Pdpt) return 0;
+    uint64_t *Pd = NextTable(Pdpt, (Va >> 30) & 511);
+    if (!Pd) return 0;
+    uint64_t *Pt = NextTable(Pd, (Va >> 21) & 511);
+    if (!Pt) return 0;
+    Pt[(Va >> 12) & 511] = (Pa & PTE_ADDR) | PTE_PRESENT | PTE_WRITE;
+    return 1;
+}
+
+// Maps [0, Top) twice with 2 MiB pages: identity (PML4 slots 0..) and the
+// direct map (PML4 slots 256..). Both use the same PDPT pages. The kernel
+// replaces these tables with its own (with NX) early in its startup.
+static int MapPhysical(uint64_t *Pml4, uint64_t Top)
+{
+    for (uint64_t Gib = 0; Gib < Top / GIB; Gib++) {
+        unsigned Slot = (unsigned)(Gib / 512);
+        uint64_t *Pdpt = NextTable(Pml4, Slot);
+        if (!Pdpt)
+            return 0;
+        Pml4[256 + Slot] = Pml4[Slot];
+        uint64_t *Pd = NextTable(Pdpt, Gib % 512);
+        if (!Pd)
+            return 0;
+        for (unsigned i = 0; i < 512; i++)
+            Pd[i] = (Gib * GIB + (uint64_t)i * (2ULL << 20)) | PTE_PRESENT | PTE_WRITE | PTE_LARGE;
+    }
+    return 1;
+}
+
+// --- Kernel image -----------------------------------------------------------
+
+static EFI_STATUS ReadKernelFile(void **Buffer, UINTN *Size)
+{
+    EFI_GUID LoadedImageGuid = EFI_LOADED_IMAGE_PROTOCOL_GUID;
+    EFI_GUID FsGuid = EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID;
+    EFI_LOADED_IMAGE_PROTOCOL *Loaded;
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs;
+    EFI_FILE_PROTOCOL *Root, *File;
+    EFI_STATUS Status;
+
+    Status = gBS->HandleProtocol(gImage, &LoadedImageGuid, (void **)&Loaded);
+    if (EFI_ERROR(Status)) return Status;
+    Status = gBS->HandleProtocol(Loaded->DeviceHandle, &FsGuid, (void **)&Fs);
+    if (EFI_ERROR(Status)) return Status;
+    Status = Fs->OpenVolume(Fs, &Root);
+    if (EFI_ERROR(Status)) return Status;
+    Status = Root->Open(Root, &File, KernelPath, EFI_FILE_MODE_READ, 0);
+    if (EFI_ERROR(Status)) return Status;
+
+    // Seeking to the maximum position moves to the end of the file (UEFI spec,
+    // EFI_FILE_PROTOCOL.SetPosition), which gives the file size.
+    uint64_t End = 0;
+    File->SetPosition(File, 0xFFFFFFFFFFFFFFFFULL);
+    File->GetPosition(File, &End);
+    File->SetPosition(File, 0);
+
+    Status = gBS->AllocatePool(EfiLoaderData, End, Buffer);
+    if (EFI_ERROR(Status)) return Status;
+    *Size = End;
+    Status = File->Read(File, Size, *Buffer);
+    File->Close(File);
+    Root->Close(Root);
+    if (!EFI_ERROR(Status) && *Size != End)
+        Status = EFI_LOAD_ERROR;
+    return Status;
+}
+
+typedef struct {
+    uint64_t PhysicalBase;
+    uint64_t VirtualBase;
+    uint64_t ImageSize;
+    uint64_t Entry;
+} KERNEL_IMAGE;
+
+static EFI_STATUS LoadKernelImage(const uint8_t *File, UINTN FileSize, KERNEL_IMAGE *Out)
+{
+    const PE_DOS_HEADER *Dos = (const PE_DOS_HEADER *)File;
+    if (FileSize < sizeof(*Dos) || Dos->Magic != PE_DOS_SIGNATURE)
+        return EFI_LOAD_ERROR;
+    if ((UINTN)Dos->PeHeaderOffset + sizeof(PE_NT_HEADERS64) > FileSize)
+        return EFI_LOAD_ERROR;
+
+    PE_NT_HEADERS64 *Nt = (PE_NT_HEADERS64 *)(File + Dos->PeHeaderOffset);
+    if (Nt->Signature != PE_NT_SIGNATURE ||
+        Nt->FileHeader.Machine != PE_MACHINE_AMD64 ||
+        Nt->OptionalHeader.Magic != PE_OPT_MAGIC_PE32PLUS)
+        return EFI_UNSUPPORTED;
+
+    uint64_t Base = Nt->OptionalHeader.ImageBase;
+    uint64_t Size = PAGES(Nt->OptionalHeader.SizeOfImage) * PAGE_SIZE;
+    if ((Base & (PAGE_SIZE - 1)) || Base < 0xFFFF800000000000ULL)
+        return EFI_UNSUPPORTED;   // the kernel must live in the upper half
+
+    uint8_t *Image = AllocPages(PAGES(Size), EfiLoaderCode);
+    if (!Image)
+        return EFI_OUT_OF_RESOURCES;
+
+    memcpy(Image, File, Nt->OptionalHeader.SizeOfHeaders);
+
+    PE_SECTION_HEADER *Sec = PeFirstSection(Nt);
+    for (unsigned i = 0; i < Nt->FileHeader.NumberOfSections; i++, Sec++) {
+        if (Sec->VirtualAddress + (uint64_t)Sec->VirtualSize > Size)
+            return EFI_LOAD_ERROR;
+        uint32_t Raw = Sec->SizeOfRawData < Sec->VirtualSize ? Sec->SizeOfRawData : Sec->VirtualSize;
+        if (Raw) {
+            if ((uint64_t)Sec->PointerToRawData + Raw > FileSize)
+                return EFI_LOAD_ERROR;
+            memcpy(Image + Sec->VirtualAddress, File + Sec->PointerToRawData, Raw);
+        }
+        // The rest of the section (e.g. .bss) is already zero.
+    }
+
+    // The image is mapped at its preferred base, so base relocations are not
+    // applied. They are kept in the image for a future relocatable layout.
+    Out->PhysicalBase = (uint64_t)Image;
+    Out->VirtualBase = Base;
+    Out->ImageSize = Size;
+    Out->Entry = Base + Nt->OptionalHeader.AddressOfEntryPoint;
+    return EFI_SUCCESS;
+}
+
+// --- Platform information ---------------------------------------------------
+
+static void GetFramebuffer(LB_FRAMEBUFFER *Fb)
+{
+    EFI_GUID GopGuid = EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID;
+    EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop = NULL;
+
+    Fb->PixelFormat = LbPixelNone;
+    if (EFI_ERROR(gBS->LocateProtocol(&GopGuid, NULL, (void **)&Gop)) || !Gop || !Gop->Mode)
+        return;
+
+    EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *Info = Gop->Mode->Info;
+    if (Info->PixelFormat == PixelRedGreenBlueReserved8BitPerColor)
+        Fb->PixelFormat = LbPixelRgbx;
+    else if (Info->PixelFormat == PixelBlueGreenRedReserved8BitPerColor)
+        Fb->PixelFormat = LbPixelBgrx;
+    else
+        return;   // bit-mask and BLT-only modes are not supported yet
+
+    Fb->Base = Gop->Mode->FrameBufferBase;
+    Fb->Size = Gop->Mode->FrameBufferSize;
+    Fb->Width = Info->HorizontalResolution;
+    Fb->Height = Info->VerticalResolution;
+    Fb->PixelsPerScanLine = Info->PixelsPerScanLine;
+}
+
+static void GetAcpiRsdp(LOADER_BLOCK *Lb)
+{
+    EFI_GUID Acpi20 = EFI_ACPI_20_TABLE_GUID;
+    EFI_GUID Acpi10 = EFI_ACPI_10_TABLE_GUID;
+
+    for (UINTN i = 0; i < gST->NumberOfTableEntries; i++) {
+        EFI_CONFIGURATION_TABLE *T = &gST->ConfigurationTable[i];
+        if (GuidEqual(&T->VendorGuid, &Acpi20)) {
+            Lb->AcpiRsdp = (uint64_t)T->VendorTable;
+            Lb->AcpiRevision = 2;
+            return;
+        }
+        if (GuidEqual(&T->VendorGuid, &Acpi10) && !Lb->AcpiRsdp) {
+            Lb->AcpiRsdp = (uint64_t)T->VendorTable;
+            Lb->AcpiRevision = 1;
+        }
+    }
+}
+
+static void GetCommandLine(LOADER_BLOCK *Lb)
+{
+    EFI_GUID LoadedImageGuid = EFI_LOADED_IMAGE_PROTOCOL_GUID;
+    EFI_LOADED_IMAGE_PROTOCOL *Loaded;
+
+    Lb->CommandLine[0] = 0;
+    if (EFI_ERROR(gBS->HandleProtocol(gImage, &LoadedImageGuid, (void **)&Loaded)) ||
+        !Loaded->LoadOptions)
+        return;
+
+    const CHAR16 *Src = Loaded->LoadOptions;
+    UINTN Count = Loaded->LoadOptionsSize / sizeof(CHAR16);
+    UINTN j = 0;
+    for (UINTN i = 0; i < Count && Src[i] && j < sizeof(Lb->CommandLine) - 1; i++)
+        Lb->CommandLine[j++] = (Src[i] >= 0x20 && Src[i] < 0x7F) ? (char)Src[i] : '?';
+    Lb->CommandLine[j] = 0;
+}
+
+// Highest physical address the direct map must cover: all RAM-like regions,
+// the framebuffer, and at least the first 4 GiB (low MMIO such as the local
+// APIC and IOAPIC). High MMIO holes reported as reserved are left out.
+static uint64_t PhysicalTop(const uint8_t *Map, UINTN MapSize, UINTN DescSize, const LB_FRAMEBUFFER *Fb)
+{
+    uint64_t Top = 4 * GIB;
+    for (UINTN Off = 0; Off + DescSize <= MapSize; Off += DescSize) {
+        const EFI_MEMORY_DESCRIPTOR *D = (const EFI_MEMORY_DESCRIPTOR *)(Map + Off);
+        switch (D->Type) {
+        case EfiLoaderCode: case EfiLoaderData:
+        case EfiBootServicesCode: case EfiBootServicesData:
+        case EfiRuntimeServicesCode: case EfiRuntimeServicesData:
+        case EfiConventionalMemory: case EfiACPIReclaimMemory:
+        case EfiACPIMemoryNVS: case EfiPersistentMemory: {
+            uint64_t End = D->PhysicalStart + D->NumberOfPages * PAGE_SIZE;
+            if (End > Top) Top = End;
+            break;
+        }
+        default:
+            break;
+        }
+    }
+    if (Fb->Base && Fb->Base + Fb->Size > Top)
+        Top = Fb->Base + Fb->Size;
+    return (Top + GIB - 1) & ~(GIB - 1);
+}
+
+// --- Entry point ------------------------------------------------------------
+
+EFI_STATUS EFIAPI OnoLoaderMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
+{
+    EFI_STATUS Status;
+
+    gST = SystemTable;
+    gBS = SystemTable->BootServices;
+    gImage = ImageHandle;
+
+    gBS->SetWatchdogTimer(0, 0, 0, NULL);
+
+    gST->ConOut->ClearScreen(gST->ConOut);
+    gST->ConOut->SetAttribute(gST->ConOut, EFI_TEXT_ATTR(EFI_WHITE, EFI_BLACK));
+    Print(L"OnoOS loader " ONOOS_VERSION_STRING L" (" ONOOS_ARCH_STRING L")\r\n");
+    gST->ConOut->SetAttribute(gST->ConOut, EFI_TEXT_ATTR(EFI_YELLOW, EFI_BLACK));
+    Print(L"WARNING: development build for virtual machines and testing only.\r\n"
+          L"It comes with NO WARRANTY. Do not install it on real hardware.\r\n\r\n");
+    gST->ConOut->SetAttribute(gST->ConOut, EFI_TEXT_ATTR(EFI_LIGHTGRAY, EFI_BLACK));
+
+    // Kernel image.
+    void *File;
+    UINTN FileSize;
+    Print(L"Loading \\ONOOS\\SYSTEM\\ONOKRNL.EXE ... ");
+    Status = ReadKernelFile(&File, &FileSize);
+    if (EFI_ERROR(Status))
+        return Fail(L"cannot read the kernel file", Status);
+
+    KERNEL_IMAGE Kernel;
+    Status = LoadKernelImage(File, FileSize, &Kernel);
+    if (EFI_ERROR(Status))
+        return Fail(L"invalid kernel image", Status);
+    gBS->FreePool(File);
+    Print(L"ok\r\n  physical ");
+    PrintHex(Kernel.PhysicalBase);
+    Print(L", virtual ");
+    PrintHex(Kernel.VirtualBase);
+    Print(L"\r\n");
+
+    // Boot information block.
+    LOADER_BLOCK *Lb = AllocPages(PAGES(sizeof(LOADER_BLOCK)), EfiLoaderData);
+    if (!Lb)
+        return Fail(L"out of memory", EFI_OUT_OF_RESOURCES);
+    Lb->Signature = ONOOS_LOADER_BLOCK_SIGNATURE;
+    Lb->Version = ONOOS_LOADER_BLOCK_VERSION;
+    Lb->Size = sizeof(LOADER_BLOCK);
+    Lb->KernelPhysicalBase = Kernel.PhysicalBase;
+    Lb->KernelVirtualBase = Kernel.VirtualBase;
+    Lb->KernelImageSize = Kernel.ImageSize;
+    GetFramebuffer(&Lb->Framebuffer);
+    GetAcpiRsdp(Lb);
+    GetCommandLine(Lb);
+
+    // A first memory map, to size the page tables and the final map buffer.
+    UINTN MapSize = 0, MapKey, DescSize;
+    uint32_t DescVersion;
+    Status = gBS->GetMemoryMap(&MapSize, NULL, &MapKey, &DescSize, &DescVersion);
+    if (Status != EFI_BUFFER_TOO_SMALL)
+        return Fail(L"GetMemoryMap", Status);
+    UINTN MapCapacity = MapSize + 64 * DescSize;
+    uint8_t *Map = AllocPages(PAGES(MapCapacity), EfiLoaderData);
+    if (!Map)
+        return Fail(L"out of memory", EFI_OUT_OF_RESOURCES);
+    MapSize = MapCapacity;
+    Status = gBS->GetMemoryMap(&MapSize, (EFI_MEMORY_DESCRIPTOR *)Map, &MapKey, &DescSize, &DescVersion);
+    if (EFI_ERROR(Status))
+        return Fail(L"GetMemoryMap", Status);
+
+    // Page tables.
+    uint64_t *Pml4 = AllocTable();
+    if (!Pml4)
+        return Fail(L"out of memory", EFI_OUT_OF_RESOURCES);
+    uint64_t Top = PhysicalTop(Map, MapSize, DescSize, &Lb->Framebuffer);
+    if (!MapPhysical(Pml4, Top))
+        return Fail(L"out of memory for page tables", EFI_OUT_OF_RESOURCES);
+    for (uint64_t Off = 0; Off < Kernel.ImageSize; Off += PAGE_SIZE)
+        if (!MapPage4K(Pml4, Kernel.VirtualBase + Off, Kernel.PhysicalBase + Off))
+            return Fail(L"out of memory for page tables", EFI_OUT_OF_RESOURCES);
+
+    Print(L"Starting the OnoOS kernel...\r\n");
+
+    // Final memory map and exit from boot services. No boot service (and no
+    // console output) may be used after a successful ExitBootServices().
+    for (int Attempt = 0; ; Attempt++) {
+        MapSize = MapCapacity;
+        Status = gBS->GetMemoryMap(&MapSize, (EFI_MEMORY_DESCRIPTOR *)Map, &MapKey, &DescSize, &DescVersion);
+        if (EFI_ERROR(Status))
+            return Fail(L"GetMemoryMap", Status);
+        Status = gBS->ExitBootServices(ImageHandle, MapKey);
+        if (!EFI_ERROR(Status))
+            break;
+        if (Attempt == 2)
+            return Fail(L"ExitBootServices", Status);
+    }
+
+    Lb->MemoryMap = (uint64_t)Map;
+    Lb->MemoryMapSize = MapSize;
+    Lb->DescriptorSize = DescSize;
+    Lb->DescriptorVersion = DescVersion;
+
+    // Switch to our page tables and enter the kernel. The loader's code and
+    // stack stay reachable through the identity map until the kernel has
+    // switched to its own stack and page tables.
+    __asm__ volatile(
+        "cli\n\t"
+        "mov %0, %%cr3\n\t"
+        "mov %1, %%rcx\n\t"
+        "jmp *%2\n\t"
+        :
+        : "r"((uint64_t)Pml4), "r"((uint64_t)Lb), "r"(Kernel.Entry)
+        : "rcx", "memory");
+
+    __builtin_unreachable();
+}

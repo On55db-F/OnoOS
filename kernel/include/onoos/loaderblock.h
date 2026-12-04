@@ -1,0 +1,87 @@
+// SPDX-FileCopyrightText: 2026 OnoOS contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Boot information block handed from the OnoOS UEFI loader to the kernel.
+// All addresses in this block are PHYSICAL addresses. The kernel reaches them
+// through the direct map (ONOOS_DIRECT_MAP_BASE + physical address).
+
+#ifndef ONOOS_LOADERBLOCK_H
+#define ONOOS_LOADERBLOCK_H
+
+#include <stdint.h>
+
+#define ONOOS_LOADER_BLOCK_SIGNATURE 0x4B4C424F4E4F4E4FULL  // "ONONOBLK"
+#define ONOOS_LOADER_BLOCK_VERSION   1
+
+// Virtual memory layout set up by the loader and kept by the kernel.
+#define ONOOS_DIRECT_MAP_BASE  0xFFFF800000000000ULL  // all RAM, PML4 slot 256
+#define ONOOS_KERNEL_BASE      0xFFFFF80000000000ULL  // kernel image, PML4 slot 496
+
+// Memory types, numerically identical to the UEFI EFI_MEMORY_TYPE values.
+enum {
+    LbMemReserved = 0,
+    LbMemLoaderCode = 1,
+    LbMemLoaderData = 2,
+    LbMemBootServicesCode = 3,
+    LbMemBootServicesData = 4,
+    LbMemRuntimeServicesCode = 5,
+    LbMemRuntimeServicesData = 6,
+    LbMemConventional = 7,
+    LbMemUnusable = 8,
+    LbMemAcpiReclaim = 9,
+    LbMemAcpiNvs = 10,
+    LbMemMmio = 11,
+    LbMemMmioPortSpace = 12,
+    LbMemPalCode = 13,
+    LbMemPersistent = 14,
+};
+
+// Same layout as EFI_MEMORY_DESCRIPTOR. Walk the map with DescriptorSize,
+// never with sizeof(), as firmware may use larger descriptors.
+typedef struct {
+    uint32_t Type;
+    uint32_t Pad;
+    uint64_t PhysicalStart;
+    uint64_t VirtualStart;
+    uint64_t NumberOfPages;
+    uint64_t Attribute;
+} LB_MEMORY_DESCRIPTOR;
+
+#define LbPixelRgbx 0u            // byte order R, G, B, reserved
+#define LbPixelBgrx 1u            // byte order B, G, R, reserved
+#define LbPixelNone 0xFFFFFFFFu   // no usable linear framebuffer
+
+typedef struct {
+    uint64_t Base;              // physical address, 0 if no framebuffer
+    uint64_t Size;              // bytes
+    uint32_t Width;
+    uint32_t Height;
+    uint32_t PixelsPerScanLine;
+    uint32_t PixelFormat;       // LbPixel*
+} LB_FRAMEBUFFER;
+
+typedef struct {
+    uint64_t Signature;         // ONOOS_LOADER_BLOCK_SIGNATURE
+    uint32_t Version;           // ONOOS_LOADER_BLOCK_VERSION
+    uint32_t Size;              // sizeof(LOADER_BLOCK)
+
+    uint64_t KernelPhysicalBase;
+    uint64_t KernelVirtualBase;
+    uint64_t KernelImageSize;   // bytes, page aligned
+
+    uint64_t MemoryMap;         // physical address of the descriptor array
+    uint64_t MemoryMapSize;     // bytes
+    uint64_t DescriptorSize;
+    uint32_t DescriptorVersion;
+    uint32_t Reserved0;
+
+    LB_FRAMEBUFFER Framebuffer;
+
+    uint64_t AcpiRsdp;          // physical address of the RSDP, 0 if not found
+    uint32_t AcpiRevision;      // 2 if found through the ACPI 2.0+ table GUID
+    uint32_t Reserved1;
+
+    char CommandLine[256];      // ASCII, NUL terminated
+} LOADER_BLOCK;
+
+#endif
