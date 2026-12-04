@@ -6,6 +6,7 @@
 # native programs and, later, by the other system DLLs.
 add_executable(ntdll
     syscalls.S
+    apc.S
     ldr.c
     rtl.c
     rtlsec.c

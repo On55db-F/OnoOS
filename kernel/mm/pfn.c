@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // Physical page allocator: one bit per 4 KiB page (1 = in use), built from
-// the UEFI memory map. Memory below 1 MiB is kept reserved (real-mode
-// trampolines for application processors will need it later).
+// the UEFI memory map. Memory below 1 MiB is kept out of the allocator; its
+// usable pages are handed out one by one by MiAllocateLowPage (real-mode
+// start-up trampolines of the application processors).
 //
 // Next to the bitmap, a reference count per page: 1 when allocated, raised
 // by MiReferencePage for every extra user of the page (a page of a section
@@ -22,6 +23,7 @@ static uint64_t TotalPages;    // usable pages reported by the firmware
 static uint64_t SearchHint;
 
 #define LOW_RESERVED_PAGES (0x100000 / PAGE_SIZE)
+static uint8_t LowUsable[LOW_RESERVED_PAGES / 8];   // usable RAM below 1 MiB, not handed out
 
 bool MiIsUsableType(uint32_t Type)
 {
@@ -104,8 +106,11 @@ void MiInitializePfnDatabase(LOADER_BLOCK *Lb)
         uint64_t First = D->PhysicalStart / PAGE_SIZE;
         for (uint64_t p = First; p < First + D->NumberOfPages && p < PageCount; p++) {
             TotalPages++;
-            if (p < LOW_RESERVED_PAGES)
+            if (p < LOW_RESERVED_PAGES) {
+                if (D->Type == LbMemConventional && p != 0)
+                    LowUsable[p / 8] |= (uint8_t)(1u << (p % 8));
                 continue;
+            }
             SetFree(p);
             FreePages++;
         }
@@ -169,6 +174,24 @@ void MmFreePhysicalPages(uint64_t Pa, uint64_t Count)
     if (Pa / PAGE_SIZE < SearchHint)
         SearchHint = Pa / PAGE_SIZE;
     KeReleaseSpinLock(&PfnLock, Old);
+}
+
+// Returns a usable page below 1 MiB (never page 0), or 0 if none is left.
+// The page stays allocated for good.
+uint64_t MiAllocateLowPage(void)
+{
+    KIRQL Old;
+    KeAcquireSpinLock(&PfnLock, &Old);
+    uint64_t Pa = 0;
+    for (uint64_t p = 0xA0000 / PAGE_SIZE - 1; p > 0; p--) {   // below the legacy video area
+        if (LowUsable[p / 8] & (1u << (p % 8))) {
+            LowUsable[p / 8] &= (uint8_t)~(1u << (p % 8));
+            Pa = p * PAGE_SIZE;
+            break;
+        }
+    }
+    KeReleaseSpinLock(&PfnLock, Old);
+    return Pa;
 }
 
 uint64_t MmGetFreePageCount(void)  { return FreePages; }

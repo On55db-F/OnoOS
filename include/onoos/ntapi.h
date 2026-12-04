@@ -12,6 +12,7 @@
 #include <onoos/ntdef.h>
 #include <onoos/peb.h>
 #include <onoos/ntseapi.h>
+#include <onoos/context.h>
 
 #ifdef ONOOS_BUILDING_NTDLL
 #define NTSYSAPI
@@ -65,6 +66,14 @@ NTSYSAPI NTSTATUS NtQuerySection(HANDLE SectionHandle, ULONG SectionInformationC
                                  SIZE_T Length, SIZE_T *ReturnLength);
 NTSYSAPI NTSTATUS NtQueryInformationProcess(HANDLE ProcessHandle, ULONG ProcessInformationClass,
                                             void *ProcessInformation, ULONG Length, ULONG *ReturnLength);
+// User APCs: Routine(Argument1, Argument2, Argument3) runs in the target
+// thread at its next alertable wait or NtTestAlert.
+typedef void (*PPS_APC_ROUTINE)(void *Argument1, void *Argument2, void *Argument3);
+NTSYSAPI NTSTATUS NtQueueApcThread(HANDLE ThreadHandle, PPS_APC_ROUTINE ApcRoutine, void *Argument1,
+                                   void *Argument2, void *Argument3);
+NTSYSAPI NTSTATUS NtTestAlert(void);
+NTSYSAPI NTSTATUS NtAlertThread(HANDLE ThreadHandle);
+NTSYSAPI NTSTATUS NtContinue(const CONTEXT *Context, BOOLEAN TestAlert);
 
 // Security (tokens, access checks, object security).
 NTSYSAPI NTSTATUS NtOpenProcessToken(HANDLE ProcessHandle, ACCESS_MASK DesiredAccess, HANDLE *TokenHandle);

@@ -38,6 +38,7 @@ qemu_base_args() {
         -machine "q35,accel=$accel" \
         -cpu "$cpu" \
         -m "${ONOOS_QEMU_MEMORY:-512M}" \
+        -smp "${ONOOS_QEMU_SMP:-2}" \
         -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF_CODE" \
         -drive "if=pflash,format=raw,unit=1,file=$2" \
         -drive "file=$1,media=cdrom,if=none,id=cd0,readonly=on" \

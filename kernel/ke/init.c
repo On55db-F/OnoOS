@@ -24,6 +24,7 @@ static void PrintBanner(void)
 }
 
 void KiRunSchedulerSelfTests(void);
+void KiRunMultiprocessorSelfTests(void);
 void ObRunSelfTests(void);
 void SeInitSystem(void);
 void SeRunSelfTests(void);
@@ -164,6 +165,7 @@ static void RunSelfTests(void)
     TestInterrupts();
     TestSystemVa();
     KiRunSchedulerSelfTests();
+    KiRunMultiprocessorSelfTests();
     ObRunSelfTests();
     SeRunSelfTests();
 }
@@ -196,6 +198,7 @@ void KiInitializeKernel(uint64_t LoaderBlockPa)
         KdPrint("ke: command line: %s\n", Lb->CommandLine);
 
     KeInitializeProcessor();
+    KiInitializeSystemCalls();      // per-processor MSRs: each processor sets its own
     KdPrint("ke: GDT, TSS and IDT loaded; NX enabled\n");
 
     HalMaskLegacyPic();
@@ -230,6 +233,7 @@ void KiInitializeKernel(uint64_t LoaderBlockPa)
 // processor idles until other threads have work.
 static void KiPhase1Initialize(LOADER_BLOCK *Lb)
 {
+    KeStartAllProcessors();
     ExInitializeWorkerThreads();
     ObInitSystem();
     SeInitSystem();
@@ -244,7 +248,6 @@ static void KiPhase1Initialize(LOADER_BLOCK *Lb)
     // User mode: system calls, then the first process (onoinit). Like the
     // session manager on Windows, it must succeed for the boot to complete.
     KdPrint("\n");
-    KiInitializeSystemCalls();
     PsInitialize(Lb);
     MmRunSectionSelfTests();
     NTSTATUS InitStatus = PsRunInitialProcess();

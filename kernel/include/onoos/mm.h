@@ -201,6 +201,9 @@ NTSTATUS MmProbeForWrite(void *Address, size_t Length, uint32_t Alignment);
 uint64_t *MiGetPte(uint64_t Pml4Pa, uint64_t Va, bool Create);
 bool MiMapPage(uint64_t Pml4Pa, uint64_t Va, uint64_t Pa, uint64_t Flags);
 uint64_t MiUnmapPage(uint64_t Pml4Pa, uint64_t Va);   // returns the old PTE
+// Invalidates Va on every processor that may cache it (kernel address: all;
+// user address: those running the current thread's active process). New
+// code should call KeFlushTlbRange with the right process instead.
 void MiFlushTlbPage(uint64_t Va);
 // Invalidates [Va, Va + Pages pages) for Process (NULL = kernel space) on
 // every processor that may cache it. Call after changing the PTEs and before
@@ -214,6 +217,7 @@ uint32_t MiGetPageReferenceCount(uint64_t Pa);
 uint64_t MiCountSharedPages(void);
 // Physical page behind a user address of Process (0 if not resident).
 uint64_t MmGetUserPagePhysical(KPROCESS *Process, uint64_t Va);
+uint64_t MiAllocateLowPage(void);   // usable page below 1 MiB, 0 if none
 
 void MiInitializePfnDatabase(LOADER_BLOCK *Lb);
 void MiInitializePageTables(LOADER_BLOCK *Lb);

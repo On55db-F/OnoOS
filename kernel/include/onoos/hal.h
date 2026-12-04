@@ -17,6 +17,13 @@ void HalApicEoi(void);
 uint32_t HalApicId(void);
 void HalApicSelfIpi(uint8_t Vector);
 bool HalIsX2Apic(void);
+// Fixed-vector IPI to one processor, NMI to all others (bug check).
+void HalSendIpi(uint32_t ApicId, uint8_t Vector);
+void HalSendNmiAllButSelf(void);
+// Application processors: INIT-SIPI-SIPI, then the per-processor APIC set-up
+// (run on the started processor).
+void HalStartProcessor(uint32_t ApicId, uint64_t TrampolinePa, bool (*Started)(void *), void *Context);
+void HalInitializeLocalApicProcessor(void);
 // Starts the local APIC timer as the periodic clock interrupt (KI_CLOCK_VECTOR).
 void HalStartClock(uint32_t Hz);
 
@@ -27,7 +34,8 @@ uint32_t HalApicTimerFrequency(void);    // timer input clock after the divider,
 
 // IOAPIC.
 void HalInitializeIoApics(void);
-// Routes a global system interrupt to Vector on the boot processor.
+// Routes a global system interrupt to Vector on the boot processor (device
+// interrupts are all handled by processor 0 for now).
 NTSTATUS HalRouteGsi(uint32_t Gsi, uint8_t Vector, bool LevelTriggered, bool ActiveLow);
 void HalMaskGsi(uint32_t Gsi, bool Masked);
 // ISA IRQ -> GSI with polarity and trigger (MADT interrupt source overrides).

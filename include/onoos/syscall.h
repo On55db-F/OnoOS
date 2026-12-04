@@ -60,8 +60,12 @@
     X(0x0021, NtAccessCheck, 8)                 \
     X(0x0022, NtPrivilegeCheck, 3)              \
     X(0x0023, NtQuerySecurityObject, 5)         \
-    X(0x0024, NtSetSecurityObject, 3)
+    X(0x0024, NtSetSecurityObject, 3)           \
+    X(0x0025, NtQueueApcThread, 5)              \
+    X(0x0026, NtTestAlert, 0)                   \
+    X(0x0027, NtAlertThread, 1)                 \
+    X(0x0028, NtContinue, 2)
 
-#define ONOOS_SYSTEM_SERVICE_COUNT 37
+#define ONOOS_SYSTEM_SERVICE_COUNT 41
 
 #endif

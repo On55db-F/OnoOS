@@ -65,9 +65,11 @@ NTSTATUS PsOpenSystemImageSection(const char *Name, SECTION **Section);
 
 // Internal.
 void PspInitializeSystemFiles(LOADER_BLOCK *Lb);
+void PspInitializeCreate(void);
 NTSTATUS PspReadSystemFile(const char *Name, const void **Data, uint64_t *Size);
 void PspReleaseSystemFile(const void *Data);
 bool PspNamesEqual(const char *A, const char *B);
 NORETURN void PspExitThread(NTSTATUS ExitStatus);
+bool PspTerminateThreadByApc(ETHREAD *Thread, NTSTATUS ExitStatus);
 
 #endif

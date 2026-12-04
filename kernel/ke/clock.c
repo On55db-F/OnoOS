@@ -46,16 +46,26 @@ void KeStallExecutionProcessor(uint32_t Microseconds)
         KePause();
 }
 
+bool KiHasReadyThreadFor(uint32_t Processor);
+
+// Every processor has its own local APIC timer. Only processor 0 keeps the
+// time and expires timers (the timer list is global); every processor
+// charges its running thread and ends its quantum.
 void KiClockInterrupt(KTRAP_FRAME *Frame)
 {
     KPCR *Pcr = KeGetPcr();
-    uint64_t Tick = __atomic_add_fetch(&KeTickCount, 1, __ATOMIC_RELAXED);
     bool Request = false;
 
     KTHREAD *Thread = Pcr->CurrentThread;
     if (Thread) {
         if (Thread == Pcr->IdleThread) {
             Pcr->IdleTicks++;
+            // Safety net for a wake-up IPI that went to another idle
+            // processor: an idle processor looks for work every tick.
+            if (KiHasReadyThreadFor(Pcr->Number)) {
+                Pcr->ReschedulePending = true;
+                Request = true;
+            }
         } else {
             if (KiFrameMode(Frame) == UserMode) {
                 Thread->UserTime++;
@@ -71,9 +81,12 @@ void KiClockInterrupt(KTRAP_FRAME *Frame)
         }
     }
 
-    if (Tick * KE_100NS_PER_TICK >= KiNextTimerDue) {
-        Pcr->TimerExpiryPending = true;
-        Request = true;
+    if (Pcr->Number == 0) {
+        uint64_t Tick = __atomic_add_fetch(&KeTickCount, 1, __ATOMIC_RELAXED);
+        if (Tick * KE_100NS_PER_TICK >= KiNextTimerDue) {
+            Pcr->TimerExpiryPending = true;
+            Request = true;
+        }
     }
     if (Request)
         KiRequestDispatchInterrupt();

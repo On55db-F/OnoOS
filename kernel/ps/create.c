@@ -195,6 +195,10 @@ static NTSTATUS LoadModule(PSP_BUILD *B, const char *RawName, bool IsExecutable)
         }
         B->LdrInitializeThunk = (uint64_t)Base + Rva;
         B->Info.NtdllIndex = B->Info.ModuleCount;
+        // User APCs enter user mode here (optional: without it, user APCs
+        // are queued but never delivered).
+        uint32_t ApcRva = MiFindExportRva(Image, Size, "KiUserApcDispatcher");
+        B->Process->Pcb.UserApcDispatcher = ApcRva ? (uint64_t)Base + ApcRva : 0;
     }
     if (IsExecutable) {
         B->Info.ExecutableIndex = B->Info.ModuleCount;
@@ -288,7 +292,7 @@ static NTSTATUS BuildProcess(PSP_BUILD *B, const char *ImageName, ETHREAD *Threa
     Process->Peb = Peb;
     B->Info.Peb = Peb;
 
-    static ONOOS_PEB KPeb;     // built here, then copied (callers are serialised)
+    static ONOOS_PEB KPeb;     // built here, then copied (serialised by PspCreateMutex)
     static ONOOS_TEB KTeb;
     memset(&KPeb, 0, sizeof(KPeb));
     KPeb.ImageBaseAddress = Process->SectionBaseAddress;
@@ -329,9 +333,28 @@ static NTSTATUS BuildProcess(PSP_BUILD *B, const char *ImageName, ETHREAD *Threa
     return STATUS_SUCCESS;
 }
 
+// The build state is static (large): process creations are serialised, as
+// several processors may now create processes at the same time.
+static KMUTEX PspCreateMutex;
+
+void PspInitializeCreate(void)
+{
+    KeInitializeMutex(&PspCreateMutex, 0);
+}
+
+static NTSTATUS CreateUserProcess(const char *ImageName, EPROCESS **OutProcess, ETHREAD **OutThread);
+
 NTSTATUS PsCreateUserProcess(const char *ImageName, EPROCESS **OutProcess, ETHREAD **OutThread)
 {
-    static PSP_BUILD Build;   // large; process creation is serialised by the caller
+    KeWaitForSingleObject(&PspCreateMutex, Executive, KernelMode, false, NULL);
+    NTSTATUS Status = CreateUserProcess(ImageName, OutProcess, OutThread);
+    KeReleaseMutex(&PspCreateMutex, false);
+    return Status;
+}
+
+static NTSTATUS CreateUserProcess(const char *ImageName, EPROCESS **OutProcess, ETHREAD **OutThread)
+{
+    static PSP_BUILD Build;   // large; serialised by PspCreateMutex
     EPROCESS *Process = NULL;
     ETHREAD *Thread = NULL;
     NTSTATUS Status;

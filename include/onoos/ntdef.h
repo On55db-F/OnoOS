@@ -139,6 +139,7 @@ typedef struct {
 #define PROCESS_ALL_ACCESS                (STANDARD_RIGHTS_REQUIRED | SYNCHRONIZE | 0xFFFFu)
 #define THREAD_TERMINATE                  0x0001u
 #define THREAD_SUSPEND_RESUME             0x0002u
+#define THREAD_ALERT                      0x0004u
 #define THREAD_GET_CONTEXT                0x0008u
 #define THREAD_SET_CONTEXT                0x0010u
 #define THREAD_SET_INFORMATION            0x0020u

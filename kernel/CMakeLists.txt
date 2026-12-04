@@ -18,6 +18,10 @@ add_executable(onokrnl
     ke/selftest.c
     ke/syscall.c
     ke/amd64/syscall.S
+    ke/amd64/apstart.S
+    ke/mp.c
+    ke/apc.c
+    ke/smptest.c
     hal/serial.c
     hal/pic.c
     hal/apic.c
@@ -55,6 +59,7 @@ add_executable(onokrnl
     ps/psmgr.c
     ps/sysfile.c
     ps/psquery.c
+    ps/psapc.c
     rtl/string.c
     rtl/print.c
     vid/fbcon.c

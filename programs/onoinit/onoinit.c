@@ -390,6 +390,50 @@ static bool CheckSecurity(void)
     return true;
 }
 
+// --- User APCs ------------------------------------------------------------------
+
+static volatile int ApcCalls;
+static volatile uintptr_t ApcSum;
+
+static void CountApc(void *Argument1, void *Argument2, void *Argument3)
+{
+    ApcCalls++;
+    ApcSum += (uintptr_t)Argument1 + (uintptr_t)Argument2 + (uintptr_t)Argument3;
+}
+
+static bool CheckApcs(void)
+{
+    // Queued APCs only run at an alertable wait (or NtTestAlert).
+    if (!NT_SUCCESS(NtQueueApcThread(NtCurrentThread(), CountApc, (void *)1, (void *)2, (void *)3)) ||
+        !NT_SUCCESS(NtQueueApcThread(NtCurrentThread(), CountApc, (void *)10, (void *)20, (void *)30)))
+        return false;
+    LARGE_INTEGER Short = { .QuadPart = -1 * 10000 };      // 1 ms
+    if (!NT_SUCCESS(NtDelayExecution(false, &Short)) || ApcCalls != 0) {
+        Print("onoinit: a user APC ran outside an alertable wait\n");
+        return false;
+    }
+    // An alertable wait returns STATUS_USER_APC at once, after running both
+    // (NtContinue chains from one to the next), and the thread resumes with
+    // its registers intact.
+    LARGE_INTEGER Long = { .QuadPart = -10000 * 10000LL };  // 10 s: must not be waited for
+    volatile uint64_t Marker = 0x0123456789ABCDEFULL;
+    NTSTATUS Status = NtDelayExecution(true, &Long);
+    if (Status != STATUS_USER_APC || ApcCalls != 2 || ApcSum != 66 || Marker != 0x0123456789ABCDEFULL) {
+        Print("onoinit: alertable wait: status 0x%08X, %d APC(s) run\n", (unsigned)Status, ApcCalls);
+        return false;
+    }
+    // NtTestAlert delivers too.
+    NtQueueApcThread(NtCurrentThread(), CountApc, (void *)100, NULL, NULL);
+    NtTestAlert();
+    if (ApcCalls != 3 || ApcSum != 166)
+        return false;
+    // An alert ends the next alertable wait with STATUS_ALERTED.
+    if (!NT_SUCCESS(NtAlertThread(NtCurrentThread())) || NtDelayExecution(true, &Long) != STATUS_ALERTED)
+        return false;
+    Print("onoinit: APCs: user APCs run at alertable waits and NtTestAlert, alerts work\n");
+    return true;
+}
+
 // A table of pointers: the image needs base relocations if it is moved.
 static const char *const Words[] = { "hello", "from", "user", "mode!" };
 
@@ -419,6 +463,10 @@ NTSTATUS NtProcessStartup(ONOOS_PEB *Peb)
 
     if (!CheckSections()) {
         Print("onoinit: section services check failed\n");
+        return STATUS_UNSUCCESSFUL;
+    }
+    if (!CheckApcs()) {
+        Print("onoinit: APC check failed\n");
         return STATUS_UNSUCCESSFUL;
     }
 

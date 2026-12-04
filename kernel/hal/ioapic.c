@@ -123,7 +123,7 @@ NTSTATUS HalRouteGsi(uint32_t Gsi, uint8_t Vector, bool LevelTriggered, bool Act
         return STATUS_INVALID_PARAMETER;
     uint32_t Pin = Gsi - A->GsiBase;
     uint64_t Low = Vector | (LevelTriggered ? RTE_LEVEL : 0) | (ActiveLow ? RTE_ACTIVE_LOW : 0);
-    uint32_t Dest = KeGetPcr()->ApicId;
+    uint32_t Dest = KiProcessorBlock[0]->ApicId;   // boot processor
     KIRQL Old;
     KeAcquireSpinLock(&IoApicLock, &Old);
     IoApicWrite(A, IOAPIC_REDTBL(Pin), (uint32_t)RTE_MASKED);
@@ -254,7 +254,7 @@ NTSTATUS HalConnectMsiInterrupt(KSERVICE_ROUTINE Routine, void *Context, KINTERR
     if (!NT_SUCCESS(Status))
         return Status;
     // Address: 0xFEE, destination APIC id in bits 19:12, physical mode.
-    *MsiAddress = 0xFEE00000ULL | ((uint64_t)(KeGetPcr()->ApicId & 0xFF) << 12);
+    *MsiAddress = 0xFEE00000ULL | ((uint64_t)(KiProcessorBlock[0]->ApicId & 0xFF) << 12);
     *MsiData = Int->Vector;               // fixed delivery, edge
     *OutInterrupt = Int;
     return STATUS_SUCCESS;

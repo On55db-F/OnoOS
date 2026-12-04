@@ -68,6 +68,7 @@ static void CreateType(const WCHAR *Name, uint32_t Tag, ACCESS_MASK Read, ACCESS
 
 void PsInitialize(LOADER_BLOCK *Lb)
 {
+    PspInitializeCreate();
     // Generic mappings as documented for process and thread objects.
     CreateType(u"Process", 0x636F7250u /* "Proc" */,
                STANDARD_RIGHTS_READ | PROCESS_VM_READ | PROCESS_QUERY_INFORMATION,
@@ -129,11 +130,23 @@ NTSTATUS NtTerminateProcess(HANDLE ProcessHandle, NTSTATUS ExitStatus)
                                                     (void **)&Target, NULL);
         if (!NT_SUCCESS(Status))
             return Status;
+        if (Target != Self) {
+            // Every thread of the target exits through a kernel APC; the
+            // last one closes the process's handles (PspExitThread).
+            if (!Target->Exiting) {
+                Target->ExitStatus = ExitStatus;
+                Target->Exiting = true;
+            }
+            KIRQL Old;
+            KeAcquireSpinLock(&Target->Pcb.ProcessLock, &Old);
+            for (LIST_ENTRY *E = Target->Pcb.ThreadListHead.Flink; E != &Target->Pcb.ThreadListHead;
+                 E = E->Flink)
+                PspTerminateThreadByApc((ETHREAD *)CONTAINING_RECORD(E, KTHREAD, ThreadListEntry), ExitStatus);
+            KeReleaseSpinLock(&Target->Pcb.ProcessLock, Old);
+            ObDereferenceObject(Target);
+            return STATUS_SUCCESS;
+        }
         ObDereferenceObject(Target);
-        // Ending another process needs thread termination from outside
-        // (kernel APCs), which does not exist yet.
-        if (Target != Self)
-            return STATUS_NOT_IMPLEMENTED;
     }
     // NULL means "all other threads": there are none yet, so it is a no-op.
     if (!ProcessHandle)
@@ -151,9 +164,13 @@ NTSTATUS NtTerminateThread(HANDLE ThreadHandle, NTSTATUS ExitStatus)
                                                     (void **)&Target, NULL);
         if (!NT_SUCCESS(Status))
             return Status;
+        if (Target != PsGetCurrentThread()) {
+            bool Done = (!Target->Tcb.SystemThread && PspTerminateThreadByApc(Target, ExitStatus)) ||
+                        Target->Tcb.State == Terminated;
+            ObDereferenceObject(Target);
+            return Done ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
+        }
         ObDereferenceObject(Target);
-        if (Target != PsGetCurrentThread())
-            return STATUS_NOT_IMPLEMENTED;
     }
     PspExitThread(ExitStatus);
 }

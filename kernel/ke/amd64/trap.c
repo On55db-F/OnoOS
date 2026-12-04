@@ -73,9 +73,23 @@ static void UserException(KTRAP_FRAME *Frame, NTSTATUS Code, uint64_t Address)
     KeTerminateThread(Code);
 }
 
+bool KiIsFrozen(void);
+
 static void DispatchException(KTRAP_FRAME *Frame)
 {
     KPROCESSOR_MODE Mode = KiFrameMode(Frame);
+
+    // Vector 0x1F is never raised by the processor (reserved): it is the
+    // APC_LEVEL software interrupt, sent by the local APIC.
+    if (Frame->Vector == KI_APC_VECTOR) {
+        KiApcInterrupt(Frame);
+        return;
+    }
+    // NMI sent by a processor that is stopping the system (bug check).
+    if (Frame->Vector == 2 && KiIsFrozen()) {
+        for (;;)
+            KeHalt();
+    }
 
     if (Frame->Vector == 3 && Mode == KernelMode) {
         KdPrint("ke: breakpoint at %p, resuming\n", (void *)Frame->Rip);

@@ -84,8 +84,26 @@ jobs:
       - name: Build
         run: cmake --build build --target iso
 
-      - name: Boot test (QEMU + OVMF)
+      - name: Boot test, 1 processor (QEMU + OVMF)
+        env:
+          ONOOS_QEMU_SMP: 1
+          SERIAL_LOG: build/smp1-serial.log
+          SCREENSHOT: build/smp1-screen.ppm
         run: tools/smoke-test.sh build/onoos-*-x86_64-vm-test-only.iso 180
+
+      - name: Boot test, 2 processors
+        env:
+          ONOOS_QEMU_SMP: 2
+          SERIAL_LOG: build/smp2-serial.log
+          SCREENSHOT: build/smp2-screen.ppm
+        run: tools/smoke-test.sh build/onoos-*-x86_64-vm-test-only.iso 180
+
+      - name: Boot test, 4 processors
+        env:
+          ONOOS_QEMU_SMP: 4
+          SERIAL_LOG: build/smp4-serial.log
+          SCREENSHOT: build/smp4-screen.ppm
+        run: tools/smoke-test.sh build/onoos-*-x86_64-vm-test-only.iso 240
 
       - name: Storage and keyboard test (AHCI, IDE, FAT, PS/2)
         run: tools/io-test.sh build/onoos-*-x86_64-vm-test-only.iso 180
