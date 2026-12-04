@@ -12,20 +12,42 @@ Why NT-compatible rather than a Linux kernel with a compatibility layer (like Wi
 - **Low-level software:** tools that rely on NT system calls, kernel objects, or the Windows I/O model behave as on Windows.
 - **Native experience:** no separate prefix or compatibility layer for users to manage.
 
-The trade-off is a much larger amount of kernel work. Reusing existing open-source NT work is therefore the first option to evaluate.
+The trade-off is a much larger amount of kernel work.
 
-## Starting point: ReactOS
+## Written from scratch
 
-OnoOS starts from the ReactOS codebase, which provides a working NT-compatible kernel, boot path, and Win32 subsystem. The plan is to use it as a foundation and progressively rewrite most components, with priorities on:
+OnoOS does not import ReactOS or any other NT reimplementation. Every component is written for OnoOS. This was decided on 2026-12-04, replacing the earlier plan to start from the ReactOS codebase, for three reasons:
 
-- 64-bit first (x86-64), with NT 6+ / Windows 10-11 APIs
+- **Full control** over design, code style, and priorities, with no legacy to carry.
+- **A clean, single licence**, with no per-file licence triage (ReactOS mixes GPL-2.0-or-later, GPL-2.0-only, LGPL, MIT/BSD and other licences, some incompatible with AGPL-3.0/GPL-3.0).
+- **Simple provenance**: every line has a known author and origin.
+
+The cost is a longer road to the first bootable image. It is accepted.
+
+### How references are used (clean room)
+
+ReactOS, Wine, and Windows itself are **references for behaviour, not sources of code**. Contributors work from:
+
+- public specifications and documentation (Microsoft Learn, SDK/WDK documentation, UEFI, ACPI, PE/COFF);
+- books such as *Windows Internals*;
+- ReactOS and Wine documentation and wikis;
+- black-box tests that record how Windows behaves.
+
+Reading ReactOS source code and transcribing it, even with renamed variables or a different structure, would make the result a derivative work of ReactOS, under ReactOS's licence. That would defeat the purpose of rewriting. See [CONTRIBUTING.md](../CONTRIBUTING.md#clean-room-and-provenance-policy) for the rules and [LICENSING.md](LICENSING.md) for the licence scope.
+
+### Priorities
+
+- 64-bit first (x86-64), UEFI first
+- NT 6+ / Windows 10-11 APIs as the target, not NT 5.x
 - Performance and low resource usage
 - Privacy (no telemetry component at all)
+- Testability: every component comes with tests that can run in CI
 
-Open points:
+### Open points
 
-- **Licence.** ReactOS is mostly GPL-2.0-or-later, which can be used under this repository's AGPL-3.0. Any GPL-2.0-only or otherwise incompatible files must be identified and replaced or kept out. Rewritten code derived from ReactOS code stays under its original licence terms.
-- **Upstream.** How OnoOS tracks or contributes back to ReactOS.
+- **Licence.** The repository is under AGPL-3.0. Since nothing is imported, the project is free to keep it or choose another licence (for example GPL-3.0-or-later, GPL-2.0-or-later, or a permissive licence) before outside contributions arrive. See [LICENSING.md](LICENSING.md).
+- **Toolchain.** Which compiler produces PE/COFF images for the kernel, drivers and DLLs (for example LLVM/Clang with `lld-link`, MinGW-w64 GCC, or MSVC as an optional extra).
+- **Headers.** Which Windows API headers to use. Microsoft's SDK/WDK headers cannot be redistributed; options are OnoOS-written headers or third-party headers with a compatible licence (for example MinGW-w64's).
 
 ## Target layers
 
