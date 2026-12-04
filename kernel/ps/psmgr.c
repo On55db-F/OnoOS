@@ -34,8 +34,51 @@ static bool PspUserException(KTRAP_FRAME *Frame, NTSTATUS Code, uint64_t FaultAd
     PspExitThread(Code);
 }
 
+static void PspDeleteProcess(void *Object)
+{
+    EPROCESS *Process = Object;
+    ObKillProcess(&Process->Pcb);   // no-op if already done at exit
+    if (Process->AddressSpaceCreated)
+        MmDeleteProcessAddressSpace(&Process->Pcb);
+}
+
+static void PspDeleteThread(void *Object)
+{
+    ETHREAD *Thread = Object;
+    if (Thread->Process)
+        ObDereferenceObject(Thread->Process);
+}
+
+static void CreateType(const WCHAR *Name, uint32_t Tag, ACCESS_MASK Read, ACCESS_MASK Write,
+                       ACCESS_MASK Execute, ACCESS_MASK All, OB_DELETE_METHOD Delete, OBJECT_TYPE **Type)
+{
+    OBJECT_TYPE_INITIALIZER Init = { 0 };
+    Init.GenericMapping = (GENERIC_MAPPING){ Read, Write, Execute, All };
+    Init.ValidAccessMask = All;
+    Init.PoolTag = Tag;
+    Init.WaitObjectOffset = 0;   // Pcb/Tcb, with their DISPATCHER_HEADER, come first
+    Init.DeleteProcedure = Delete;
+    if (!NT_SUCCESS(ObCreateObjectType(Name, &Init, Type)))
+        KeBugCheck(KE_STOP_OBJECT_MANAGER, (uint64_t)Name, 0, 0, 0);
+}
+
 void PsInitialize(LOADER_BLOCK *Lb)
 {
+    // Generic mappings as documented for process and thread objects.
+    CreateType(u"Process", 0x636F7250u /* "Proc" */,
+               STANDARD_RIGHTS_READ | PROCESS_VM_READ | PROCESS_QUERY_INFORMATION,
+               STANDARD_RIGHTS_WRITE | PROCESS_CREATE_PROCESS | PROCESS_CREATE_THREAD | PROCESS_VM_OPERATION |
+                   PROCESS_VM_WRITE | PROCESS_DUP_HANDLE | PROCESS_TERMINATE | PROCESS_SET_INFORMATION |
+                   PROCESS_SUSPEND_RESUME,
+               STANDARD_RIGHTS_EXECUTE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+               PROCESS_ALL_ACCESS, PspDeleteProcess, &PsProcessType);
+    CreateType(u"Thread", 0x65726854u /* "Thre" */,
+               STANDARD_RIGHTS_READ | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+               STANDARD_RIGHTS_WRITE | THREAD_TERMINATE | THREAD_SUSPEND_RESUME | THREAD_SET_INFORMATION |
+                   THREAD_SET_CONTEXT,
+               STANDARD_RIGHTS_EXECUTE | SYNCHRONIZE | THREAD_QUERY_LIMITED_INFORMATION,
+               THREAD_ALL_ACCESS, PspDeleteThread, &PsThreadType);
+
     PspInitializeSystemFiles(Lb);
     KeUserExceptionHandler = PspUserException;
 }
@@ -49,6 +92,9 @@ NORETURN void PspExitThread(NTSTATUS ExitStatus)
         Process->ExitStatus = ExitStatus;
         Process->Exiting = true;
     }
+    // The last thread closes the process's handles, in the process's context.
+    if (Process->Pcb.ThreadCount <= 1)
+        ObKillProcess(&Process->Pcb);
     KeTerminateThread(ExitStatus);
 }
 
@@ -70,26 +116,41 @@ NTSTATUS PsRunInitialProcess(void)
 
 // --- System services ----------------------------------------------------------
 
-static bool IsCurrentProcess(HANDLE Handle)
-{
-    return Handle == NULL || Handle == NtCurrentProcess();
-}
-
 NTSTATUS NtTerminateProcess(HANDLE ProcessHandle, NTSTATUS ExitStatus)
 {
-    // Handles to other processes need the object manager (next step).
-    if (!IsCurrentProcess(ProcessHandle))
-        return STATUS_NOT_IMPLEMENTED;
-    EPROCESS *Process = PsGetCurrentProcess();
-    Process->ExitStatus = ExitStatus;
-    Process->Exiting = true;
+    EPROCESS *Self = PsGetCurrentProcess();
+    if (ProcessHandle) {
+        EPROCESS *Target;
+        NTSTATUS Status = ObReferenceObjectByHandle(ProcessHandle, PROCESS_TERMINATE, PsProcessType, UserMode,
+                                                    (void **)&Target, NULL);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        ObDereferenceObject(Target);
+        // Ending another process needs thread termination from outside
+        // (kernel APCs), which does not exist yet.
+        if (Target != Self)
+            return STATUS_NOT_IMPLEMENTED;
+    }
+    // NULL means "all other threads": there are none yet, so it is a no-op.
+    if (!ProcessHandle)
+        return STATUS_SUCCESS;
+    Self->ExitStatus = ExitStatus;
+    Self->Exiting = true;
     PspExitThread(ExitStatus);
 }
 
 NTSTATUS NtTerminateThread(HANDLE ThreadHandle, NTSTATUS ExitStatus)
 {
-    if (ThreadHandle != NULL && ThreadHandle != NtCurrentThread())
-        return STATUS_NOT_IMPLEMENTED;
+    if (ThreadHandle) {
+        ETHREAD *Target;
+        NTSTATUS Status = ObReferenceObjectByHandle(ThreadHandle, THREAD_TERMINATE, PsThreadType, UserMode,
+                                                    (void **)&Target, NULL);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        ObDereferenceObject(Target);
+        if (Target != PsGetCurrentThread())
+            return STATUS_NOT_IMPLEMENTED;
+    }
     PspExitThread(ExitStatus);
 }
 

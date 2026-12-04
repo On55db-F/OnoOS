@@ -9,6 +9,7 @@
 
 #include <onoos/ke.h>
 #include <onoos/peb.h>
+#include <onoos/ob.h>
 
 typedef struct EPROCESS {
     KPROCESS Pcb;                   // must stay first
@@ -17,6 +18,7 @@ typedef struct EPROCESS {
     ONOOS_PEB *Peb;                 // user address
     NTSTATUS ExitStatus;
     volatile bool Exiting;
+    bool AddressSpaceCreated;
     char ImageFileName[48];
 } EPROCESS;
 
@@ -45,8 +47,9 @@ static inline EPROCESS *PsGetCurrentProcess(void)
 
 void PsInitialize(LOADER_BLOCK *Lb);
 // Creates a user process from a system file (e.g. "ONOINIT.EXE") and starts
-// its first thread. The caller owns the returned objects: wait on
-// &Thread->Tcb, then PsDeleteProcess.
+// its first thread. Process and thread are objects of type PsProcessType /
+// PsThreadType; the caller holds one reference on each: wait on
+// &Thread->Tcb (or &Process->Pcb), then PsDeleteProcess drops them.
 NTSTATUS PsCreateUserProcess(const char *ImageName, EPROCESS **Process, ETHREAD **Thread);
 void PsDeleteProcess(EPROCESS *Process, ETHREAD *Thread);
 // Starts onoinit and waits for it. Returns its exit status.

@@ -19,8 +19,8 @@
 #include <onoos/ps.h>
 #include <onoos/mm.h>
 #include <onoos/image.h>
+#include <onoos/ob.h>
 
-#define PS_POOL_TAG       0x20207350u    // "Ps  "
 #define PS_MIN_STACK        (64ULL << 10)
 #define PS_MAX_STACK        (256ULL << 20)
 #define PS_MIN_STACK_COMMIT (16ULL << 10)   // room for the start-up frames
@@ -331,28 +331,33 @@ static NTSTATUS BuildProcess(PSP_BUILD *B, const char *ImageName, ETHREAD *Threa
 NTSTATUS PsCreateUserProcess(const char *ImageName, EPROCESS **OutProcess, ETHREAD **OutThread)
 {
     static PSP_BUILD Build;   // large; process creation is serialised by the caller
+    EPROCESS *Process = NULL;
+    ETHREAD *Thread = NULL;
     NTSTATUS Status;
 
-    EPROCESS *Process = ExAllocatePoolWithTag(sizeof(EPROCESS), PS_POOL_TAG);
-    ETHREAD *Thread = ExAllocatePoolWithTag(sizeof(ETHREAD), PS_POOL_TAG);
-    if (!Process || !Thread) {
-        Status = STATUS_INSUFFICIENT_RESOURCES;
-        goto FreeObjects;
-    }
+    // Executive objects: the creator holds one reference on each.
+    Status = ObCreateObject(KernelMode, PsProcessType, NULL, sizeof(EPROCESS), (void **)&Process);
+    if (!NT_SUCCESS(Status))
+        return Status;
     memset(Process, 0, sizeof(*Process));
-    memset(Thread, 0, sizeof(*Thread));
     size_t n = strlen(ImageName);
     if (n >= sizeof(Process->ImageFileName))
         n = sizeof(Process->ImageFileName) - 1;
     memcpy(Process->ImageFileName, ImageName, n);
 
-    Status = KeInitializeProcess(&Process->Pcb, KE_DEFAULT_PRIORITY, ImageName);
-    if (!NT_SUCCESS(Status))
-        goto FreeObjects;
-    Status = MmCreateProcessAddressSpace(&Process->Pcb);
-    if (!NT_SUCCESS(Status))
-        goto FreeObjects;
+    if (!NT_SUCCESS(Status = KeInitializeProcess(&Process->Pcb, KE_DEFAULT_PRIORITY, ImageName)) ||
+        !NT_SUCCESS(Status = MmCreateProcessAddressSpace(&Process->Pcb)))
+        goto Fail;
+    Process->AddressSpaceCreated = true;
+    if (!NT_SUCCESS(Status = ObInitProcess(NULL, &Process->Pcb)))
+        goto Fail;
     Process->UniqueProcessId = PspAllocateId();
+
+    Status = ObCreateObject(KernelMode, PsThreadType, NULL, sizeof(ETHREAD), (void **)&Thread);
+    if (!NT_SUCCESS(Status))
+        goto Fail;
+    memset(Thread, 0, sizeof(*Thread));
+    ObReferenceObject(Process);   // released by the thread's delete procedure
     Thread->Process = Process;
     Thread->Cid.UniqueProcess = (HANDLE)Process->UniqueProcessId;
     Thread->Cid.UniqueThread = (HANDLE)PspAllocateId();
@@ -365,13 +370,13 @@ NTSTATUS PsCreateUserProcess(const char *ImageName, EPROCESS **OutProcess, ETHRE
     KeUnstackDetachProcess(&Apc);
     if (!NT_SUCCESS(Status)) {
         KdPrint("ps: cannot create %s (0x%08x)\n", ImageName, (unsigned)Status);
-        goto FreeSpace;
+        goto Fail;
     }
 
     Status = KeInitializeThread(&Thread->Tcb, &Process->Pcb, PspUserThreadStartup, Thread,
                                 KE_DEFAULT_PRIORITY, ImageName);
     if (!NT_SUCCESS(Status))
-        goto FreeSpace;
+        goto Fail;
     Thread->Tcb.Teb = Thread->Teb;
     Thread->Tcb.UserGsBase = (uint64_t)Thread->Teb;
     Thread->Tcb.UserStackBase = Thread->UserStackBase;
@@ -384,19 +389,16 @@ NTSTATUS PsCreateUserProcess(const char *ImageName, EPROCESS **OutProcess, ETHRE
     KeReadyThread(&Thread->Tcb);
     return STATUS_SUCCESS;
 
-FreeSpace:
-    MmDeleteProcessAddressSpace(&Process->Pcb);
-FreeObjects:
-    if (Process)
-        ExFreePoolWithTag(Process, PS_POOL_TAG);
+Fail:
     if (Thread)
-        ExFreePoolWithTag(Thread, PS_POOL_TAG);
+        ObDereferenceObject(Thread);
+    ObDereferenceObject(Process);
     return Status;
 }
 
+// Drops the creator's references (after the thread has terminated).
 void PsDeleteProcess(EPROCESS *Process, ETHREAD *Thread)
 {
-    MmDeleteProcessAddressSpace(&Process->Pcb);
-    ExFreePoolWithTag(Thread, PS_POOL_TAG);
-    ExFreePoolWithTag(Process, PS_POOL_TAG);
+    ObDereferenceObject(Thread);
+    ObDereferenceObject(Process);
 }

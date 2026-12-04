@@ -6,14 +6,16 @@
 
 #include <onoos/mm.h>
 #include <onoos/ps.h>
+#include <onoos/ob.h>
 
-// Only the current process for now; other handles need the object manager.
-static NTSTATUS ReferenceProcess(HANDLE Handle, KPROCESS **Process)
+// References the target process; release with ObDereferenceObject.
+static NTSTATUS ReferenceProcess(HANDLE Handle, ACCESS_MASK Access, KPROCESS **Process)
 {
-    if (Handle != NtCurrentProcess())
-        return STATUS_INVALID_HANDLE;
-    *Process = KeGetCurrentProcess();
-    return STATUS_SUCCESS;
+    EPROCESS *P;
+    NTSTATUS Status = ObReferenceObjectByHandle(Handle, Access, PsProcessType, UserMode, (void **)&P, NULL);
+    if (NT_SUCCESS(Status))
+        *Process = &P->Pcb;
+    return Status;
 }
 
 NTSTATUS NtAllocateVirtualMemory(HANDLE ProcessHandle, void **UserBase, ULONG_PTR ZeroBits,
@@ -26,12 +28,13 @@ NTSTATUS NtAllocateVirtualMemory(HANDLE ProcessHandle, void **UserBase, ULONG_PT
 
     if (ZeroBits)
         return STATUS_INVALID_PARAMETER;   // not supported yet
-    if (!NT_SUCCESS(Status = ReferenceProcess(ProcessHandle, &Process)) ||
-        !NT_SUCCESS(Status = MmCopyFromUser(&Base, UserBase, sizeof(Base))) ||
-        !NT_SUCCESS(Status = MmCopyFromUser(&Size, UserSize, sizeof(Size))))
+    if (!NT_SUCCESS(Status = MmCopyFromUser(&Base, UserBase, sizeof(Base))) ||
+        !NT_SUCCESS(Status = MmCopyFromUser(&Size, UserSize, sizeof(Size))) ||
+        !NT_SUCCESS(Status = ReferenceProcess(ProcessHandle, PROCESS_VM_OPERATION, &Process)))
         return Status;
 
     Status = MmAllocateVirtualMemory(Process, &Base, &Size, AllocationType, Protect);
+    ObDereferenceObject(Process);
     if (!NT_SUCCESS(Status))
         return Status;
     if (!NT_SUCCESS(MmCopyToUser(UserBase, &Base, sizeof(Base))) ||
@@ -47,12 +50,13 @@ NTSTATUS NtFreeVirtualMemory(HANDLE ProcessHandle, void **UserBase, SIZE_T *User
     size_t Size;
     NTSTATUS Status;
 
-    if (!NT_SUCCESS(Status = ReferenceProcess(ProcessHandle, &Process)) ||
-        !NT_SUCCESS(Status = MmCopyFromUser(&Base, UserBase, sizeof(Base))) ||
-        !NT_SUCCESS(Status = MmCopyFromUser(&Size, UserSize, sizeof(Size))))
+    if (!NT_SUCCESS(Status = MmCopyFromUser(&Base, UserBase, sizeof(Base))) ||
+        !NT_SUCCESS(Status = MmCopyFromUser(&Size, UserSize, sizeof(Size))) ||
+        !NT_SUCCESS(Status = ReferenceProcess(ProcessHandle, PROCESS_VM_OPERATION, &Process)))
         return Status;
 
     Status = MmFreeVirtualMemory(Process, &Base, &Size, FreeType);
+    ObDereferenceObject(Process);
     if (!NT_SUCCESS(Status))
         return Status;
     MmCopyToUser(UserBase, &Base, sizeof(Base));
@@ -69,16 +73,45 @@ NTSTATUS NtProtectVirtualMemory(HANDLE ProcessHandle, void **UserBase, SIZE_T *U
     uint32_t Old = 0;
     NTSTATUS Status;
 
-    if (!NT_SUCCESS(Status = ReferenceProcess(ProcessHandle, &Process)) ||
-        !NT_SUCCESS(Status = MmCopyFromUser(&Base, UserBase, sizeof(Base))) ||
+    if (!NT_SUCCESS(Status = MmCopyFromUser(&Base, UserBase, sizeof(Base))) ||
         !NT_SUCCESS(Status = MmCopyFromUser(&Size, UserSize, sizeof(Size))) ||
-        !NT_SUCCESS(Status = MmProbeForWrite(UserOldProtect, sizeof(*UserOldProtect), 4)))
+        !NT_SUCCESS(Status = MmProbeForWrite(UserOldProtect, sizeof(*UserOldProtect), 4)) ||
+        !NT_SUCCESS(Status = ReferenceProcess(ProcessHandle, PROCESS_VM_OPERATION, &Process)))
         return Status;
 
     Status = MmProtectVirtualMemory(Process, &Base, &Size, NewProtect, &Old);
+    ObDereferenceObject(Process);
     if (!NT_SUCCESS(Status))
         return Status;
     MmCopyToUser(UserBase, &Base, sizeof(Base));
     MmCopyToUser(UserSize, &Size, sizeof(Size));
     return MmCopyToUser(UserOldProtect, &Old, sizeof(Old));
+}
+
+
+
+NTSTATUS NtQueryVirtualMemory(HANDLE ProcessHandle, const void *Address, ULONG InformationClass,
+                              void *UserBuffer, SIZE_T Length, SIZE_T *UserReturnLength)
+{
+    KPROCESS *Process;
+    MEMORY_BASIC_INFORMATION Info;
+    NTSTATUS Status;
+
+    if (InformationClass != 0)   // MemoryBasicInformation
+        return STATUS_INVALID_INFO_CLASS;
+    if (Length < sizeof(Info))
+        return STATUS_INFO_LENGTH_MISMATCH;
+    if (!NT_SUCCESS(Status = ReferenceProcess(ProcessHandle, PROCESS_QUERY_INFORMATION, &Process)))
+        return Status;
+    Status = MmQueryVirtualMemory(Process, Address, &Info);
+    ObDereferenceObject(Process);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (!NT_SUCCESS(Status = MmCopyToUser(UserBuffer, &Info, sizeof(Info))))
+        return Status;
+    if (UserReturnLength) {
+        SIZE_T Returned = sizeof(Info);
+        return MmCopyToUser(UserReturnLength, &Returned, sizeof(Returned));
+    }
+    return STATUS_SUCCESS;
 }

@@ -39,6 +39,7 @@ add_executable(onokrnl
     ob/obtest.c
     rtl/unicode.c
     ex/display.c
+    ex/obsvc.c
     ps/create.c
     ps/psmgr.c
     ps/sysfile.c

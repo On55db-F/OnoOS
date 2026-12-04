@@ -124,6 +124,28 @@ typedef struct {
     ACCESS_MASK GenericAll;
 } GENERIC_MAPPING;
 
+// Process and thread specific rights.
+#define PROCESS_TERMINATE                 0x0001u
+#define PROCESS_CREATE_THREAD             0x0002u
+#define PROCESS_VM_OPERATION              0x0008u
+#define PROCESS_VM_READ                   0x0010u
+#define PROCESS_VM_WRITE                  0x0020u
+#define PROCESS_DUP_HANDLE                0x0040u
+#define PROCESS_CREATE_PROCESS            0x0080u
+#define PROCESS_SET_INFORMATION           0x0200u
+#define PROCESS_QUERY_INFORMATION         0x0400u
+#define PROCESS_SUSPEND_RESUME            0x0800u
+#define PROCESS_QUERY_LIMITED_INFORMATION 0x1000u
+#define PROCESS_ALL_ACCESS                (STANDARD_RIGHTS_REQUIRED | SYNCHRONIZE | 0xFFFFu)
+#define THREAD_TERMINATE                  0x0001u
+#define THREAD_SUSPEND_RESUME             0x0002u
+#define THREAD_GET_CONTEXT                0x0008u
+#define THREAD_SET_CONTEXT                0x0010u
+#define THREAD_SET_INFORMATION            0x0020u
+#define THREAD_QUERY_INFORMATION          0x0040u
+#define THREAD_QUERY_LIMITED_INFORMATION  0x0800u
+#define THREAD_ALL_ACCESS                 (STANDARD_RIGHTS_REQUIRED | SYNCHRONIZE | 0xFFFFu)
+
 #define DIRECTORY_QUERY                 0x0001u
 #define DIRECTORY_TRAVERSE              0x0002u
 #define DIRECTORY_CREATE_OBJECT         0x0004u

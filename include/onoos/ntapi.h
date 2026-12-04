@@ -30,6 +30,32 @@ NTSYSAPI NTSTATUS NtProtectVirtualMemory(HANDLE ProcessHandle, void **BaseAddres
                                          ULONG NewProtect, ULONG *OldProtect);
 NTSYSAPI NTSTATUS NtYieldExecution(void);
 NTSYSAPI NTSTATUS NtQuerySystemTime(LARGE_INTEGER *SystemTime);
+NTSYSAPI NTSTATUS NtQueryVirtualMemory(HANDLE ProcessHandle, const void *BaseAddress, ULONG MemoryInformationClass,
+                                       void *MemoryInformation, SIZE_T Length, SIZE_T *ReturnLength);
+NTSYSAPI NTSTATUS NtClose(HANDLE Handle);
+NTSYSAPI NTSTATUS NtDuplicateObject(HANDLE SourceProcessHandle, HANDLE SourceHandle, HANDLE TargetProcessHandle,
+                                    HANDLE *TargetHandle, ACCESS_MASK DesiredAccess, ULONG HandleAttributes,
+                                    ULONG Options);
+NTSYSAPI NTSTATUS NtWaitForSingleObject(HANDLE Handle, BOOLEAN Alertable, const LARGE_INTEGER *Timeout);
+NTSYSAPI NTSTATUS NtWaitForMultipleObjects(ULONG Count, const HANDLE *Handles, WAIT_TYPE WaitType,
+                                           BOOLEAN Alertable, const LARGE_INTEGER *Timeout);
+NTSYSAPI NTSTATUS NtDelayExecution(BOOLEAN Alertable, const LARGE_INTEGER *DelayInterval);
+NTSYSAPI NTSTATUS NtCreateEvent(HANDLE *EventHandle, ACCESS_MASK DesiredAccess,
+                                const OBJECT_ATTRIBUTES *ObjectAttributes, EVENT_TYPE EventType,
+                                BOOLEAN InitialState);
+NTSYSAPI NTSTATUS NtOpenEvent(HANDLE *EventHandle, ACCESS_MASK DesiredAccess,
+                              const OBJECT_ATTRIBUTES *ObjectAttributes);
+NTSYSAPI NTSTATUS NtSetEvent(HANDLE EventHandle, LONG *PreviousState);
+NTSYSAPI NTSTATUS NtResetEvent(HANDLE EventHandle, LONG *PreviousState);
+NTSYSAPI NTSTATUS NtClearEvent(HANDLE EventHandle);
+
+// NtQueryVirtualMemory information classes, NtDuplicateObject options.
+#define MemoryBasicInformation    0
+#ifndef DUPLICATE_CLOSE_SOURCE
+#define DUPLICATE_CLOSE_SOURCE    0x00000001u
+#define DUPLICATE_SAME_ACCESS     0x00000002u
+#define DUPLICATE_SAME_ATTRIBUTES 0x00000004u
+#endif
 
 // Run-time library.
 NTSYSAPI void RtlInitUnicodeString(UNICODE_STRING *Destination, const WCHAR *Source);

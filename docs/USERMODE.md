@@ -10,13 +10,20 @@ Design note for the path from the kernel to the first user-mode process (Roadmap
 - Return through `SYSRET`, or `IRETQ` if the return address is not a canonical user address (Intel CPUs fault in ring 0 on `SYSRET` with a non-canonical `RCX`).
 - One list, `ONOOS_SYSTEM_SERVICES` in `include/onoos/syscall.h`, generates both the kernel dispatch table and the ntdll stubs. Numbers are private to OnoOS; programs call ntdll exports, as on Windows.
 
-Services so far: `NtTerminateProcess`, `NtTerminateThread`, `NtDisplayString`, `NtAllocateVirtualMemory`, `NtFreeVirtualMemory`, `NtProtectVirtualMemory`, `NtYieldExecution`, `NtQuerySystemTime`. Only the pseudo handles `NtCurrentProcess()`/`NtCurrentThread()` are accepted until the object manager hands out process and thread handles.
+Services so far:
+
+- processes and threads: `NtTerminateProcess`, `NtTerminateThread` (the current process/thread only), `NtYieldExecution`, `NtDelayExecution`;
+- memory: `NtAllocateVirtualMemory`, `NtFreeVirtualMemory`, `NtProtectVirtualMemory`, `NtQueryVirtualMemory` (`MemoryBasicInformation`);
+- objects and waits: `NtClose`, `NtDuplicateObject`, `NtWaitForSingleObject`, `NtWaitForMultipleObjects`, `NtCreateEvent`, `NtOpenEvent`, `NtSetEvent`, `NtResetEvent`, `NtClearEvent`;
+- other: `NtDisplayString`, `NtQuerySystemTime`.
+
+Handles are checked by the object manager with the caller's granted access; `OBJECT_ATTRIBUTES` and names are captured into kernel memory before use. Processes and threads are objects of the `Process` and `Thread` types and can be waited on.
 
 ## Process creation (`kernel/ps/`)
 
 `PsCreateUserProcess("ONOINIT.EXE")`:
 
-1. Creates the process (`EPROCESS`, with the kernel's `KPROCESS` first) and its address space.
+1. Creates the process and thread objects (`EPROCESS`/`ETHREAD`, with the kernel's `KPROCESS`/`KTHREAD` first), the address space and the handle table.
 2. Maps `NTDLL.DLL`, the executable, and every DLL they import, recursively (`kernel/mm/image.c`): headers validated, sections laid out, mapped at the preferred base if free or relocated otherwise (`IMAGE_REL_BASED_DIR64`), then each section gets its protection. **W^X:** a section that asks to be writable and executable is mapped without execute. **x86-64 only:** 32-bit images are refused with a clear message.
 3. Allocates the PEB, the TEB of the first thread (documented x64 offsets: `GS:[0x30]` = TEB, `GS:[0x60]` = PEB) and the user stack: `SizeOfStackReserve` reserved, `SizeOfStackCommit` committed at the top with a guard page below; the memory manager grows the stack on guard-page faults.
 4. Writes a read-only `ONOOS_START_INFO` page (`include/onoos/peb.h`) listing the mapped modules, dependencies first.
@@ -30,7 +37,7 @@ System files come from `\ONOOS\SYSTEM\` on the boot volume (`\SystemRoot\SYSTEM\
 
 ## Termination and faults
 
-`NtTerminateProcess` on the current process ends its thread; processes have one thread so far, so that ends the process. An exception raised in user mode (page fault, invalid opcode, ...) terminates the process with the matching status (`STATUS_ACCESS_VIOLATION`, ...) and a message on the console, since structured exception handling in user mode does not exist yet. The creator waits for the thread, then frees the address space.
+`NtTerminateProcess` on the current process ends its thread; processes have one thread so far, so that ends the process. An exception raised in user mode (page fault, invalid opcode, ...) terminates the process with the matching status (`STATUS_ACCESS_VIOLATION`, ...) and a message on the console, since structured exception handling in user mode does not exist yet. The last thread closes the process's handles; the creator waits for the thread and drops its references, and the process object's delete routine frees the address space.
 
 ## The first process: onoinit
 
@@ -39,5 +46,5 @@ System files come from `\ONOOS\SYSTEM\` on the boot volume (`\SystemRoot\SYSTEM\
 ## Not done yet
 
 - `NtCreateSection`/`NtMapViewOfSection` and loading DLLs at run time (`LdrLoadDll`), shared image pages, `PEB_LDR_DATA` module lists, TLS callbacks, ASLR.
-- Process and thread handles, `NtCreateUserProcess`, more than one thread per process.
+- `NtCreateUserProcess`/`NtCreateThreadEx`, more than one thread per process, terminating another process.
 - User-mode exception dispatch (`KiUserExceptionDispatcher`), APCs.

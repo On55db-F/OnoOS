@@ -31,8 +31,19 @@
     X(0x0004, NtFreeVirtualMemory, 4)           \
     X(0x0005, NtProtectVirtualMemory, 5)        \
     X(0x0006, NtYieldExecution, 0)              \
-    X(0x0007, NtQuerySystemTime, 1)
+    X(0x0007, NtQuerySystemTime, 1)             \
+    X(0x0008, NtQueryVirtualMemory, 6)          \
+    X(0x0009, NtClose, 1)                       \
+    X(0x000A, NtDuplicateObject, 7)             \
+    X(0x000B, NtWaitForSingleObject, 3)         \
+    X(0x000C, NtWaitForMultipleObjects, 5)      \
+    X(0x000D, NtDelayExecution, 2)              \
+    X(0x000E, NtCreateEvent, 5)                 \
+    X(0x000F, NtOpenEvent, 3)                   \
+    X(0x0010, NtSetEvent, 2)                    \
+    X(0x0011, NtResetEvent, 2)                  \
+    X(0x0012, NtClearEvent, 1)
 
-#define ONOOS_SYSTEM_SERVICE_COUNT 8
+#define ONOOS_SYSTEM_SERVICE_COUNT 19
 
 #endif
