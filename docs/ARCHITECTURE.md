@@ -37,17 +37,51 @@ Reading ReactOS source code and transcribing it, even with renamed variables or 
 
 ### Priorities
 
-- 64-bit first (x86-64), UEFI first
+- x86-64 only, UEFI only (see [Target platform](#target-platform))
 - NT 6+ / Windows 10-11 APIs as the target, not NT 5.x
 - Performance and low resource usage
 - Privacy (no telemetry component at all)
 - Testability: every component comes with tests that can run in CI
 
-### Open points
+### Decisions (2026-12-04)
 
-- **Drivers and the GPL kernel.** Whether the kernel licence gets an exception for third-party drivers that use only the documented driver interfaces. See [LICENSING.md](LICENSING.md#5-applications-and-drivers).
-- **Toolchain.** Which compiler produces PE/COFF images for the kernel, drivers and DLLs (for example LLVM/Clang with `lld-link`, MinGW-w64 GCC, or MSVC as an optional extra).
-- **Headers.** Which Windows API headers to use. Microsoft's SDK/WDK headers cannot be redistributed; options are OnoOS-written headers or third-party headers with a compatible licence (for example MinGW-w64's).
+- **Toolchain:** LLVM/Clang with `lld-link`, one pinned version. It produces PE32+ images directly (loader, kernel, drivers, DLLs) with the Microsoft x64 ABI, from Linux or Windows hosts. MSVC and MinGW-w64 GCC are not supported for building OnoOS.
+- **Languages:** C17, plus assembly only where C cannot do the job. No C++ in `boot/`, `kernel/` or `drivers/`; C++ may be used later in user-mode components whose API is C++/COM by nature (for example DirectX).
+- **Build system:** CMake (≥ 3.20) + Ninja. See [BUILDING.md](BUILDING.md).
+- **Headers:** OnoOS-written, from public documentation, in `include/` (LGPL-2.1-or-later). Never Microsoft SDK/WDK headers; MinGW-w64 headers are not imported. UEFI definitions in `boot/` are also written from the UEFI specification (no EDK II or gnu-efi import).
+- **Drivers and the GPL kernel (recommendation, waiting for sign-off):** add a narrow exception for third-party drivers that use only the documented Windows driver interfaces, before the first outside contribution to `kernel/` or `drivers/`. See [LICENSING.md](LICENSING.md#5-applications-and-drivers).
+
+## Target platform
+
+OnoOS targets **x86-64 only** (decided 2026-12-04).
+
+- **No 32-bit code.** No 32-bit kernel, no 32-bit build, no native 32-bit user mode, no 32-bit drivers (64-bit Windows does not load them either).
+- **32-bit applications later**, through a WoW64-like layer: 64-bit kernel, 32-bit user-mode code in compatibility mode, system calls thunked to the 64-bit `ntdll`. This is **out of scope for now** and will not start before Phase 4 of the [roadmap](../ROADMAP.md). Until then, the PE loader refuses 32-bit images with a clear error.
+- **Why:** much less work (one build, one set of tests), one clean ABI (Microsoft x64 calling convention, 64-bit pointers, no `int 2e` or 32-bit system-call paths), and guaranteed hardware security: every supported CPU has the NX/XD bit, so no-execute protection is always enabled.
+
+### CPU baseline
+
+x86-64 with NX/XD, `CMPXCHG16B` and `LAHF`/`SAHF` in long mode: the minimum of 64-bit Windows 10. OnoOS does not require SSE4.2 or POPCNT, so CPUs that Windows 11 rejects stay supported (modest-hardware goal). Newer instructions (AVX2, etc.) are used only after a runtime check.
+
+### Memory and protection
+
+- Long mode, 4-level paging (5-level paging later, if needed). Higher-half kernel.
+- `EFER.NXE` set by the loader before the kernel starts; every mapping is **W^X** (never writable and executable at once), in the kernel and in user mode.
+- SMEP and SMAP enabled when the CPU has them; no execution of user pages from kernel mode.
+- The kernel itself is built without SSE/AVX (`-mgeneral-regs-only`) and without a red zone (`-mno-red-zone`), so interrupts and system calls do not need to save the floating-point state.
+
+### Boot path
+
+1. UEFI firmware loads `EFI/BOOT/BOOTX64.EFI`, the OnoOS loader (PE32+ EFI application, `boot/`).
+2. The loader reads the kernel (a PE32+ native image, `kernel/`) from the EFI system partition, gets the memory map, the GOP framebuffer and the ACPI RSDP, builds the long-mode page tables, calls `ExitBootServices`, and jumps to the kernel with a boot information block.
+3. The kernel sets up GDT, TSS and IDT, masks the legacy 8259 PIC, uses the local APIC and IOAPIC, and logs to the serial port (COM1) and the framebuffer.
+4. The kernel prints `OnoOS: boot complete` on the serial port; the CI boot test waits for this marker.
+
+System calls use only `SYSCALL`/`SYSRET`. Legacy BIOS boot is not supported.
+
+### Bootable image
+
+A hybrid ISO (El Torito with an embedded FAT EFI system partition image), named `onoos-<version>-x86_64-vm-test-only.iso`, with a `WARNING.txt` (experimental, may lose data, no warranty). Built with `xorriso` and `mtools`; tested with QEMU + OVMF. It boots in QEMU, VirtualBox (EFI enabled), VMware (UEFI firmware) and Hyper-V Generation 2 with Secure Boot off.
 
 ## Licence boundary
 
@@ -55,13 +89,14 @@ The kernel side (boot loader, kernel, HAL, drivers, system programs) is GPL-2.0-
 
 ## Target layers
 
-- Boot loader (UEFI first, legacy BIOS optional)
+- Boot loader (UEFI only, x86-64)
 - Kernel / executive: object manager, process & thread manager, memory manager, I/O manager, security reference monitor
 - HAL
-- Driver model: WDM, then KMDF/UMDF
+- Driver model: WDM, then KMDF/UMDF (x64 drivers)
 - Native API: `ntdll`
 - Win32 subsystem: `kernel32`/`kernelbase`, `user32`, `gdi32`, `win32k`
-- Graphics: modern GPU drivers, DirectX via Vulkan translation (DXVK, VKD3D-Proton)
+- Graphics: GOP framebuffer and virtio-gpu in VMs first; then WDDM to load vendor x64 GPU drivers; DirectX via Vulkan translation (DXVK, VKD3D-Proton, subject to third-party approval)
+- Later, out of scope for now: WoW64-like layer for 32-bit applications
 - Shell & system apps
 
 ## Privacy principles
