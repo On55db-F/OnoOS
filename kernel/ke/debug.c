@@ -42,6 +42,15 @@ static const char *StopCodeName(uint32_t Code)
     case KE_STOP_PAGE_FAULT:       return "PAGE_FAULT_IN_KERNEL";
     case KE_STOP_POOL_CORRUPTION:  return "POOL_CORRUPTION";
     case KE_STOP_SELF_TEST_FAILED: return "BOOT_SELF_TEST_FAILED";
+    case KE_STOP_IRQL_NOT_LESS_OR_EQUAL: return "IRQL_NOT_LESS_OR_EQUAL";
+    case KE_STOP_SPIN_LOCK_ERROR:  return "SPIN_LOCK_ERROR";
+    case KE_STOP_INVALID_WAIT:     return "INVALID_WAIT";
+    case KE_STOP_MUTEX_NOT_OWNED:  return "MUTEX_NOT_OWNED";
+    case KE_STOP_SEMAPHORE_LIMIT:  return "SEMAPHORE_LIMIT_EXCEEDED";
+    case KE_STOP_SCHEDULER_ERROR:  return "SCHEDULER_ERROR";
+    case KE_STOP_HAL_INITIALIZATION: return "HAL_INITIALIZATION_FAILED";
+    case KE_STOP_OBJECT_MANAGER:   return "OBJECT_MANAGER_ERROR";
+    case KE_STOP_MEMORY_MANAGEMENT: return "MEMORY_MANAGEMENT";
     default:                       return "UNKNOWN";
     }
 }

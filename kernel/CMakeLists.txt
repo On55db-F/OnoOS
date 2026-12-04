@@ -10,11 +10,19 @@ add_executable(onokrnl
     ke/amd64/trap.c
     ke/init.c
     ke/debug.c
+    ke/irql.c
+    ke/interrupt.c
+    ke/clock.c
+    ke/sched.c
     hal/serial.c
     hal/pic.c
+    hal/apic.c
+    hal/ioapic.c
     mm/mminit.c
     mm/pfn.c
     mm/paging.c
+    mm/sysva.c
+    mm/fault.c
     ex/pool.c
     rtl/string.c
     rtl/print.c

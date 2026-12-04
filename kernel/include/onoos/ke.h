@@ -1,12 +1,25 @@
 // SPDX-FileCopyrightText: 2026 OnoOS contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// Kernel core (Ke) internal definitions for x86-64.
+// Kernel core (Ke): processor control region, IRQL, spin locks, DPCs,
+// dispatcher objects, threads, processes and the scheduler.
+//
+// The model follows the publicly documented NT design (Microsoft Learn driver
+// documentation, "Windows Internals"): IRQL is the x86-64 task priority
+// register (CR8), DISPATCH_LEVEL is a software interrupt, dispatcher objects
+// carry a signal state and a wait list. The structures are OnoOS's own and
+// are not binary compatible with Windows kernel structures.
 
 #ifndef ONOOS_KE_H
 #define ONOOS_KE_H
 
 #include <onoos/kernel.h>
+#include <onoos/list.h>
+#include <onoos/ntdef.h>
+
+// ---------------------------------------------------------------------------
+// Segments
+// ---------------------------------------------------------------------------
 
 // Segment selectors. The layout matches the documented selector values that
 // existing x86-64 Windows software expects (user CS = 0x33, user SS = 0x2B).
@@ -16,8 +29,10 @@
 #define KGDT_R3_DATA    0x28
 #define KGDT_R3_CODE    0x30
 #define KGDT_TSS        0x40
+#define RPL_USER        3
 
-// Register state saved by the exception stubs (lowest address first).
+// Register state saved by the trap and interrupt stubs (lowest address
+// first). The system-call entry builds the same frame with Vector = 0x1FF.
 typedef struct {
     uint64_t R15, R14, R13, R12, R11, R10, R9, R8;
     uint64_t Rbp, Rdi, Rsi, Rdx, Rcx, Rbx, Rax;
@@ -26,6 +41,13 @@ typedef struct {
     // Pushed by the CPU.
     uint64_t Rip, SegCs, RFlags, Rsp, SegSs;
 } KTRAP_FRAME;
+
+#define KI_SYSCALL_FRAME_VECTOR 0x1FF
+
+static inline KPROCESSOR_MODE KiFrameMode(const KTRAP_FRAME *F)
+{
+    return (F->SegCs & 3) ? UserMode : KernelMode;
+}
 
 // Boot self-test support: while armed, a page fault raised by an indirect
 // call is recovered by "returning" from the faulting call. Used to prove that
@@ -38,5 +60,493 @@ typedef struct {
 } KI_FAULT_PROBE;
 
 extern KI_FAULT_PROBE KiFaultProbe;
+
+// ---------------------------------------------------------------------------
+// IRQL
+// ---------------------------------------------------------------------------
+// The IRQL is the value of CR8. An interrupt vector V is masked while
+// IRQL >= V >> 4, so every IRQL owns the 16 vectors 0xN0-0xNF.
+
+typedef uint8_t KIRQL;
+
+#define PASSIVE_LEVEL   0
+#define LOW_LEVEL       0
+#define APC_LEVEL       1
+#define DISPATCH_LEVEL  2
+#define CMCI_LEVEL      5
+#define CLOCK_LEVEL     13
+#define IPI_LEVEL       14
+#define POWER_LEVEL     14
+#define PROFILE_LEVEL   15
+#define HIGH_LEVEL      15
+
+// Interrupt vectors.
+#define KI_DISPATCH_VECTOR   0x2F   // DISPATCH_LEVEL software interrupt (self-IPI)
+#define KI_DEVICE_VECTOR_MIN 0x30   // device interrupts: IRQL 3 .. 12
+#define KI_DEVICE_VECTOR_MAX 0xCF
+#define KI_CLOCK_VECTOR      0xD1   // local APIC timer
+#define KI_IPI_VECTOR        0xE1   // inter-processor requests (SMP, later)
+#define KI_APIC_ERROR_VECTOR 0xFE
+#define KI_SPURIOUS_VECTOR   0xFF
+
+static inline KIRQL KeGetCurrentIrql(void)
+{
+    uint64_t Cr8;
+    __asm__ volatile("mov %%cr8, %0" : "=r"(Cr8));
+    return (KIRQL)Cr8;
+}
+
+static inline void KiSetIrql(KIRQL Irql)
+{
+    __asm__ volatile("mov %0, %%cr8" : : "r"((uint64_t)Irql) : "memory");
+}
+
+// Raise: NewIrql must be >= the current IRQL. Lower: must be <= current.
+void KeRaiseIrql(KIRQL NewIrql, KIRQL *OldIrql);
+void KeLowerIrql(KIRQL NewIrql);
+KIRQL KeRaiseIrqlToDpcLevel(void);
+
+#define KeBugCheckIrqlAbove(Max) \
+    do { if (KeGetCurrentIrql() > (Max)) KeBugCheck(KE_STOP_IRQL_NOT_LESS_OR_EQUAL, KeGetCurrentIrql(), (Max), 0, 0); } while (0)
+
+static inline bool KeAreInterruptsEnabled(void)
+{
+    uint64_t Flags;
+    __asm__ volatile("pushfq; popq %0" : "=r"(Flags));
+    return Flags & 0x200;
+}
+
+static inline void KeEnableInterrupts(void) { __asm__ volatile("sti" ::: "memory"); }
+
+// Disables interrupts and returns whether they were enabled.
+static inline bool KeDisableInterruptsSave(void)
+{
+    bool Enabled = KeAreInterruptsEnabled();
+    __asm__ volatile("cli" ::: "memory");
+    return Enabled;
+}
+
+static inline void KeRestoreInterrupts(bool Enabled)
+{
+    if (Enabled)
+        __asm__ volatile("sti" ::: "memory");
+}
+
+// ---------------------------------------------------------------------------
+// Spin locks
+// ---------------------------------------------------------------------------
+
+typedef volatile uint64_t KSPIN_LOCK;
+
+void KeInitializeSpinLock(KSPIN_LOCK *Lock);
+// Raises to DISPATCH_LEVEL, then acquires.
+void KeAcquireSpinLock(KSPIN_LOCK *Lock, KIRQL *OldIrql);
+void KeReleaseSpinLock(KSPIN_LOCK *Lock, KIRQL OldIrql);
+// Caller already runs at DISPATCH_LEVEL or above.
+void KeAcquireSpinLockAtDpcLevel(KSPIN_LOCK *Lock);
+void KeReleaseSpinLockFromDpcLevel(KSPIN_LOCK *Lock);
+bool KeTryToAcquireSpinLockAtDpcLevel(KSPIN_LOCK *Lock);
+// Raises to Irql (>= DISPATCH_LEVEL, e.g. an interrupt's IRQL), then acquires.
+// Use for data shared with an interrupt service routine.
+KIRQL KeAcquireSpinLockRaiseToIrql(KSPIN_LOCK *Lock, KIRQL Irql);
+
+// ---------------------------------------------------------------------------
+// DPCs (deferred procedure calls), run at DISPATCH_LEVEL
+// ---------------------------------------------------------------------------
+
+typedef struct KDPC KDPC;
+typedef void (*KDEFERRED_ROUTINE)(KDPC *Dpc, void *DeferredContext, void *Arg1, void *Arg2);
+
+struct KDPC {
+    LIST_ENTRY DpcListEntry;
+    KDEFERRED_ROUTINE DeferredRoutine;
+    void *DeferredContext;
+    void *SystemArgument1;
+    void *SystemArgument2;
+    volatile bool Inserted;
+};
+
+void KeInitializeDpc(KDPC *Dpc, KDEFERRED_ROUTINE Routine, void *Context);
+// May be called at any IRQL (including from an ISR). Returns false if the
+// DPC was already queued.
+bool KeInsertQueueDpc(KDPC *Dpc, void *Arg1, void *Arg2);
+bool KeRemoveQueueDpc(KDPC *Dpc);
+
+// ---------------------------------------------------------------------------
+// Dispatcher objects
+// ---------------------------------------------------------------------------
+
+enum {
+    KObjectEventNotification = 0,
+    KObjectEventSynchronization = 1,
+    KObjectMutant = 2,
+    KObjectProcess = 3,
+    KObjectSemaphore = 5,
+    KObjectThread = 6,
+    KObjectTimerNotification = 8,
+    KObjectTimerSynchronization = 9,
+};
+
+typedef struct {
+    uint8_t Type;               // KObject*
+    uint8_t Reserved[3];
+    volatile int32_t SignalState;
+    LIST_ENTRY WaitListHead;    // KWAIT_BLOCK.WaitListEntry
+} DISPATCHER_HEADER;
+
+typedef struct KTHREAD KTHREAD;
+typedef struct KPROCESS KPROCESS;
+
+typedef struct KWAIT_BLOCK {
+    LIST_ENTRY WaitListEntry;   // in the object's WaitListHead
+    KTHREAD *Thread;
+    DISPATCHER_HEADER *Object;
+    uint16_t WaitKey;           // index in the wait array (STATUS_WAIT_0 + key)
+    uint8_t WaitType;           // WaitAny or WaitAll
+    uint8_t Reserved;
+} KWAIT_BLOCK;
+
+#define THREAD_WAIT_OBJECTS   3    // waits up to this many objects need no wait block array
+#define MAXIMUM_WAIT_OBJECTS  64
+
+typedef enum {
+    Executive = 0,
+    FreePage,
+    PageIn,
+    PoolAllocation,
+    DelayExecution,
+    Suspended,
+    UserRequest,
+    WrExecutive,
+    WrQueue = 15,
+    WrMutex = 29,
+} KWAIT_REASON;
+
+typedef struct {
+    DISPATCHER_HEADER Header;
+} KEVENT;
+
+typedef struct {
+    DISPATCHER_HEADER Header;   // SignalState: 1 = free, <= 0 = owned (recursion)
+    LIST_ENTRY MutantListEntry; // in the owner's MutantListHead
+    KTHREAD *OwnerThread;
+    bool Abandoned;
+    uint8_t ApcDisable;
+} KMUTANT;
+
+typedef KMUTANT KMUTEX;
+
+typedef struct {
+    DISPATCHER_HEADER Header;   // SignalState = count
+    int32_t Limit;
+} KSEMAPHORE;
+
+typedef struct KTIMER {
+    DISPATCHER_HEADER Header;
+    uint64_t DueTime;           // absolute interrupt time (100 ns units)
+    LIST_ENTRY TimerListEntry;
+    KDPC *Dpc;
+    uint32_t Period;            // milliseconds, 0 = one-shot
+    bool Inserted;
+} KTIMER;
+
+// Events.
+void KeInitializeEvent(KEVENT *Event, EVENT_TYPE Type, bool State);
+int32_t KeSetEvent(KEVENT *Event, KPRIORITY Increment, bool Wait);
+int32_t KeResetEvent(KEVENT *Event);
+void KeClearEvent(KEVENT *Event);
+int32_t KePulseEvent(KEVENT *Event, KPRIORITY Increment, bool Wait);
+int32_t KeReadStateEvent(KEVENT *Event);
+
+// Mutants (KMUTEX in driver terms). Abandoned when the owner terminates.
+void KeInitializeMutant(KMUTANT *Mutant, bool InitialOwner);
+void KeInitializeMutex(KMUTEX *Mutex, uint32_t Level);
+int32_t KeReleaseMutant(KMUTANT *Mutant, KPRIORITY Increment, bool Abandon, bool Wait);
+int32_t KeReleaseMutex(KMUTEX *Mutex, bool Wait);
+int32_t KeReadStateMutant(KMUTANT *Mutant);
+
+// Semaphores.
+void KeInitializeSemaphore(KSEMAPHORE *Semaphore, int32_t Count, int32_t Limit);
+// Returns the previous count; bug checks if the limit would be exceeded
+// (use KeReleaseSemaphoreEx for a status instead).
+int32_t KeReleaseSemaphore(KSEMAPHORE *Semaphore, KPRIORITY Increment, int32_t Adjustment, bool Wait);
+NTSTATUS KeReleaseSemaphoreEx(KSEMAPHORE *Semaphore, int32_t Adjustment, int32_t *PreviousCount);
+int32_t KeReadStateSemaphore(KSEMAPHORE *Semaphore);
+
+// Timers. DueTime < 0: relative (100 ns units); >= 0: absolute system time.
+void KeInitializeTimer(KTIMER *Timer);
+void KeInitializeTimerEx(KTIMER *Timer, TIMER_TYPE Type);
+bool KeSetTimer(KTIMER *Timer, LARGE_INTEGER DueTime, KDPC *Dpc);
+bool KeSetTimerEx(KTIMER *Timer, LARGE_INTEGER DueTime, int32_t PeriodMs, KDPC *Dpc);
+bool KeCancelTimer(KTIMER *Timer);
+bool KeReadStateTimer(KTIMER *Timer);
+
+// Waits. Timeout NULL = infinite; *Timeout == 0 = poll. Waits with a nonzero
+// timeout need IRQL <= APC_LEVEL; a zero-timeout poll is allowed at
+// DISPATCH_LEVEL. Returns STATUS_WAIT_0 + index, STATUS_ABANDONED_WAIT_0 +
+// index, STATUS_TIMEOUT or STATUS_ALERTED.
+NTSTATUS KeWaitForSingleObject(void *Object, KWAIT_REASON Reason, KPROCESSOR_MODE Mode,
+                               bool Alertable, const LARGE_INTEGER *Timeout);
+NTSTATUS KeWaitForMultipleObjects(uint32_t Count, void *Objects[], WAIT_TYPE WaitType,
+                                  KWAIT_REASON Reason, KPROCESSOR_MODE Mode, bool Alertable,
+                                  const LARGE_INTEGER *Timeout, KWAIT_BLOCK *WaitBlockArray);
+#define KeWaitForMutexObject KeWaitForSingleObject
+NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE Mode, bool Alertable, const LARGE_INTEGER *Interval);
+
+// ---------------------------------------------------------------------------
+// Processes and threads
+// ---------------------------------------------------------------------------
+
+typedef struct MM_ADDRESS_SPACE MM_ADDRESS_SPACE;
+typedef struct HANDLE_TABLE HANDLE_TABLE;
+
+// The Ke part of a process: its address space and handle table. ps/ embeds
+// it as the first member of EPROCESS.
+struct KPROCESS {
+    DISPATCHER_HEADER Header;       // signalled when the process ends
+    uint64_t DirectoryTableBase;    // physical address of the PML4
+    MM_ADDRESS_SPACE *AddressSpace; // user-mode VADs (NULL for the system process)
+    HANDLE_TABLE *ObjectTable;      // handles of this process
+    LIST_ENTRY ThreadListHead;      // KTHREAD.ThreadListEntry
+    KSPIN_LOCK ProcessLock;
+    KPRIORITY BasePriority;
+    volatile int32_t ThreadCount;
+    uint64_t KernelTime, UserTime;  // clock ticks
+    char ImageName[16];
+};
+
+typedef enum {
+    Initialized = 0,
+    Ready = 1,
+    Running = 2,
+    Standby = 3,
+    Terminated = 4,
+    Waiting = 5,
+} KTHREAD_STATE;
+
+typedef void (*KSTART_ROUTINE)(void *Context);
+
+#define LOW_PRIORITY               0
+#define LOW_REALTIME_PRIORITY      16
+#define HIGH_PRIORITY              31
+#define MAXIMUM_PRIORITY           32
+#define KE_DEFAULT_PRIORITY        8
+#define KE_SYSTEM_THREAD_PRIORITY  8
+
+#define KE_KERNEL_STACK_SIZE       (32 * 1024)
+
+// FXSAVE image (512 bytes, 16-byte aligned) for the user-mode x87/SSE state.
+typedef struct __attribute__((aligned(16))) {
+    uint8_t Data[512];
+} KFX_SAVE_AREA;
+
+struct KTHREAD {
+    DISPATCHER_HEADER Header;       // signalled when the thread terminates
+
+    // Context switch state. Offsets used by assembly: keep first.
+    uint64_t KernelRsp;             // saved RSP while switched out
+    uint64_t InitialStack;          // top of the kernel stack (TSS.Rsp0)
+    uint64_t StackLimit;            // lowest usable address of the kernel stack
+    uint64_t UserGsBase;            // user-mode GS base (the TEB), loaded on switch
+
+    KPROCESS *Process;              // owning process
+    KPROCESS *ActiveProcess;        // address space in use (differs while attached)
+    LIST_ENTRY ThreadListEntry;     // in Process->ThreadListHead
+
+    volatile uint8_t State;         // KTHREAD_STATE
+    int8_t Priority;
+    int8_t BasePriority;
+    int8_t Quantum;                 // clock ticks left
+    uint8_t WaitMode;               // KPROCESSOR_MODE
+    uint8_t WaitReason;
+    bool Alertable;
+    volatile bool Alerted;
+    bool AutoDelete;                // free the KTHREAD when it terminates
+    bool SystemThread;
+    uint8_t PreviousMode;           // KPROCESSOR_MODE of the current system service
+    uint8_t Reserved;
+
+    LIST_ENTRY QueueEntry;          // ready queue or reaper list
+    NTSTATUS WaitStatus;
+    KWAIT_BLOCK *WaitBlockList;
+    uint32_t WaitCount;
+    KWAIT_BLOCK WaitBlock[THREAD_WAIT_OBJECTS + 1];   // last one: timeout timer
+    KTIMER Timer;                   // wait timeouts and delays
+    LIST_ENTRY MutantListHead;      // owned mutants
+
+    KSTART_ROUTINE StartRoutine;
+    void *StartContext;
+    NTSTATUS ExitStatus;
+    void *Teb;                      // user-mode thread environment block (ps/)
+    uint64_t KernelTime, UserTime;  // clock ticks
+    uint64_t ContextSwitches;
+    char Name[16];
+
+    KFX_SAVE_AREA FxState;          // user x87/SSE state
+};
+
+// Processor control region, reached through GS in kernel mode. The first four
+// fields have fixed offsets used by the system-call entry.
+typedef struct KPCR {
+    struct KPCR *Self;              // gs:0x00
+    KTHREAD *CurrentThread;         // gs:0x08
+    uint64_t KernelRsp;             // gs:0x10  top of the current thread's kernel stack
+    uint64_t UserRspScratch;        // gs:0x18  user RSP saved by SYSCALL entry
+    uint32_t Number;                // processor number
+    uint32_t ApicId;
+    void *Tss;
+    KTHREAD *IdleThread;
+    KTHREAD *DeadThread;            // terminated thread whose stack must be freed
+    volatile bool QuantumEnd;
+    volatile bool ReschedulePending;
+    volatile bool TimerExpiryPending;
+    bool InDpc;
+    LIST_ENTRY DpcListHead;
+    KSPIN_LOCK DpcLock;             // taken with interrupts disabled
+    uint64_t InterruptCount;
+    uint64_t DpcCount;
+    uint64_t IdleTicks;
+} KPCR;
+
+_Static_assert(offsetof(KPCR, Self) == 0x00, "KPCR.Self must be at gs:0");
+_Static_assert(offsetof(KPCR, CurrentThread) == 0x08, "KPCR.CurrentThread must be at gs:8");
+_Static_assert(offsetof(KPCR, KernelRsp) == 0x10, "KPCR.KernelRsp must be at gs:0x10");
+_Static_assert(offsetof(KPCR, UserRspScratch) == 0x18, "KPCR.UserRspScratch must be at gs:0x18");
+_Static_assert(offsetof(KTHREAD, KernelRsp) == 0x18, "KTHREAD.KernelRsp is used by assembly");
+
+static inline KPCR *KeGetPcr(void)
+{
+    KPCR *Pcr;
+    __asm__ volatile("movq %%gs:0, %0" : "=r"(Pcr));
+    return Pcr;
+}
+
+static inline KTHREAD *KeGetCurrentThread(void)
+{
+    KTHREAD *Thread;
+    __asm__ volatile("movq %%gs:8, %0" : "=r"(Thread));
+    return Thread;
+}
+
+static inline KPROCESS *KeGetCurrentProcess(void)
+{
+    return KeGetCurrentThread()->Process;
+}
+
+static inline uint32_t KeGetCurrentProcessorNumber(void)
+{
+    return KeGetPcr()->Number;
+}
+
+extern KPROCESS KiSystemProcess;    // owns the kernel address space and system threads
+
+// Initialises a thread on a fresh kernel stack. It starts running
+// Routine(Context) at PASSIVE_LEVEL once readied, and terminates when Routine
+// returns. Process NULL = the system process.
+NTSTATUS KeInitializeThread(KTHREAD *Thread, KPROCESS *Process, KSTART_ROUTINE Routine,
+                            void *Context, KPRIORITY Priority, const char *Name);
+void KeReadyThread(KTHREAD *Thread);
+// Allocates, initialises and starts a kernel thread. If OutThread is NULL the
+// thread frees itself when it ends; otherwise the caller owns the KTHREAD and
+// frees it with KeDeleteThread once it has terminated (wait on it first).
+NTSTATUS KeCreateSystemThread(KSTART_ROUTINE Routine, void *Context, KPRIORITY Priority,
+                              const char *Name, KTHREAD **OutThread);
+void KeDeleteThread(KTHREAD *Thread);
+// Ends the current thread. Never returns.
+NORETURN void KeTerminateThread(NTSTATUS ExitStatus);
+KPRIORITY KeSetPriorityThread(KTHREAD *Thread, KPRIORITY Priority);
+KPRIORITY KeQueryPriorityThread(KTHREAD *Thread);
+bool KeAlertThread(KTHREAD *Thread, KPROCESSOR_MODE Mode);
+// Gives up the rest of the quantum. Returns STATUS_SUCCESS if another thread
+// ran, STATUS_NO_YIELD_PERFORMED otherwise.
+NTSTATUS KeYieldExecution(void);
+
+// Processes (Ke part). Process NULL in KeInitializeThread = KiSystemProcess.
+NTSTATUS KeInitializeProcess(KPROCESS *Process, KPRIORITY BasePriority, const char *Name);
+// Switches the current thread to Process's address space (attach) and back.
+typedef struct {
+    KPROCESS *SavedProcess;
+} KAPC_STATE;
+void KeStackAttachProcess(KPROCESS *Process, KAPC_STATE *State);
+void KeUnstackDetachProcess(KAPC_STATE *State);
+
+// Switches to user mode on the current thread: RIP, RSP, RCX = Arg1,
+// RFLAGS.IF set, CS 0x33, SS 0x2B. The user GS base is Thread->UserGsBase.
+NORETURN void KeEnterUserMode(uint64_t Rip, uint64_t Rsp, uint64_t Arg1);
+
+// Hook for exceptions raised in user mode (ps/ installs it). Returns true if
+// it handled the exception (frame updated for delivery to user mode).
+typedef bool (*KUSER_EXCEPTION_HANDLER)(KTRAP_FRAME *Frame, NTSTATUS Code, uint64_t FaultAddress);
+extern KUSER_EXCEPTION_HANDLER KeUserExceptionHandler;
+
+// ---------------------------------------------------------------------------
+// Time
+// ---------------------------------------------------------------------------
+
+#define KE_CLOCK_HZ             1000      // clock interrupt rate
+#define KE_QUANTUM_TICKS        20        // 20 ms time slice
+#define KE_100NS_PER_TICK       (10000000ULL / KE_CLOCK_HZ)
+
+extern volatile uint64_t KeTickCount;     // clock ticks since boot
+
+// 100 ns units since boot (monotonic).
+uint64_t KeQueryInterruptTime(void);
+// 100 ns units since 1601-01-01 UTC (from the RTC at boot + interrupt time).
+void KeQuerySystemTime(LARGE_INTEGER *CurrentTime);
+// High-resolution counter (TSC). Frequency in Hz if non-NULL.
+uint64_t KeQueryPerformanceCounter(uint64_t *Frequency);
+// Busy waits; usable at any IRQL.
+void KeStallExecutionProcessor(uint32_t Microseconds);
+
+// ---------------------------------------------------------------------------
+// Interrupts
+// ---------------------------------------------------------------------------
+
+typedef struct KINTERRUPT KINTERRUPT;
+// Returns true if the interrupt came from this routine's device.
+typedef bool (*KSERVICE_ROUTINE)(KINTERRUPT *Interrupt, void *ServiceContext);
+
+struct KINTERRUPT {
+    LIST_ENTRY InterruptListEntry;  // chain of routines sharing the vector
+    KSERVICE_ROUTINE ServiceRoutine;
+    void *ServiceContext;
+    KSPIN_LOCK SpinLock;            // acquire with KeAcquireInterruptSpinLock
+    uint32_t Vector;
+    KIRQL Irql;
+    bool Connected;
+    uint32_t Gsi;                   // 0xFFFFFFFF for MSI or internal vectors
+    uint64_t Count;
+};
+
+// Connects a service routine to a vector. Normally used through
+// HalConnectIsaInterrupt / HalConnectGsiInterrupt (hal.h).
+NTSTATUS KeConnectInterrupt(KINTERRUPT *Interrupt);
+void KeDisconnectInterrupt(KINTERRUPT *Interrupt);
+KIRQL KeAcquireInterruptSpinLock(KINTERRUPT *Interrupt);
+void KeReleaseInterruptSpinLock(KINTERRUPT *Interrupt, KIRQL OldIrql);
+// Runs Routine(Context) at the interrupt's IRQL holding its spin lock.
+bool KeSynchronizeExecution(KINTERRUPT *Interrupt, bool (*Routine)(void *Context), void *Context);
+
+// ---------------------------------------------------------------------------
+// Internal (Ki)
+// ---------------------------------------------------------------------------
+
+void KiInitializePcr(void);
+void KiInitializeInterrupts(void);
+void KiInitializeScheduler(void);
+void KiInitializeClock(void);
+void KiDispatchInterrupt(void);
+void KiClockInterrupt(KTRAP_FRAME *Frame);
+void KiRequestDispatchInterrupt(void);
+void KiSetKernelStack(uint64_t InitialStack);
+void KiTimerExpiration(void);
+uint64_t KiAcquireDispatcherLock(void);
+void KiReleaseDispatcherLock(uint64_t OldIrql);
+void KiSignalObject(DISPATCHER_HEADER *Object, KPRIORITY Increment);   // with the lock held
+void KiWaitTest(DISPATCHER_HEADER *Object, KPRIORITY Increment);
+void KiReadyThreadLocked(KTHREAD *Thread);
+void KiInsertTimer(KTIMER *Timer);
+void KiRemoveTimer(KTIMER *Timer);
+void KiFxInitialize(KFX_SAVE_AREA *Area);
 
 #endif

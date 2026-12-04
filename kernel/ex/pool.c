@@ -5,10 +5,12 @@
 // Memory comes from the physical page allocator in 64 KiB (or larger)
 // contiguous segments and is used through the direct map, so it is never
 // executable. Free blocks are kept in an address-ordered list and merged
-// with their neighbours. Not thread-safe yet (single processor, no
-// interrupts during boot).
+// with their neighbours. Protected by a spin lock: usable at IRQL <=
+// DISPATCH_LEVEL (like NonPagedPool).
 
-#include <onoos/kernel.h>
+#include <onoos/ke.h>
+
+static KSPIN_LOCK PoolLock;
 
 #define POOL_ALIGN        16
 #define POOL_SEGMENT_SIZE (64 * 1024)
@@ -74,10 +76,8 @@ void ExInitializePool(void)
         KeBugCheck(KE_STOP_NO_MEMORY, 2, 0, 0, 0);
 }
 
-void *ExAllocatePoolWithTag(size_t Size, uint32_t Tag)
+static void *AllocateLocked(size_t Size, uint32_t Tag)
 {
-    if (Size == 0)
-        return NULL;
     uint64_t Need = ALIGN_UP(Size, POOL_ALIGN) + sizeof(POOL_HEADER);
 
     for (int Attempt = 0; Attempt < 2; Attempt++) {
@@ -116,6 +116,25 @@ void *ExAllocatePoolWithTag(size_t Size, uint32_t Tag)
     return NULL;
 }
 
+void *ExAllocatePoolWithTag(size_t Size, uint32_t Tag)
+{
+    if (Size == 0 || Size > (1ULL << 40))
+        return NULL;
+    KIRQL Old;
+    KeAcquireSpinLock(&PoolLock, &Old);
+    void *P = AllocateLocked(Size, Tag);
+    KeReleaseSpinLock(&PoolLock, Old);
+    return P;
+}
+
+void *ExAllocatePoolZero(size_t Size, uint32_t Tag)
+{
+    void *P = ExAllocatePoolWithTag(Size, Tag);
+    if (P)
+        memset(P, 0, Size);
+    return P;
+}
+
 void ExFreePoolWithTag(void *Pointer, uint32_t Tag)
 {
     if (!Pointer)
@@ -123,9 +142,12 @@ void ExFreePoolWithTag(void *Pointer, uint32_t Tag)
     POOL_HEADER *Block = (POOL_HEADER *)Pointer - 1;
     if (Block->Magic != POOL_MAGIC_USED || (Tag && Block->Tag != Tag))
         KeBugCheck(KE_STOP_POOL_CORRUPTION, (uint64_t)Pointer, Block->Magic, Block->Tag, Tag);
+    KIRQL Old;
+    KeAcquireSpinLock(&PoolLock, &Old);
     BytesInUse -= Block->Size;
     LiveAllocations--;
     InsertFree(Block);
+    KeReleaseSpinLock(&PoolLock, Old);
 }
 
 void ExGetPoolStatistics(uint64_t *InUse, uint64_t *Reserved, uint64_t *Allocations)

@@ -7,6 +7,8 @@
 
 #include <onoos/mm.h>
 
+static KSPIN_LOCK PfnLock;
+
 static uint8_t *Bitmap;
 static uint64_t PageCount;     // pages covered by the bitmap
 static uint64_t FreePages;
@@ -105,7 +107,7 @@ void MiInitializePfnDatabase(LOADER_BLOCK *Lb)
     SearchHint = LOW_RESERVED_PAGES;
 }
 
-uint64_t MmAllocatePhysicalPages(uint64_t Count)
+static uint64_t AllocateLocked(uint64_t Count)
 {
     if (!Count || Count > FreePages)
         return 0;
@@ -130,8 +132,19 @@ uint64_t MmAllocatePhysicalPages(uint64_t Count)
     return 0;
 }
 
+uint64_t MmAllocatePhysicalPages(uint64_t Count)
+{
+    KIRQL Old;
+    KeAcquireSpinLock(&PfnLock, &Old);
+    uint64_t Pa = AllocateLocked(Count);
+    KeReleaseSpinLock(&PfnLock, Old);
+    return Pa;
+}
+
 void MmFreePhysicalPages(uint64_t Pa, uint64_t Count)
 {
+    KIRQL Old;
+    KeAcquireSpinLock(&PfnLock, &Old);
     for (uint64_t p = Pa / PAGE_SIZE; p < Pa / PAGE_SIZE + Count; p++) {
         if (p >= PageCount || !IsUsed(p))
             KeBugCheck(KE_STOP_NO_MEMORY, Pa, Count, p, 1);   // double free
@@ -140,6 +153,7 @@ void MmFreePhysicalPages(uint64_t Pa, uint64_t Count)
     }
     if (Pa / PAGE_SIZE < SearchHint)
         SearchHint = Pa / PAGE_SIZE;
+    KeReleaseSpinLock(&PfnLock, Old);
 }
 
 uint64_t MmGetFreePageCount(void)  { return FreePages; }

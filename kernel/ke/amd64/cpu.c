@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // Processor initialisation for the boot processor: required CPU features,
-// NX enable, write protection, GDT + TSS and the exception IDT.
+// NX enable, write protection, SSE for user mode, SMEP/SMAP, GDT + TSS, the
+// IDT (exceptions and interrupt vectors) and the processor control region
+// (KPCR) reached through GS.
 
 #include <onoos/ke.h>
 #include <onoos/amd64.h>
@@ -44,7 +46,11 @@ static __attribute__((aligned(16))) uint64_t KiGdt[10];
 static __attribute__((aligned(16))) KTSS64 KiTss;
 static __attribute__((aligned(16))) KIDT_ENTRY KiIdt[256];
 
+static KPCR KiBootPcr;
+bool KiSmapEnabled;
+
 extern const uint64_t KiTrapTable[32];
+extern const uint8_t KiInterruptStubs[];
 
 static void CheckProcessorFeatures(void)
 {
@@ -137,8 +143,58 @@ static void InitializeIdt(void)
         else if (v == 18) Ist = IST_MACHINE_CHECK;
         SetIdtEntry(v, KiTrapTable[v], Ist);
     }
+    for (unsigned v = 32; v < 256; v++)
+        SetIdtEntry(v, (uint64_t)(KiInterruptStubs + (v - 32) * 16), 0);
     KDESCRIPTOR Idtr = { sizeof(KiIdt) - 1, (uint64_t)KiIdt };
     __asm__ volatile("lidt %0" : : "m"(Idtr) : "memory");
+}
+
+// Kernel stack used on the next entry from user mode (TSS.Rsp0, and
+// KPCR.KernelRsp for the SYSCALL entry).
+void KiSetKernelStack(uint64_t InitialStack)
+{
+    KiTss.Rsp[0] = InitialStack;
+    KeGetPcr()->KernelRsp = InitialStack;
+}
+
+// GS points to the KPCR in kernel mode. KERNEL_GS_BASE holds the user GS
+// base (the TEB) and is exchanged by SWAPGS on every user/kernel transition.
+void KiInitializePcr(void)
+{
+    KPCR *Pcr = &KiBootPcr;
+    memset(Pcr, 0, sizeof(*Pcr));
+    Pcr->Self = Pcr;
+    Pcr->Number = 0;
+    Pcr->Tss = &KiTss;
+    InitializeListHead(&Pcr->DpcListHead);
+    KeWriteMsr(MSR_GS_BASE, (uint64_t)Pcr);
+    KeWriteMsr(MSR_KERNEL_GS_BASE, 0);
+    KeWriteMsr(MSR_FS_BASE, 0);
+    KiSetKernelStack((uint64_t)(KiBootStack + sizeof(KiBootStack)));
+}
+
+static void EnableFeatures(void)
+{
+    // x87/SSE for user mode (x64 code always uses SSE). The kernel itself is
+    // built without SSE; the user state is saved with FXSAVE on thread switch.
+    uint64_t Cr0 = KeReadCr0();
+    Cr0 = (Cr0 | CR0_MP | CR0_NE | CR0_WP) & ~(CR0_EM | CR0_TS);
+    KeWriteCr0(Cr0);
+    uint64_t Cr4 = KeReadCr4() | CR4_OSFXSR | CR4_OSXMMEXCPT;
+    __asm__ volatile("fninit");
+
+    uint32_t R[4];
+    KeCpuid(0, 0, R);
+    if (R[0] >= 7) {
+        KeCpuid(7, 0, R);
+        if (R[1] & (1u << 7))
+            Cr4 |= CR4_SMEP;          // never execute user pages in ring 0
+        if (R[1] & (1u << 20)) {
+            Cr4 |= CR4_SMAP;          // never touch user pages in ring 0 outside MmCopy*
+            KiSmapEnabled = true;
+        }
+    }
+    KeWriteCr4(Cr4);
 }
 
 void KeInitializeProcessor(void)
@@ -146,8 +202,13 @@ void KeInitializeProcessor(void)
     CheckProcessorFeatures();
 
     KeWriteMsr(MSR_EFER, KeReadMsr(MSR_EFER) | EFER_NXE);
-    KeWriteCr0(KeReadCr0() | CR0_WP);   // honour read-only pages in ring 0
+    EnableFeatures();
 
     InitializeGdt();
     InitializeIdt();
+    KiInitializePcr();
+
+    uint64_t Cr4 = KeReadCr4();
+    KdPrint("ke: SSE for user mode on; SMEP %s, SMAP %s\n", (Cr4 & CR4_SMEP) ? "on" : "off (no CPU support)",
+            (Cr4 & CR4_SMAP) ? "on" : "off (no CPU support)");
 }

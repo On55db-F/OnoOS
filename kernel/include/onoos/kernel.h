@@ -22,6 +22,7 @@
 #define ALIGN_UP(x, a)   (((x) + (a) - 1) & ~((uint64_t)(a) - 1))
 #define ALIGN_DOWN(x, a) ((x) & ~((uint64_t)(a) - 1))
 #define ARRAY_SIZE(a)    (sizeof(a) / sizeof((a)[0]))
+#define POOL_TAG(a, b, c, d) ((uint32_t)(a) | ((uint32_t)(b) << 8) | ((uint32_t)(c) << 16) | ((uint32_t)(d) << 24))
 
 #define NORETURN __attribute__((noreturn))
 #define PACKED   __attribute__((packed))
@@ -79,6 +80,15 @@ NORETURN void KeHaltSystem(void);
 #define KE_STOP_PAGE_FAULT            0x00000050
 #define KE_STOP_POOL_CORRUPTION       0x00000019
 #define KE_STOP_SELF_TEST_FAILED      0x000000E2
+#define KE_STOP_IRQL_NOT_LESS_OR_EQUAL 0x0000000A
+#define KE_STOP_SPIN_LOCK_ERROR       0x0000000F
+#define KE_STOP_INVALID_WAIT          0x00000004
+#define KE_STOP_MUTEX_NOT_OWNED       0x00000041
+#define KE_STOP_SEMAPHORE_LIMIT       0x0000002D
+#define KE_STOP_SCHEDULER_ERROR       0x000000F7
+#define KE_STOP_HAL_INITIALIZATION    0x0000005C
+#define KE_STOP_OBJECT_MANAGER        0x00000018
+#define KE_STOP_MEMORY_MANAGEMENT     0x0000001A
 
 // mm
 void MmInitialize(LOADER_BLOCK *Lb);
@@ -89,7 +99,8 @@ uint64_t MmGetTotalPageCount(void);
 
 // ex
 void ExInitializePool(void);
-void *ExAllocatePoolWithTag(size_t Size, uint32_t Tag);
+void *ExAllocatePoolWithTag(size_t Size, uint32_t Tag);   // nonpaged, IRQL <= DISPATCH_LEVEL
+void *ExAllocatePoolZero(size_t Size, uint32_t Tag);
 void ExFreePoolWithTag(void *Block, uint32_t Tag);
 void ExGetPoolStatistics(uint64_t *BytesInUse, uint64_t *BytesReserved, uint64_t *Allocations);
 
