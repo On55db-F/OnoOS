@@ -19,7 +19,10 @@ static void PrintBanner(void)
     VidSetColor(VID_COLOR_TEXT, VID_COLOR_BG);
 }
 
-static void Check(bool Ok, const char *What)
+void KiRunSchedulerSelfTests(void);
+static void KiPhase1Initialize(LOADER_BLOCK *Lb);
+
+void KiSelfTestCheck(bool Ok, const char *What)
 {
     VidSetColor(Ok ? VID_COLOR_OK : VID_COLOR_WARNING, VID_COLOR_BG);
     KdPrint("  [%s] ", Ok ? " OK " : "FAIL");
@@ -28,6 +31,7 @@ static void Check(bool Ok, const char *What)
     if (!Ok)
         KeBugCheck(KE_STOP_SELF_TEST_FAILED, 0, 0, 0, 0);
 }
+#define Check KiSelfTestCheck
 
 static volatile int DpcRuns;
 static volatile KIRQL DpcIrql;
@@ -89,6 +93,8 @@ static void TestSystemVa(void)
 static void RunSelfTests(void)
 {
     KdPrint("Boot self-tests:\n");
+    uint64_t InUse0, Reserved0, Count0;
+    ExGetPoolStatistics(&InUse0, &Reserved0, &Count0);
 
     // Exceptions: a breakpoint must come back through the IDT.
     __asm__ volatile("int3");
@@ -132,7 +138,7 @@ static void RunSelfTests(void)
 
     uint64_t InUse, Reserved, Count;
     ExGetPoolStatistics(&InUse, &Reserved, &Count);
-    Check(InUse == 0 && Count == 0, "pool: no leaks after the tests");
+    Check(InUse == InUse0 && Count == Count0, "pool: no leaks after the tests");
 
     // Physical allocator round trip.
     uint64_t Before = MmGetFreePageCount();
@@ -150,6 +156,7 @@ static void RunSelfTests(void)
 
     TestInterrupts();
     TestSystemVa();
+    KiRunSchedulerSelfTests();
 }
 
 void KiInitializeKernel(uint64_t LoaderBlockPa)
@@ -189,6 +196,11 @@ void KiInitializeKernel(uint64_t LoaderBlockPa)
     ExInitializePool();
     KdPrint("ex: pool ready\n");
 
+    // Threads: the boot code becomes the first thread of the system process.
+    KiInitializeScheduler();
+    KdPrint("ke: scheduler ready (%u priorities, %u ms quantum, %u KiB kernel stacks)\n",
+            MAXIMUM_PRIORITY, KE_QUANTUM_TICKS * 1000 / KE_CLOCK_HZ, (unsigned)(KE_KERNEL_STACK_SIZE >> 10));
+
     // Interrupts: local APIC, IOAPIC, clock. IRQL stays HIGH until all is set.
     KiInitializeInterrupts();
     HalInitializeLocalApic();
@@ -199,6 +211,15 @@ void KiInitializeKernel(uint64_t LoaderBlockPa)
     KeEnableInterrupts();
     KdPrint("ke: interrupts enabled, IRQL %u\n\n", KeGetCurrentIrql());
 
+    KiPhase1Initialize(Lb);
+}
+
+// Phase 1 runs in the initialisation thread at PASSIVE_LEVEL, with
+// interrupts, the scheduler, waits and timers available. Executive
+// components start here; the thread ends after the boot is complete and the
+// processor idles until other threads have work.
+static void KiPhase1Initialize(LOADER_BLOCK *Lb)
+{
     RunSelfTests();
 
     uint64_t InUse, Reserved, Count;
@@ -210,6 +231,6 @@ void KiInitializeKernel(uint64_t LoaderBlockPa)
     VidSetColor(VID_COLOR_OK, VID_COLOR_BG);
     KdPrint("\nOnoOS: boot complete\n");
     VidSetColor(VID_COLOR_TEXT, VID_COLOR_BG);
-    KdPrint("Nothing more to run yet: the system is halted. You can turn off the VM.\n");
-    KeHaltSystem();
+    KdPrint("Nothing more to run yet: the system is idle. You can turn off the VM.\n");
+    KeTerminateThread(STATUS_SUCCESS);
 }

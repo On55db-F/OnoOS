@@ -14,6 +14,8 @@ add_executable(onokrnl
     ke/interrupt.c
     ke/clock.c
     ke/sched.c
+    ke/wait.c
+    ke/selftest.c
     hal/serial.c
     hal/pic.c
     hal/apic.c
