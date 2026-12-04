@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: 2026 OnoOS contributors
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# onoinit.exe: the first user-mode process (native subsystem), started by the
+# kernel at the end of its initialisation.
+add_executable(onoinit onoinit.c)
+set_target_properties(onoinit PROPERTIES OUTPUT_NAME "ONOINIT" SUFFIX ".EXE")
+target_compile_options(onoinit PRIVATE ${ONOOS_USER_FLAGS})
+target_link_options(onoinit PRIVATE
+    ${ONOOS_LINK_FLAGS}
+    -Wl,/subsystem:native
+    -Wl,/entry:NtProcessStartup
+    -Wl,/dynamicbase
+    ${ONOOS_NTDLL_IMPLIB}
+)
+add_dependencies(onoinit ntdll)
+# Relink when ntdll (and so its import library) changes.
+set_property(TARGET onoinit APPEND PROPERTY LINK_DEPENDS $<TARGET_FILE:ntdll>)

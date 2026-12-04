@@ -11,7 +11,7 @@
 #include <stdint.h>
 
 #define ONOOS_LOADER_BLOCK_SIGNATURE 0x4B4C424F4E4F4E4FULL  // "ONONOBLK"
-#define ONOOS_LOADER_BLOCK_VERSION   1
+#define ONOOS_LOADER_BLOCK_VERSION   2
 
 // Virtual memory layout set up by the loader and kept by the kernel.
 #define ONOOS_DIRECT_MAP_BASE  0xFFFF800000000000ULL  // all RAM, PML4 slot 256
@@ -60,6 +60,17 @@ typedef struct {
     uint32_t PixelFormat;       // LbPixel*
 } LB_FRAMEBUFFER;
 
+// A file preloaded by the loader from \ONOOS\SYSTEM\ (fallback until the
+// kernel has its own storage and file system drivers).
+#define LB_BOOT_FILE_NAME_LENGTH 32
+#define LB_MAX_BOOT_FILES        16
+
+typedef struct {
+    char     Name[LB_BOOT_FILE_NAME_LENGTH];  // upper case, e.g. "NTDLL.DLL"
+    uint64_t PhysicalBase;                    // page aligned
+    uint64_t Size;                            // bytes
+} LB_BOOT_FILE;
+
 typedef struct {
     uint64_t Signature;         // ONOOS_LOADER_BLOCK_SIGNATURE
     uint32_t Version;           // ONOOS_LOADER_BLOCK_VERSION
@@ -82,6 +93,11 @@ typedef struct {
     uint32_t Reserved1;
 
     char CommandLine[256];      // ASCII, NUL terminated
+
+    // Version 2.
+    uint64_t BootFiles;         // physical address of LB_BOOT_FILE[BootFileCount]
+    uint32_t BootFileCount;
+    uint32_t Reserved2;
 } LOADER_BLOCK;
 
 #endif

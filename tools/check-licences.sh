@@ -24,7 +24,7 @@ expected_licence() {
 
 while IFS= read -r -d '' file; do
     case "$file" in
-        *.c|*.h|*.S|*.s|*.asm|*.in|*.cmake|CMakeLists.txt|*/CMakeLists.txt|*.sh|*.py|*.yml|*.yaml|*Dockerfile) ;;
+        *.c|*.h|*.S|*.s|*.asm|*.def|*.in|*.cmake|CMakeLists.txt|*/CMakeLists.txt|*.sh|*.py|*.yml|*.yaml|*Dockerfile) ;;
         *) continue ;;
     esac
     want="$(expected_licence "$file")"

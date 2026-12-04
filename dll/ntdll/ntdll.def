@@ -1,0 +1,40 @@
+; SPDX-FileCopyrightText: 2026 OnoOS contributors
+; SPDX-License-Identifier: LGPL-2.1-or-later
+;
+; Exports of the OnoOS ntdll.dll.
+LIBRARY ntdll.dll
+EXPORTS
+    ; System services
+    NtAllocateVirtualMemory
+    NtDisplayString
+    NtFreeVirtualMemory
+    NtProtectVirtualMemory
+    NtQuerySystemTime
+    NtTerminateProcess
+    NtTerminateThread
+    NtYieldExecution
+    ZwAllocateVirtualMemory=NtAllocateVirtualMemory
+    ZwDisplayString=NtDisplayString
+    ZwFreeVirtualMemory=NtFreeVirtualMemory
+    ZwProtectVirtualMemory=NtProtectVirtualMemory
+    ZwQuerySystemTime=NtQuerySystemTime
+    ZwTerminateProcess=NtTerminateProcess
+    ZwTerminateThread=NtTerminateThread
+    ZwYieldExecution=NtYieldExecution
+    ; Loader
+    LdrGetProcedureAddress
+    LdrInitializeThunk
+    ; Run-time library
+    RtlCompareMemory
+    RtlGetCurrentPeb
+    RtlInitAnsiString
+    RtlInitUnicodeString
+    ; C run-time routines
+    _snprintf
+    _vsnprintf
+    memcmp
+    memcpy
+    memmove
+    memset
+    strlen
+    wcslen

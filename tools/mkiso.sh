@@ -6,7 +6,8 @@
 #
 # Layout:
 #   ISO 9660 + Joliet, El Torito UEFI boot entry -> efiboot.img (FAT ESP)
-#   efiboot.img:  EFI/BOOT/BOOTX64.EFI, EFI/BOOT/BOOTIA32.EFI (notice only), ONOOS/SYSTEM/ONOKRNL.EXE, WARNING.txt
+#   efiboot.img:  EFI/BOOT/BOOTX64.EFI, EFI/BOOT/BOOTIA32.EFI (notice only), ONOOS/SYSTEM/ONOKRNL.EXE,
+#                 ONOOS/SYSTEM/<each --system-file> (NTDLL.DLL, ONOINIT.EXE, ...), WARNING.txt
 #   ISO root:     WARNING.txt, efiboot.img
 # The image is also a hybrid GPT disk, so it can be attached as a disk.
 #
@@ -16,17 +17,19 @@
 set -euo pipefail
 
 usage() {
-    echo "usage: $0 --loader BOOTX64.EFI [--ia32-notice BOOTIA32.EFI] --kernel ONOKRNL.EXE --warning WARNING.txt" \
+    echo "usage: $0 --loader BOOTX64.EFI [--ia32-notice BOOTIA32.EFI] --kernel ONOKRNL.EXE [--system-file FILE]... --warning WARNING.txt" \
          "--version X.Y.Z --work DIR --output FILE.iso" >&2
     exit 2
 }
 
 LOADER= IA32= KERNEL= WARNING= VERSION= WORK= OUTPUT=
+SYSTEM_FILES=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --loader)  LOADER=$2; shift 2 ;;
         --ia32-notice) IA32=$2; shift 2 ;;
         --kernel)  KERNEL=$2; shift 2 ;;
+        --system-file) SYSTEM_FILES+=("$2"); shift 2 ;;
         --warning) WARNING=$2; shift 2 ;;
         --version) VERSION=$2; shift 2 ;;
         --work)    WORK=$2; shift 2 ;;
@@ -50,7 +53,11 @@ mkdir -p "$WORK/root"
 ESP="$WORK/root/efiboot.img"
 
 # FAT ESP image: size = payload + 1 MiB of slack, at least 4 MiB.
-payload_kib=$(( ( $(stat -c %s "$LOADER") + ${IA32:+$(stat -c %s "$IA32") +} $(stat -c %s "$KERNEL") + $(stat -c %s "$WARNING") ) / 1024 ))
+payload_bytes=$(( $(stat -c %s "$LOADER") + ${IA32:+$(stat -c %s "$IA32") +} $(stat -c %s "$KERNEL") + $(stat -c %s "$WARNING") ))
+for f in "${SYSTEM_FILES[@]}"; do
+    payload_bytes=$(( payload_bytes + $(stat -c %s "$f") ))
+done
+payload_kib=$(( payload_bytes / 1024 ))
 esp_kib=$(( payload_kib + 1024 ))
 [ "$esp_kib" -lt 4096 ] && esp_kib=4096
 
@@ -62,6 +69,10 @@ if [ -n "$IA32" ]; then
     mcopy -i "$ESP" -m "$IA32" ::/EFI/BOOT/BOOTIA32.EFI
 fi
 mcopy -i "$ESP" -m "$KERNEL"  ::/ONOOS/SYSTEM/ONOKRNL.EXE
+for f in "${SYSTEM_FILES[@]}"; do
+    # 8.3-friendly upper-case names, as the loader and kernel look them up.
+    mcopy -i "$ESP" -m "$f" "::/ONOOS/SYSTEM/$(basename "$f" | tr '[:lower:]' '[:upper:]')"
+done
 mcopy -i "$ESP" -m "$WARNING" ::/WARNING.TXT
 
 cp "$WARNING" "$WORK/root/WARNING.txt"

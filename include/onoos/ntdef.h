@@ -51,6 +51,15 @@ typedef struct {
     WCHAR *Buffer;
 } UNICODE_STRING;
 
+// Counted 8-bit string (ANSI_STRING / STRING). Length and MaximumLength are
+// in bytes; Buffer is not necessarily NUL terminated.
+typedef struct {
+    uint16_t Length;
+    uint16_t MaximumLength;
+    uint32_t Pad;
+    char *Buffer;
+} ANSI_STRING;
+
 #define RTL_CONSTANT_STRING(s) { sizeof(s) - sizeof((s)[0]), sizeof(s), 0, (WCHAR *)(s) }
 
 typedef struct {
@@ -188,6 +197,7 @@ typedef struct {
 
 _Static_assert(sizeof(MEMORY_BASIC_INFORMATION) == 48, "x64 MEMORY_BASIC_INFORMATION layout");
 _Static_assert(sizeof(OBJECT_ATTRIBUTES) == 48, "x64 OBJECT_ATTRIBUTES layout");
+_Static_assert(sizeof(ANSI_STRING) == 16, "x64 ANSI_STRING layout");
 _Static_assert(sizeof(UNICODE_STRING) == 16, "x64 UNICODE_STRING layout");
 
 #endif

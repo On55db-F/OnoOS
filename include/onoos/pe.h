@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: 2026 OnoOS contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later
 //
 // Minimal PE32+ (PE/COFF) definitions, written from the public Microsoft
-// "PE Format" specification. Only what the loader and kernel need.
+// "PE Format" specification. Only what the boot loader, the kernel image
+// mapper and the ntdll loader need. Shared by the kernel and user mode, hence
+// in include/ (LGPL-2.1-or-later).
 
 #ifndef ONOOS_PE_H
 #define ONOOS_PE_H
@@ -14,12 +16,28 @@
 #define PE_MACHINE_AMD64      0x8664
 #define PE_OPT_MAGIC_PE32PLUS 0x020B
 
+#define PE_MACHINE_I386      0x014C
+#define PE_OPT_MAGIC_PE32     0x010B
+
+// FileHeader.Characteristics
+#define PE_FILE_EXECUTABLE_IMAGE      0x0002u
+#define PE_FILE_RELOCS_STRIPPED       0x0001u
+#define PE_FILE_DLL                   0x2000u
+
+// OptionalHeader.Subsystem
+#define PE_SUBSYSTEM_NATIVE           1
+#define PE_SUBSYSTEM_WINDOWS_GUI      2
+#define PE_SUBSYSTEM_WINDOWS_CUI      3
+
 #define PE_SCN_CNT_UNINITIALIZED_DATA 0x00000080u
 #define PE_SCN_MEM_EXECUTE            0x20000000u
 #define PE_SCN_MEM_READ               0x40000000u
 #define PE_SCN_MEM_WRITE              0x80000000u
 
+#define PE_DIR_EXPORT    0
+#define PE_DIR_IMPORT    1
 #define PE_DIR_BASERELOC 5
+#define PE_DIR_IAT       12
 
 #define PE_REL_BASED_ABSOLUTE 0
 #define PE_REL_BASED_DIR64    10
@@ -102,6 +120,35 @@ typedef struct {
     uint32_t BlockSize;
     // Followed by uint16_t entries: type in the top 4 bits, offset in the low 12.
 } PE_BASE_RELOCATION_BLOCK;
+
+typedef struct {
+    uint32_t Characteristics;
+    uint32_t TimeDateStamp;
+    uint16_t MajorVersion;
+    uint16_t MinorVersion;
+    uint32_t Name;                  // RVA of the DLL name
+    uint32_t Base;                  // first ordinal
+    uint32_t NumberOfFunctions;
+    uint32_t NumberOfNames;
+    uint32_t AddressOfFunctions;    // RVA of uint32_t[NumberOfFunctions]
+    uint32_t AddressOfNames;        // RVA of uint32_t[NumberOfNames], sorted
+    uint32_t AddressOfNameOrdinals; // RVA of uint16_t[NumberOfNames]
+} PE_EXPORT_DIRECTORY;
+
+typedef struct {
+    uint32_t OriginalFirstThunk;    // RVA of the import lookup table
+    uint32_t TimeDateStamp;
+    uint32_t ForwarderChain;
+    uint32_t Name;                  // RVA of the DLL name
+    uint32_t FirstThunk;            // RVA of the import address table
+} PE_IMPORT_DESCRIPTOR;
+
+#define PE_IMPORT_BY_ORDINAL64 0x8000000000000000ULL
+
+typedef struct {
+    uint16_t Hint;
+    char     Name[1];               // NUL terminated
+} PE_IMPORT_BY_NAME;
 
 static inline PE_SECTION_HEADER *PeFirstSection(PE_NT_HEADERS64 *Nt)
 {
