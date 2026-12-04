@@ -73,9 +73,10 @@ x86-64 with NX/XD, `CMPXCHG16B` and `LAHF`/`SAHF` in long mode: the minimum of 6
 ### Boot path
 
 1. UEFI firmware loads `EFI/BOOT/BOOTX64.EFI`, the OnoOS loader (PE32+ EFI application, `boot/`).
-2. The loader reads the kernel (a PE32+ native image, `kernel/`) from the EFI system partition, gets the memory map, the GOP framebuffer and the ACPI RSDP, builds the long-mode page tables, calls `ExitBootServices`, and jumps to the kernel with a boot information block.
+2. The loader reads the kernel (a PE32+ native image, `kernel/`) from the EFI system partition, preloads the first user-mode files (`NTDLL.DLL`, `ONOINIT.EXE`) until the kernel can read files itself, gets the memory map, the GOP framebuffer and the ACPI RSDP, builds the long-mode page tables, calls `ExitBootServices`, and jumps to the kernel with a boot information block.
 3. The kernel sets up GDT, TSS and IDT, masks the legacy 8259 PIC, uses the local APIC and IOAPIC, and logs to the serial port (COM1) and the framebuffer.
-4. The kernel prints `OnoOS: boot complete` on the serial port; the CI boot test waits for this marker.
+4. The kernel starts the first user-mode process, `onoinit.exe` (native subsystem, on top of `ntdll.dll`), and waits for it. See [USERMODE.md](USERMODE.md).
+5. When `onoinit` exits successfully, the kernel prints `OnoOS: boot complete` on the serial port; the CI boot test waits for this marker and for `onoinit`'s own output.
 
 System calls use only `SYSCALL`/`SYSRET`. Legacy BIOS boot is not supported.
 

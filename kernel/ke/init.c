@@ -10,6 +10,7 @@
 #include <onoos/amd64.h>
 #include <onoos/version.h>
 #include <onoos/io.h>
+#include <onoos/ps.h>
 
 
 static void PrintBanner(void)
@@ -227,6 +228,15 @@ static void KiPhase1Initialize(LOADER_BLOCK *Lb)
 
     // ACPI, PCI, storage, file systems, keyboard.
     IoInitSystem(Lb);
+
+    // User mode: system calls, then the first process (onoinit). Like the
+    // session manager on Windows, it must succeed for the boot to complete.
+    KdPrint("\n");
+    KiInitializeSystemCalls();
+    PsInitialize(Lb);
+    NTSTATUS InitStatus = PsRunInitialProcess();
+    if (!NT_SUCCESS(InitStatus))
+        KeBugCheck(KE_STOP_SESSION_INIT_FAILED, (uint64_t)(uint32_t)InitStatus, 0, 0, 0);
 
     uint64_t InUse, Reserved, Count;
     ExGetPoolStatistics(&InUse, &Reserved, &Count);

@@ -3,8 +3,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
 # Automated boot test: boots the ISO headless in QEMU + OVMF and waits for the
-# kernel's "OnoOS: boot complete" marker on COM1. Fails on timeout or on a
-# kernel STOP. The serial log is kept next to the ISO (or in $SERIAL_LOG).
+# kernel's "OnoOS: boot complete" marker on COM1, which the kernel prints once
+# the first user-mode process (onoinit) has run and exited successfully. Fails
+# on timeout, on a kernel STOP, or if onoinit's own marker is missing. The serial log is kept next to the ISO (or in $SERIAL_LOG).
 #   tools/smoke-test.sh ISO [timeout-seconds]
 
 set -euo pipefail
@@ -17,6 +18,7 @@ QEMU="${QEMU:-qemu-system-x86_64}"
 LOG="${SERIAL_LOG:-${ISO%.iso}-serial.log}"
 SCREENSHOT="${SCREENSHOT:-${ISO%.iso}-screen.ppm}"
 MARKER="OnoOS: boot complete"
+USER_MARKER="onoinit: user mode is working"
 find_ovmf
 
 work="$(mktemp -d)"
@@ -52,6 +54,10 @@ fi
 echo "----- serial log ($LOG) -----"
 tr -d '\r' < "$LOG" | sed 's/\x1b\[[0-9;?]*[A-Za-z]//g'
 echo "-----------------------------"
+if [ "$result" -eq 0 ] && ! grep -q "$USER_MARKER" "$LOG"; then
+    echo "smoke-test: FAIL (kernel booted, but no \"$USER_MARKER\" from user mode)" >&2
+    exit 1
+fi
 if [ "$result" -eq 0 ]; then
     echo "smoke-test: PASS (found \"$MARKER\")"
 else

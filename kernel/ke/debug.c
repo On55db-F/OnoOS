@@ -38,6 +38,7 @@ static const char *StopCodeName(uint32_t Code)
     case KE_STOP_UNEXPECTED_TRAP:  return "UNEXPECTED_KERNEL_TRAP";
     case KE_STOP_NO_NX_SUPPORT:    return "UNSUPPORTED_PROCESSOR (no NX/XD bit)";
     case KE_STOP_BAD_LOADER_BLOCK: return "INVALID_LOADER_BLOCK";
+    case KE_STOP_SESSION_INIT_FAILED: return "SESSION_INITIALIZATION_FAILED (onoinit)";
     case KE_STOP_NO_MEMORY:        return "INSUFFICIENT_MEMORY";
     case KE_STOP_PAGE_FAULT:       return "PAGE_FAULT_IN_KERNEL";
     case KE_STOP_POOL_CORRUPTION:  return "POOL_CORRUPTION";

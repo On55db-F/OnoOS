@@ -68,11 +68,24 @@ static bool CheckVirtualMemory(void)
     return true;
 }
 
+// Uses about Depth KiB of stack, beyond the initially committed part, so the
+// kernel must grow the stack on guard-page faults.
+static __attribute__((noinline)) uint32_t UseStack(uint32_t Depth)
+{
+    volatile uint8_t Frame[1024];
+    for (unsigned i = 0; i < sizeof(Frame); i += 256)
+        Frame[i] = (uint8_t)Depth;
+    return Depth ? Frame[0] + UseStack(Depth - 1) : 0;
+}
+
+// A table of pointers: the image needs base relocations if it is moved.
+static const char *const Words[] = { "hello", "from", "user", "mode!" };
+
 NTSTATUS NtProcessStartup(ONOOS_PEB *Peb)
 {
     ONOOS_TEB *Teb = NtCurrentTeb();
 
-    Print("onoinit: hello from user mode! (process %llu, thread %llu)\n",
+    Print("onoinit: %s %s %s %s (process %llu, thread %llu)\n", Words[0], Words[1], Words[2], Words[3],
           (unsigned long long)Teb->UniqueProcess, (unsigned long long)Teb->UniqueThread);
     Print("onoinit: image at %p, PEB at %p, TEB at %p, stack %p-%p\n", Peb->ImageBaseAddress, Peb,
           Teb, Teb->StackLimit, Teb->StackBase);
@@ -83,6 +96,16 @@ NTSTATUS NtProcessStartup(ONOOS_PEB *Peb)
     }
     if (!CheckVirtualMemory())
         return STATUS_UNSUCCESSFUL;
+
+    uint32_t Sum = UseStack(200);
+    uint32_t Expected = 0;
+    for (uint32_t d = 1; d <= 200; d++)
+        Expected += (uint8_t)d;
+    if (Sum != Expected) {
+        Print("onoinit: stack growth check failed\n");
+        return STATUS_UNSUCCESSFUL;
+    }
+    Print("onoinit: stack: grew on demand past the committed part (200 KiB deep)\n");
 
     // Nothing else to start yet: the subsystem server and sessions come later.
     Print("onoinit: user mode is working, exiting\n");

@@ -15,7 +15,8 @@ Directories follow the NT executive layout. Function names use the matching pref
 | `rtl/` | `Rtl` | Runtime library: memory/string routines, formatted output | started |
 | `vid/` | `Vid` | Boot video console on the UEFI framebuffer | started |
 | `include/` | | Kernel-internal headers (also used by `boot/`) | |
-| `ob/`, `ps/`, `se/` | | Object manager, processes and threads, I/O manager, security | Phase 2 |
+| `ps/` | `Ps`, `Psp` | Process manager: user process creation (images, PEB/TEB, stack), termination, process/thread services | started |
+| `ob/`, `se/` | | Object manager, security | Phase 2 |
 
 ## Boot flow
 

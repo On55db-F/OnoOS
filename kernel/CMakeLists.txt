@@ -16,6 +16,8 @@ add_executable(onokrnl
     ke/sched.c
     ke/wait.c
     ke/selftest.c
+    ke/syscall.c
+    ke/amd64/syscall.S
     hal/serial.c
     hal/pic.c
     hal/apic.c
@@ -27,7 +29,13 @@ add_executable(onokrnl
     mm/fault.c
     mm/usercopy.S
     mm/virtual.c
+    mm/image.c
+    mm/vmsvc.c
     ex/pool.c
+    ex/display.c
+    ps/create.c
+    ps/psmgr.c
+    ps/sysfile.c
     rtl/string.c
     rtl/print.c
     vid/fbcon.c

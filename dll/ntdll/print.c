@@ -146,7 +146,7 @@ int _vsnprintf(char *Buffer, size_t Count, const char *Format, va_list Args)
             break;
         }
         case 'p':
-            PutNumber(&O, (uint64_t)(uintptr_t)va_arg(Args, void *), false, 16, true, 0, 16, -1, NULL);
+            PutNumber(&O, (uint64_t)(uintptr_t)va_arg(Args, void *), false, 16, true, F_ZERO, 16, -1, NULL);
             break;
         case 'c': {
             char Ch = (char)va_arg(Args, int);

@@ -89,6 +89,7 @@ NORETURN void KeHaltSystem(void);
 #define KE_STOP_HAL_INITIALIZATION    0x0000005C
 #define KE_STOP_OBJECT_MANAGER        0x00000018
 #define KE_STOP_MEMORY_MANAGEMENT     0x0000001A
+#define KE_STOP_SESSION_INIT_FAILED   0x0000006D   // the first user process failed
 
 // mm
 void MmInitialize(LOADER_BLOCK *Lb);
