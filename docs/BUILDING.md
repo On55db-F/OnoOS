@@ -10,34 +10,42 @@ OnoOS builds on a **Linux** or **Windows** host and produces a **UEFI-bootable I
 | --- | --- | --- |
 | LLVM: `clang`, `lld-link`, `llvm-lib`, `llvm-rc` | Compiler and PE/COFF linker for the loader, kernel, drivers and DLLs | One pinned version, recorded in `cmake/` and in CI. MSVC and MinGW-w64 GCC are not supported. |
 | CMake ≥ 3.20 and Ninja | Build system | |
-| `xorriso` and `mtools` | Build the ISO and its FAT EFI system partition image | Linux host, or WSL on Windows |
+| `xorriso`, `mtools`, `dosfstools` | Build the ISO and its FAT EFI system partition image | Linux host, or WSL on Windows. A containerised build is provided in `tools/docker/Dockerfile`. |
 | QEMU (`qemu-system-x86_64`) and OVMF | Run and test the image | OVMF is the UEFI firmware for QEMU (package `ovmf` on Debian/Ubuntu, `edk2-ovmf` on Fedora) |
-| Python 3 | Small host tools and the CI boot test | |
 
-On Debian or Ubuntu:
+On Ubuntu 24.04 (or Debian):
 
 ```sh
-sudo apt install clang lld llvm cmake ninja-build xorriso mtools qemu-system-x86 ovmf python3
+sudo apt install clang lld cmake ninja-build mtools dosfstools xorriso qemu-system-x86 ovmf
 ```
 
 ## Build
 
 ```sh
-cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-x86_64.cmake
-cmake --build build
+cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-x86_64-onoos.cmake
+cmake --build build --target iso
 ```
 
 Outputs, under `build/`:
 
-- `BOOTX64.EFI`: the OnoOS UEFI loader (PE32+ EFI application);
-- the OnoOS kernel (PE32+ native image);
-- `onoos-<version>-x86_64-vm-test-only.iso` and `WARNING.txt`.
+- `onoos-<version>-x86_64-vm-test-only.iso` (for example `onoos-0.1.0-x86_64-vm-test-only.iso`), with `WARNING.txt`.
+
+Layout of the EFI system partition inside the ISO:
+
+- `EFI/BOOT/BOOTX64.EFI`: the OnoOS UEFI loader (PE32+ EFI application);
+- `ONOOS/SYSTEM/ONOKRNL.EXE`: the OnoOS kernel (PE32+ native image, linked at `0xFFFFF80000000000`; physical memory is mapped from `0xFFFF800000000000`).
 
 ## Run in a virtual machine
 
 **The image is for virtual machines and testing only.** It is experimental, may lose data, and comes with no warranty.
 
-QEMU:
+QEMU, the simple way:
+
+```sh
+cmake --build build --target run
+```
+
+This wraps `tools/run-qemu.sh`. By hand:
 
 ```sh
 qemu-system-x86_64 -machine q35 -m 512M -cpu qemu64,+nx \
@@ -58,7 +66,7 @@ Secure Boot must be off: OnoOS images are not signed before Phase 7.
 
 ## Boot test (CI)
 
-CI builds the ISO, starts it in QEMU with OVMF and no display, reads the serial log, and fails if `OnoOS: boot complete` does not appear within the time limit. The same test can be run locally once its script lands in `tools/`.
+CI builds the ISO, starts it in QEMU with OVMF and no display, reads the serial log, and fails if `OnoOS: boot complete` does not appear within the time limit. Run it locally with `tools/smoke-test.sh`.
 
 ## Licence headers
 
