@@ -60,7 +60,7 @@ Every pull request that adds code, data, or assets must say where it comes from.
 - written from scratch, and which references were used (links, book chapters, tests);
 - or third-party material: its project, version, licence, and the approval listed in `docs/LICENSING.md`.
 
-Every source file must start with an SPDX header, as described in [docs/LICENSING.md](docs/LICENSING.md). CI checks it.
+Every source file must start with an SPDX header matching its directory (see [Licences per directory](#licences-per-directory)). CI checks it.
 
 By opening a pull request, you confirm that you wrote the contribution yourself, or have the right to submit it, and that it follows this policy.
 
@@ -70,6 +70,43 @@ By opening a pull request, you confirm that you wrote the contribution yourself,
 - Do not use third-party names, logos, or look-alike artwork (Windows, ReactOS, etc.) in a way that could suggest OnoOS is, or is endorsed by, those products. Naming them to describe compatibility is fine.
 - Do not ship third-party logos, wallpapers, sounds, or fonts unless their licence allows it and they are listed in `docs/LICENSING.md`.
 
-## Licence
+## Licences per directory
 
-By contributing, you agree that your contributions are licensed under the licence of the repository, currently the [AGPL-3.0](LICENSE). The final choice is an open decision, see [docs/LICENSING.md](docs/LICENSING.md).
+OnoOS uses two code licences. **Be careful at the boundary**: the full rules are in [docs/LICENSING.md](docs/LICENSING.md), and CI enforces them.
+
+| Directory | Licence |
+| --- | --- |
+| `boot/`, `kernel/`, `drivers/`, `programs/`, `tools/`, `cmake/`, build files, `.github/` | GPL-2.0-or-later |
+| `dll/`, `include/` | LGPL-2.1-or-later |
+| `tests/` | Same as the code under test |
+| `*.md`, `docs/` | CC-BY-SA-4.0 |
+
+<!-- REUSE-IgnoreStart -->
+
+Header for the kernel side:
+
+```c
+// SPDX-FileCopyrightText: 2026 OnoOS contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+```
+
+Header for `dll/` and `include/`:
+
+```c
+// SPDX-FileCopyrightText: 2026 OnoOS contributors
+// SPDX-License-Identifier: LGPL-2.1-or-later
+```
+
+<!-- REUSE-IgnoreEnd -->
+
+Use `#` instead of `//` for CMake, shell and Python files. You may add a copyright line with your own name.
+
+The rules you must never break:
+
+- **Never copy or move GPL code (kernel side) into `dll/` or `include/`.** LGPL code may go the other way, into the kernel side.
+- **`dll/` code must not include headers from `kernel/`.** Anything both sides need goes into `include/`.
+- Moving a file from one licence area to another is a licence change: open a separate pull request labelled `licence`.
+
+## Licence of contributions
+
+By contributing, you agree that your contribution is licensed under the licence of the directory it is added to, as listed above.

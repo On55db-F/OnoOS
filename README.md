@@ -34,13 +34,13 @@ The intended direction (to be refined in [docs/ARCHITECTURE.md](docs/ARCHITECTUR
 
 ## Written from scratch
 
-OnoOS does **not** import code from ReactOS or any other NT reimplementation. Every component is written for OnoOS, so that the project keeps full control over its design and a clean, single licence. This makes the road to a first bootable image longer, and that is an accepted trade-off.
+OnoOS does **not** import code from ReactOS or any other NT reimplementation. Every component is written for OnoOS, so that the project keeps full control over its design and a clean, simple licence model. This makes the road to a first bootable image longer, and that is an accepted trade-off.
 
 ReactOS and others are used only as **references**, in a clean-room style: public specifications and documentation, books, published design notes, and the observed behaviour of software. Reading another project's source code and translating it line by line would still produce a derivative work of that code, under its licence, so it is not allowed. See [CONTRIBUTING.md](CONTRIBUTING.md#clean-room-and-provenance-policy) for the exact rules.
 
 ## Safety notice
 
-OnoOS is experimental software at a very early stage. Any image built by CI is meant **for virtual machines and testing only**. Do not install it on a machine that holds data you care about. OnoOS is provided **without any warranty**, as stated in sections 15 and 16 of the [licence](LICENSE).
+OnoOS is experimental software at a very early stage. Any image built by CI is meant **for virtual machines and testing only**. Do not install it on a machine that holds data you care about. OnoOS is provided **without any warranty**, as stated in the [licences](LICENSES) (GPL-2.0 sections 11 and 12, LGPL-2.1 sections 15 and 16).
 
 ## Related projects
 
@@ -64,4 +64,12 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the branch workflow and rules.
 
 ## Licence
 
-OnoOS is licensed under the [GNU Affero General Public License v3.0](LICENSE). The final licence choice is still open, see [docs/LICENSING.md](docs/LICENSING.md).
+OnoOS uses a hybrid licence model, set per directory:
+
+| Part | Licence |
+| --- | --- |
+| Kernel side: boot loader, kernel, drivers, system programs, build tools | [GPL-2.0-or-later](LICENSES/GPL-2.0-or-later.txt) |
+| User-mode system DLLs (`ntdll`, `kernel32`, `user32`, …) and shared headers | [LGPL-2.1-or-later](LICENSES/LGPL-2.1-or-later.txt) |
+| Documentation | [CC-BY-SA-4.0](LICENSES/CC-BY-SA-4.0.txt) |
+
+Windows applications that run on OnoOS keep their own licence. Every file carries an SPDX header, and the exact rules, including what may move between the kernel side and the DLLs, are in [docs/LICENSING.md](docs/LICENSING.md).
