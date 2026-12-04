@@ -37,6 +37,10 @@ The intended direction (to be refined in [docs/ARCHITECTURE.md](docs/ARCHITECTUR
 - [LiberNT](https://libernt.com): a ReactOS fork targeting Windows 11 compatibility.
 - [Wine](https://www.winehq.org): Windows API implementation for Unix-like systems.
 
+## Roadmap
+
+See [ROADMAP.md](ROADMAP.md) for phases, milestones and current status.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the branch workflow and rules.
