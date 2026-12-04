@@ -5,6 +5,7 @@
 
 #include <onoos/ke.h>
 #include <onoos/hal.h>
+#include <onoos/acpi.h>
 #include <onoos/mm.h>
 #include <onoos/amd64.h>
 #include <onoos/version.h>
@@ -204,6 +205,7 @@ void KiInitializeKernel(uint64_t LoaderBlockPa)
 
     // Interrupts: local APIC, IOAPIC, clock. IRQL stays HIGH until all is set.
     KiInitializeInterrupts();
+    HalAcpiInitialize(Lb);
     HalInitializeLocalApic();
     HalInitializeIoApics();
     HalCalibrateTimers();

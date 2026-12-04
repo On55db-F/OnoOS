@@ -9,6 +9,7 @@
 
 #include <onoos/hal.h>
 #include <onoos/mm.h>
+#include <onoos/acpi.h>
 
 #define IOREGSEL 0x00
 #define IOWIN    0x10
@@ -43,18 +44,34 @@ static KSPIN_LOCK IoApicLock;
 static KSPIN_LOCK VectorLock;
 static uint8_t VectorUsed[256];
 
-// MADT data. Filled from the ACPI tables when the ACPI driver provides them;
-// until then the PC defaults are used: one IOAPIC at 0xFEC00000 with GSI base
-// 0, ISA IRQ n = GSI n (edge, active high) except the timer IRQ 0 -> GSI 2.
+// Interrupt routing from the ACPI MADT (IOAPICs and ISA interrupt source
+// overrides). Without ACPI, the PC defaults: one IOAPIC at 0xFEC00000 with
+// GSI base 0, ISA IRQ n = GSI n (edge, active high), timer IRQ 0 -> GSI 2.
 static void LoadMadt(void)
 {
-    IoApics[0].Id = 0;
-    IoApics[0].PhysicalAddress = 0xFEC00000ULL;
-    IoApics[0].GsiBase = 0;
-    IoApicCount = 1;
     for (unsigned i = 0; i < 16; i++)
         IsaRoutes[i] = (HAL_ISA_ROUTE){ i, false, false };
-    IsaRoutes[0].Gsi = 2;
+
+    const ACPI_MADT_INFO *Madt = HalAcpiIsAvailable() ? HalAcpiGetMadtInfo() : NULL;
+    if (!Madt || !Madt->IoApicCount) {
+        IoApics[0].Id = 0;
+        IoApics[0].PhysicalAddress = 0xFEC00000ULL;
+        IoApics[0].GsiBase = 0;
+        IoApicCount = 1;
+        IsaRoutes[0].Gsi = 2;
+        KdPrint("hal: no ACPI MADT, using the PC default interrupt routing\n");
+        return;
+    }
+    for (uint32_t i = 0; i < Madt->IoApicCount && IoApicCount < MAX_IOAPICS; i++, IoApicCount++) {
+        IoApics[IoApicCount].Id = Madt->IoApics[i].Id;
+        IoApics[IoApicCount].PhysicalAddress = Madt->IoApics[i].Address;
+        IoApics[IoApicCount].GsiBase = Madt->IoApics[i].GsiBase;
+    }
+    for (uint32_t i = 0; i < Madt->OverrideCount; i++) {
+        const ACPI_IRQ_OVERRIDE *O = &Madt->Overrides[i];
+        if (O->IsaIrq < 16)
+            IsaRoutes[O->IsaIrq] = (HAL_ISA_ROUTE){ O->Gsi, O->LevelTriggered, O->ActiveLow };
+    }
 }
 
 static uint32_t IoApicRead(HAL_IOAPIC *A, uint32_t Reg)
