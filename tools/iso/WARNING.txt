@@ -1,0 +1,17 @@
+OnoOS - DEVELOPMENT BUILD - VIRTUAL MACHINES AND TESTING ONLY
+==============================================================
+
+This image is an early, experimental development build of OnoOS.
+
+* It is meant ONLY for virtual machines (QEMU, VirtualBox, Hyper-V, ...)
+  and for testing. Do not install it on, or boot it from, real hardware.
+* It comes WITH NO WARRANTY of any kind, to the extent permitted by law.
+  See the GNU General Public License version 2 (or later) and the GNU
+  Lesser General Public License version 2.1 (or later) for details.
+* It is not Windows and contains no Microsoft code. OnoOS is an independent
+  open-source project and is not affiliated with Microsoft.
+
+What it does today: boots from UEFI, starts the OnoOS kernel, sets up the
+CPU and memory, runs a few self-tests and halts. It does not touch any disk.
+
+Source code: https://github.com/On55db-F/OnoOS

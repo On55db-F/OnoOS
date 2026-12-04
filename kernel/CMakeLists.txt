@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: 2026 OnoOS contributors
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# OnoOS kernel: PE32+ native image, loaded by the OnoOS UEFI loader at its
+# preferred base in the upper half of the address space.
+add_executable(onokrnl
+    ke/amd64/start.S
+    ke/amd64/trap.S
+    ke/amd64/cpu.c
+    ke/amd64/trap.c
+    ke/init.c
+    ke/debug.c
+    hal/serial.c
+    hal/pic.c
+    mm/mminit.c
+    mm/pfn.c
+    mm/paging.c
+    ex/pool.c
+    rtl/string.c
+    rtl/print.c
+    vid/fbcon.c
+    vid/font.c
+)
+set_target_properties(onokrnl PROPERTIES OUTPUT_NAME "ONOKRNL" SUFFIX ".EXE")
+target_include_directories(onokrnl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(onokrnl PRIVATE $<$<COMPILE_LANGUAGE:C>:${ONOOS_FREESTANDING_FLAGS}>)
+target_link_options(onokrnl PRIVATE
+    ${ONOOS_LINK_FLAGS}
+    -Wl,/subsystem:native
+    -Wl,/entry:KiSystemStartup
+    -Wl,/base:0xFFFFF80000000000
+    -Wl,/dynamicbase:no
+)
