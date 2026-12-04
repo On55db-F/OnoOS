@@ -378,6 +378,10 @@ struct KTHREAD {
     void *StartContext;
     NTSTATUS ExitStatus;
     void *Teb;                      // user-mode thread environment block (ps/)
+    // User stack reservation [UserStackReserveBase, UserStackBase), set by
+    // ps/: a guard-page fault inside it grows the stack by one page.
+    uint64_t UserStackBase;
+    uint64_t UserStackReserveBase;
     uint64_t KernelTime, UserTime;  // clock ticks
     uint64_t ContextSwitches;
     char Name[16];

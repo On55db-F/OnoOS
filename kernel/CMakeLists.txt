@@ -25,6 +25,8 @@ add_executable(onokrnl
     mm/paging.c
     mm/sysva.c
     mm/fault.c
+    mm/usercopy.S
+    mm/virtual.c
     ex/pool.c
     rtl/string.c
     rtl/print.c

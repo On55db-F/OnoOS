@@ -5,6 +5,7 @@
 // the initialisation thread at PASSIVE_LEVEL with interrupts enabled.
 
 #include <onoos/ke.h>
+#include <onoos/mm.h>
 #include <onoos/amd64.h>
 
 void KiSelfTestCheck(bool Ok, const char *What);
@@ -238,8 +239,114 @@ static void TestTimers(void)
     Check(TimerDpcs >= 4, "timer: periodic timer fires repeatedly");
 }
 
+// --- Virtual memory and user mode ---------------------------------------------
+
+static uint64_t UserCode, UserStackTop;
+
+static void UserModeThread(void *Context)
+{
+    KeEnterUserMode(UserCode, UserStackTop, 0);
+}
+
+static void TestVirtualMemory(void)
+{
+    uint64_t FreeBefore = MmGetFreePageCount();
+    KPROCESS *P = ExAllocatePoolZero(sizeof(KPROCESS), POOL_TAG('T', 'e', 's', 't'));
+    KeInitializeProcess(P, KE_DEFAULT_PRIORITY, "VmTest");
+    Check(NT_SUCCESS(MmCreateProcessAddressSpace(P)), "vm: create a process address space");
+
+    KAPC_STATE Apc;
+    KeStackAttachProcess(P, &Apc);
+
+    void *Base = NULL;
+    size_t Size = 3 * PAGE_SIZE;
+    NTSTATUS S = MmAllocateVirtualMemory(NULL, &Base, &Size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Check(NT_SUCCESS(S) && Base && ((uint64_t)Base & 0xFFFF) == 0 && Size == 3 * PAGE_SIZE,
+          "vm: reserve+commit picks a 64 KiB aligned base");
+
+    uint32_t Value = 0x12345678, Back = 0;
+    S = MmCopyToUser((uint8_t *)Base + PAGE_SIZE + 4, &Value, 4);
+    NTSTATUS S2 = MmCopyFromUser(&Back, (uint8_t *)Base + PAGE_SIZE + 4, 4);
+    uint32_t Zero = 1;
+    MmCopyFromUser(&Zero, Base, 4);
+    Check(S == STATUS_SUCCESS && S2 == STATUS_SUCCESS && Back == Value && Zero == 0,
+          "vm: demand-zero pages through MmCopyToUser / MmCopyFromUser");
+
+    void *P2 = (uint8_t *)Base + PAGE_SIZE;
+    size_t Sz2 = PAGE_SIZE;
+    uint32_t OldProt = 0;
+    S = MmProtectVirtualMemory(NULL, &P2, &Sz2, PAGE_READONLY, &OldProt);
+    Check(NT_SUCCESS(S) && OldProt == PAGE_READWRITE &&
+          MmCopyToUser((uint8_t *)Base + PAGE_SIZE, &Value, 4) == STATUS_ACCESS_VIOLATION &&
+          MmCopyFromUser(&Back, (uint8_t *)Base + PAGE_SIZE + 4, 4) == STATUS_SUCCESS && Back == Value,
+          "vm: read-only protection blocks writes, keeps reads");
+
+    MEMORY_BASIC_INFORMATION Mbi;
+    MmQueryVirtualMemory(NULL, (uint8_t *)Base + PAGE_SIZE, &Mbi);
+    Check(Mbi.State == MEM_COMMIT && Mbi.Protect == PAGE_READONLY && Mbi.RegionSize == PAGE_SIZE &&
+          Mbi.AllocationBase == Base, "vm: query reports state, protection and region size");
+
+    Check(MmCopyFromUser(&Back, (void *)0x1000, 4) == STATUS_ACCESS_VIOLATION &&
+          MmCopyFromUser(&Back, (void *)0xFFFFF80000000000ULL, 4) == STATUS_ACCESS_VIOLATION &&
+          MmCopyFromUser(&Back, (void *)0x0000900000000000ULL, 4) == STATUS_ACCESS_VIOLATION,
+          "vm: unmapped, kernel and non-canonical user pointers fail cleanly");
+
+    void *Fixed = (void *)0x40000000;
+    size_t FixedSize = 0x20000;
+    S = MmAllocateVirtualMemory(NULL, &Fixed, &FixedSize, MEM_RESERVE, PAGE_READWRITE);
+    void *Again = (void *)0x40010000;
+    size_t AgainSize = PAGE_SIZE;
+    NTSTATUS Conflict = MmAllocateVirtualMemory(NULL, &Again, &AgainSize, MEM_RESERVE, PAGE_READWRITE);
+    NTSTATUS NotCommitted = MmCopyToUser(Fixed, &Value, 4);
+    AgainSize = PAGE_SIZE;
+    NTSTATUS Commit = MmAllocateVirtualMemory(NULL, &Again, &AgainSize, MEM_COMMIT, PAGE_READWRITE);
+    Check(NT_SUCCESS(S) && Fixed == (void *)0x40000000 && Conflict == STATUS_CONFLICTING_ADDRESSES &&
+          NotCommitted == STATUS_ACCESS_VIOLATION && NT_SUCCESS(Commit) &&
+          MmCopyToUser(Again, &Value, 4) == STATUS_SUCCESS,
+          "vm: fixed reservation, conflicts, commit inside a reservation");
+
+    size_t Zero0 = 0;
+    S = MmFreeVirtualMemory(NULL, &Fixed, &Zero0, MEM_RELEASE);
+    Check(NT_SUCCESS(S) && MmCopyToUser(Again, &Value, 4) == STATUS_ACCESS_VIOLATION,
+          "vm: release frees the region");
+
+    // User mode: code page (execute-read) and stack (read-write).
+    void *Code = NULL, *Stack = NULL;
+    size_t CodeSize = PAGE_SIZE, StackSize = 4 * PAGE_SIZE;
+    MmAllocateVirtualMemory(NULL, &Code, &CodeSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    MmAllocateVirtualMemory(NULL, &Stack, &StackSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    static const uint8_t Program[] = {
+        0x48, 0xC7, 0x44, 0x24, 0xF8, 0x2A, 0x00, 0x00, 0x00,   // mov qword [rsp-8], 42
+        0x0F, 0x0B,                                             // ud2
+    };
+    MmCopyToUser(Code, Program, sizeof(Program));
+    MmProtectVirtualMemory(NULL, &Code, &CodeSize, PAGE_EXECUTE_READ, &OldProt);
+    UserCode = (uint64_t)Code;
+    UserStackTop = (uint64_t)Stack + StackSize;
+    KeUnstackDetachProcess(&Apc);
+
+    KTHREAD *T = ExAllocatePoolZero(sizeof(KTHREAD), POOL_TAG('T', 'e', 's', 't'));
+    KeInitializeThread(T, P, UserModeThread, NULL, KE_DEFAULT_PRIORITY, "User");
+    KeReadyThread(T);
+    LARGE_INTEGER Timeout = { .QuadPart = -10000000LL };
+    S = KeWaitForSingleObject(T, Executive, KernelMode, false, &Timeout);
+    KeStackAttachProcess(P, &Apc);
+    uint64_t Written = 0;
+    MmCopyFromUser(&Written, (void *)(UserStackTop - 8), 8);
+    KeUnstackDetachProcess(&Apc);
+    Check(S == STATUS_WAIT_0 && T->ExitStatus == STATUS_ILLEGAL_INSTRUCTION && Written == 42,
+          "user mode: ring 3 code runs, touches its stack, faults back into the kernel");
+    Check(KeReadStateEvent((KEVENT *)&P->Header) == 1, "process: signalled when its last thread ends");
+    ExFreePoolWithTag(T, 0);
+
+    MmDeleteProcessAddressSpace(P);
+    ExFreePoolWithTag(P, 0);
+    Check(MmGetFreePageCount() == FreeBefore, "vm: deleting the address space frees every page");
+}
+
 void KiRunSchedulerSelfTests(void)
 {
+    TestVirtualMemory();
     TestPreemption();
     TestRoundRobin();
     TestEvents();
