@@ -16,9 +16,10 @@ Services so far:
 - memory: `NtAllocateVirtualMemory`, `NtFreeVirtualMemory`, `NtProtectVirtualMemory`, `NtQueryVirtualMemory` (`MemoryBasicInformation`);
 - sections: `NtCreateSection` (memory-backed), `NtOpenSection`, `NtMapViewOfSection`, `NtUnmapViewOfSection`, `NtQuerySection` (`SectionBasicInformation`); `NtQueryInformationProcess` (`ProcessVmCounters`);
 - objects and waits: `NtClose`, `NtDuplicateObject`, `NtWaitForSingleObject`, `NtWaitForMultipleObjects`, `NtCreateEvent`, `NtOpenEvent`, `NtSetEvent`, `NtResetEvent`, `NtClearEvent`;
+- security: `NtOpenProcessToken(Ex)`, `NtOpenThreadToken(Ex)`, `NtQueryInformationToken`, `NtSetInformationToken`, `NtAdjustTokenPrivileges`, `NtDuplicateToken`, `NtAccessCheck`, `NtPrivilegeCheck`, `NtQuerySecurityObject`, `NtSetSecurityObject` (see [SECURITY.md](SECURITY.md));
 - other: `NtDisplayString`, `NtQuerySystemTime`.
 
-Handles are checked by the object manager with the caller's granted access; `OBJECT_ATTRIBUTES` and names are captured into kernel memory before use. Processes and threads are objects of the `Process` and `Thread` types and can be waited on.
+Handles are checked by the object manager with the caller's granted access, and opening an object is an access check against its security descriptor; `OBJECT_ATTRIBUTES`, names, security descriptors and quality of service are captured into kernel memory before use. Processes and threads are objects of the `Process` and `Thread` types and can be waited on.
 
 ## Process creation (`kernel/ps/`)
 

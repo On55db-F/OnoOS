@@ -21,6 +21,7 @@ typedef struct EPROCESS {
     volatile bool Exiting;
     bool AddressSpaceCreated;
     char ImageFileName[48];
+    struct TOKEN *Token;            // primary access token (se/), referenced
 } EPROCESS;
 
 typedef struct ETHREAD {

@@ -25,6 +25,8 @@ static void PrintBanner(void)
 
 void KiRunSchedulerSelfTests(void);
 void ObRunSelfTests(void);
+void SeInitSystem(void);
+void SeRunSelfTests(void);
 static void KiPhase1Initialize(LOADER_BLOCK *Lb);
 
 void KiSelfTestCheck(bool Ok, const char *What)
@@ -163,6 +165,7 @@ static void RunSelfTests(void)
     TestSystemVa();
     KiRunSchedulerSelfTests();
     ObRunSelfTests();
+    SeRunSelfTests();
 }
 
 void KiInitializeKernel(uint64_t LoaderBlockPa)
@@ -229,6 +232,7 @@ static void KiPhase1Initialize(LOADER_BLOCK *Lb)
 {
     ExInitializeWorkerThreads();
     ObInitSystem();
+    SeInitSystem();
     ExInitializeExecutiveObjects();
     MmInitSystemPhase1();   // section objects, working-set manager
 

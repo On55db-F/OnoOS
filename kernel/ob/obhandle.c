@@ -17,6 +17,8 @@ ACCESS_MASK ObpGrantedAccess(void *Object, ACCESS_MASK Desired);
 ACCESS_MASK ObpMapAccess(OBJECT_TYPE *Type, ACCESS_MASK Desired);
 void ObpIncrementHandleCount(void *Object);
 void ObpDecrementHandleCount(void *Object);
+NTSTATUS ObCheckObjectAccess(void *Object, ACCESS_MASK DesiredAccess, KPROCESSOR_MODE Mode, struct TOKEN *Token,
+                             ACCESS_MASK *GrantedAccess);
 
 static HANDLE_TABLE *ObpKernelHandleTable;
 
@@ -148,8 +150,14 @@ NTSTATUS ObOpenObjectByPointer(void *Object, uint32_t HandleAttributes, ACCESS_M
 {
     if (Type && ObGetObjectType(Object) != Type)
         return STATUS_OBJECT_TYPE_MISMATCH;
+    ACCESS_MASK Granted;
+    KPROCESSOR_MODE CheckMode = (Mode == UserMode || (HandleAttributes & OBJ_FORCE_ACCESS_CHECK)) ? UserMode
+                                                                                                 : KernelMode;
+    NTSTATUS Status = ObCheckObjectAccess(Object, DesiredAccess, CheckMode, NULL, &Granted);
+    if (!NT_SUCCESS(Status))
+        return Status;
     ObReferenceObject(Object);
-    NTSTATUS Status = ObpCreateHandle(Object, ObpGrantedAccess(Object, DesiredAccess), HandleAttributes, Mode, Handle);
+    Status = ObpCreateHandle(Object, Granted, HandleAttributes, Mode, Handle);
     if (!NT_SUCCESS(Status))
         ObDereferenceObject(Object);
     return Status;
@@ -284,10 +292,16 @@ NTSTATUS ObDuplicateObject(KPROCESS *SourceProcess, HANDLE SourceHandle, KPROCES
         return STATUS_SUCCESS;                   // close-source only
     }
 
+    // Same access, or a subset of it: no check. Asking for more than the
+    // source handle has is an access check against the object's security.
     ACCESS_MASK Access = (Options & DUPLICATE_SAME_ACCESS) ? Granted : ObpGrantedAccess(Object, DesiredAccess);
-    if (Mode == UserMode && !(Options & DUPLICATE_SAME_ACCESS) && (Access & ~Granted) &&
-        ObGetObjectType(Object) != PsProcessType && ObGetObjectType(Object) != PsThreadType)
-        Access &= Granted;                      // no security model yet: never widen a handle
+    if (Mode == UserMode && (Access & ~Granted)) {
+        Status = ObCheckObjectAccess(Object, DesiredAccess, UserMode, NULL, &Access);
+        if (!NT_SUCCESS(Status)) {
+            ObDereferenceObject(Object);
+            return Status;
+        }
+    }
 
     bool AttachTarget = TargetProcess && TargetProcess != KeGetCurrentThread()->ActiveProcess;
     if (AttachTarget)

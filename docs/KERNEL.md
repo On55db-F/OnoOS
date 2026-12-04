@@ -79,7 +79,7 @@ Code: `kernel/mm/wsmgr.c`.
 - Every object has a header with a pointer count, a handle count, a type and an optional name. Object types declare their generic mapping, valid access mask, the offset of the dispatcher header to wait on, and optional delete, close and parse procedures.
 - The namespace has hashed directories, symbolic links and parse procedures (for devices and file systems). `\??` and `\DosDevices` lead to `\GLOBAL??`. Lookups are case-insensitive with `OBJ_CASE_INSENSITIVE`. A temporary name disappears with the last handle; `OBJ_PERMANENT` keeps it.
 - Handles are multiples of 4 in a per-process table. Handles in the system table are kernel handles (bit 31 set), which user mode can never use. `NtCurrentProcess()` and `NtCurrentThread()` are pseudo handles. Handles can be duplicated and inherited.
-- There is no security reference monitor yet: every valid right asked for is granted, but a user-mode handle can only be used for the rights it was opened with.
+- Security: user-mode opens are access-checked against the object's security descriptor with the caller's token, and a handle can only be used for the rights it was opened with. Kernel-mode callers are trusted unless they pass `OBJ_FORCE_ACCESS_CHECK`. See [SECURITY.md](SECURITY.md).
 - Executive types `Event`, `Mutant`, `Semaphore` and `Timer` wrap the Ke dispatcher objects. System worker threads run `ExQueueWorkItem` items at `PASSIVE_LEVEL`.
 
 ## Tests

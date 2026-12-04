@@ -41,6 +41,13 @@ add_executable(onokrnl
     ob/obinit.c
     ob/obhandle.c
     ob/obtest.c
+    ob/obsec.c
+    se/sd.c
+    se/access.c
+    se/token.c
+    se/tokensvc.c
+    se/setest.c
+    ${CMAKE_SOURCE_DIR}/dll/ntdll/rtlsec.c
     rtl/unicode.c
     ex/display.c
     ex/obsvc.c

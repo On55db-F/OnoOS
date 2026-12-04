@@ -240,6 +240,156 @@ static bool CheckSections(void)
     return true;
 }
 
+// Security: the process token, privileges, object security, access checks.
+static const GENERIC_MAPPING EventMapping = {
+    STANDARD_RIGHTS_READ | EVENT_QUERY_STATE, STANDARD_RIGHTS_WRITE | EVENT_MODIFY_STATE,
+    STANDARD_RIGHTS_EXECUTE | SYNCHRONIZE, EVENT_ALL_ACCESS,
+};
+
+#define SECURITY_FAIL(What) do { Print("onoinit: security check failed: %s\n", What); return false; } while (0)
+
+static bool PrivilegeEnabled(HANDLE Token, ULONG Privilege)
+{
+    uint64_t Buffer[64];
+    ULONG Length;
+    if (!NT_SUCCESS(NtQueryInformationToken(Token, TokenPrivileges, Buffer, sizeof(Buffer), &Length)))
+        return false;
+    TOKEN_PRIVILEGES *P = (TOKEN_PRIVILEGES *)Buffer;
+    for (ULONG i = 0; i < P->PrivilegeCount; i++)
+        if (P->Privileges[i].Luid.LowPart == Privilege)
+            return (P->Privileges[i].Attributes & SE_PRIVILEGE_ENABLED) != 0;
+    return false;
+}
+
+static bool CheckSecurity(void)
+{
+    HANDLE Token;
+    if (!NT_SUCCESS(NtOpenProcessToken(NtCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES | TOKEN_DUPLICATE,
+                                       &Token)))
+        SECURITY_FAIL("NtOpenProcessToken");
+
+    // Who are we? The local system account, at system integrity.
+    static const SID_IDENTIFIER_AUTHORITY Nt = SECURITY_NT_AUTHORITY;
+    uint64_t Buffer[64];
+    ULONG Length = 0;
+    if (NtQueryInformationToken(Token, TokenUser, Buffer, 8, &Length) != STATUS_BUFFER_TOO_SMALL || Length != 28)
+        SECURITY_FAIL("TokenUser size");
+    if (!NT_SUCCESS(NtQueryInformationToken(Token, TokenUser, Buffer, sizeof(Buffer), &Length)))
+        SECURITY_FAIL("TokenUser");
+    static uint8_t UserSid[SECURITY_MAX_SID_SIZE];
+    if (!NT_SUCCESS(RtlCopySid(sizeof(UserSid), UserSid, ((TOKEN_USER *)Buffer)->User.Sid)))
+        SECURITY_FAIL("copy the user SID");
+    SID *User = (SID *)UserSid;
+    if (User->SubAuthorityCount != 1 || User->SubAuthority[0] != SECURITY_LOCAL_SYSTEM_RID ||
+        memcmp(&User->IdentifierAuthority, &Nt, sizeof(Nt)))
+        SECURITY_FAIL("user is not S-1-5-18");
+    if (!NT_SUCCESS(NtQueryInformationToken(Token, TokenIntegrityLevel, Buffer, sizeof(Buffer), &Length)) ||
+        *RtlSubAuthoritySid(((TOKEN_MANDATORY_LABEL *)Buffer)->Label.Sid, 0) != SECURITY_MANDATORY_SYSTEM_RID)
+        SECURITY_FAIL("integrity level");
+
+    // Privileges: off by default, enabled on request, then off again.
+    BOOLEAN Was = true;
+    if (PrivilegeEnabled(Token, SE_SHUTDOWN_PRIVILEGE) ||
+        !NT_SUCCESS(RtlAdjustPrivilege(SE_SHUTDOWN_PRIVILEGE, true, false, &Was)) || Was ||
+        !PrivilegeEnabled(Token, SE_SHUTDOWN_PRIVILEGE) ||
+        !NT_SUCCESS(RtlAdjustPrivilege(SE_SHUTDOWN_PRIVILEGE, false, false, &Was)) || !Was ||
+        PrivilegeEnabled(Token, SE_SHUTDOWN_PRIVILEGE))
+        SECURITY_FAIL("enable and disable a privilege");
+    TOKEN_PRIVILEGES Unknown = { 1, { { { 99, 0 }, SE_PRIVILEGE_ENABLED } } };
+    if (NtAdjustTokenPrivileges(Token, false, &Unknown, 0, NULL, NULL) != STATUS_NOT_ALL_ASSIGNED)
+        SECURITY_FAIL("privilege not held");
+    HANDLE ThreadToken;
+    if (NtOpenThreadToken(NtCurrentThread(), TOKEN_QUERY, false, &ThreadToken) != STATUS_NO_TOKEN)
+        SECURITY_FAIL("thread token");
+
+    // A named event that everyone may only wait on and query.
+    uint8_t AclBuffer[64];
+    ACL *Dacl = (ACL *)AclBuffer;
+    static SID World = { SID_REVISION, 1, SECURITY_WORLD_SID_AUTHORITY, { SECURITY_WORLD_RID } };
+    RtlCreateAcl(Dacl, sizeof(AclBuffer), ACL_REVISION);
+    RtlAddAccessAllowedAce(Dacl, ACL_REVISION, SYNCHRONIZE | EVENT_QUERY_STATE, &World);
+    SECURITY_DESCRIPTOR Sd;
+    RtlCreateSecurityDescriptor(&Sd, SECURITY_DESCRIPTOR_REVISION);
+    RtlSetDaclSecurityDescriptor(&Sd, true, Dacl, false);
+    UNICODE_STRING Name;
+    RtlInitUnicodeString(&Name, u"\\BaseNamedObjects\\OnoInitSecured");
+    OBJECT_ATTRIBUTES Oa;
+    InitializeObjectAttributes(&Oa, &Name, 0, NULL, &Sd);
+    HANDLE Event, Opened;
+    if (!NT_SUCCESS(NtCreateEvent(&Event, EVENT_ALL_ACCESS, &Oa, NotificationEvent, false)))
+        SECURITY_FAIL("create a secured event");
+    InitializeObjectAttributes(&Oa, &Name, 0, NULL, NULL);
+    if (NtOpenEvent(&Opened, EVENT_MODIFY_STATE, &Oa) != STATUS_ACCESS_DENIED)
+        SECURITY_FAIL("open refused by the DACL");
+    if (!NT_SUCCESS(NtOpenEvent(&Opened, SYNCHRONIZE, &Oa)))
+        SECURITY_FAIL("open allowed by the DACL");
+    NtClose(Opened);
+
+    // Read the DACL back, then open it up.
+    if (!NT_SUCCESS(NtQuerySecurityObject(Event, DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION, Buffer,
+                                          sizeof(Buffer), &Length)))
+        SECURITY_FAIL("NtQuerySecurityObject");
+    BOOLEAN Present, Defaulted;
+    ACL *Read = NULL;
+    PSID Owner = NULL;
+    RtlGetDaclSecurityDescriptor(Buffer, &Present, &Read, &Defaulted);
+    RtlGetOwnerSecurityDescriptor(Buffer, &Owner, &Defaulted);
+    if (!Present || !Read || Read->AceCount != 1 || !Owner)
+        SECURITY_FAIL("DACL read back");
+    RtlCreateAcl(Dacl, sizeof(AclBuffer), ACL_REVISION);
+    RtlAddAccessAllowedAce(Dacl, ACL_REVISION, EVENT_ALL_ACCESS, &World);
+    if (!NT_SUCCESS(NtSetSecurityObject(Event, DACL_SECURITY_INFORMATION, &Sd)) ||
+        !NT_SUCCESS(NtOpenEvent(&Opened, EVENT_MODIFY_STATE, &Oa)))
+        SECURITY_FAIL("NtSetSecurityObject");
+    NtClose(Opened);
+    NtClose(Event);
+
+    // A low-integrity copy of our token, checked by NtAccessCheck.
+    SECURITY_QUALITY_OF_SERVICE Qos = { sizeof(Qos), SecurityImpersonation, SECURITY_STATIC_TRACKING, false, 0 };
+    InitializeObjectAttributes(&Oa, NULL, 0, NULL, NULL);
+    Oa.SecurityQualityOfService = &Qos;
+    HANDLE Client;
+    if (!NT_SUCCESS(NtDuplicateToken(Token, TOKEN_QUERY | TOKEN_ADJUST_DEFAULT, &Oa, false, TokenImpersonation,
+                                     &Client)))
+        SECURITY_FAIL("NtDuplicateToken");
+    static SID Low = { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY, { SECURITY_MANDATORY_LOW_RID } };
+    TOKEN_MANDATORY_LABEL Label = { { &Low, SE_GROUP_INTEGRITY } };
+    if (!NT_SUCCESS(NtSetInformationToken(Client, TokenIntegrityLevel, &Label, sizeof(Label))))
+        SECURITY_FAIL("lower the integrity level");
+
+    RtlCreateSecurityDescriptor(&Sd, SECURITY_DESCRIPTOR_REVISION);
+    RtlSetOwnerSecurityDescriptor(&Sd, User, false);
+    RtlSetGroupSecurityDescriptor(&Sd, User, false);
+    RtlSetDaclSecurityDescriptor(&Sd, true, NULL, false);      // NULL DACL: only integrity applies
+    struct { PRIVILEGE_SET Set; LUID_AND_ATTRIBUTES More; } Privileges;
+    ULONG SetLength = sizeof(Privileges);
+    ACCESS_MASK Granted = 0;
+    NTSTATUS Result = 0;
+    NTSTATUS Status = NtAccessCheck(&Sd, Client, EVENT_MODIFY_STATE, &EventMapping, &Privileges.Set, &SetLength,
+                                    &Granted, &Result);
+    if (!NT_SUCCESS(Status) || Result != STATUS_ACCESS_DENIED) {
+        Print("onoinit: NtAccessCheck 0x%08X, access 0x%08X, granted 0x%X\n", (unsigned)Status, (unsigned)Result,
+              (unsigned)Granted);
+        SECURITY_FAIL("low integrity may not write up");
+    }
+    if (!NT_SUCCESS(NtAccessCheck(&Sd, Client, EVENT_QUERY_STATE, &EventMapping, &Privileges.Set, &SetLength,
+                                  &Granted, &Result)) || Result != STATUS_SUCCESS || Granted != EVENT_QUERY_STATE)
+        SECURITY_FAIL("low integrity may read");
+    if (NtAccessCheck(&Sd, Token, EVENT_QUERY_STATE, &EventMapping, &Privileges.Set, &SetLength, &Granted,
+                      &Result) != STATUS_NO_IMPERSONATION_TOKEN)
+        SECURITY_FAIL("NtAccessCheck needs an impersonation token");
+    PRIVILEGE_SET Needed = { 1, PRIVILEGE_SET_ALL_NECESSARY, { { { SE_CHANGE_NOTIFY_PRIVILEGE, 0 }, 0 } } };
+    BOOLEAN Held = false;
+    if (!NT_SUCCESS(NtPrivilegeCheck(Client, &Needed, &Held)) || !Held ||
+        !(Needed.Privilege[0].Attributes & SE_PRIVILEGE_USED_FOR_ACCESS))
+        SECURITY_FAIL("NtPrivilegeCheck");
+    NtClose(Client);
+    NtClose(Token);
+
+    Print("onoinit: security: system token, privileges, DACLs, integrity and access checks work\n");
+    return true;
+}
+
 // A table of pointers: the image needs base relocations if it is moved.
 static const char *const Words[] = { "hello", "from", "user", "mode!" };
 
@@ -257,6 +407,9 @@ NTSTATUS NtProcessStartup(ONOOS_PEB *Peb)
         return STATUS_UNSUCCESSFUL;
     }
     if (!CheckVirtualMemory())
+        return STATUS_UNSUCCESSFUL;
+
+    if (!CheckSecurity())
         return STATUS_UNSUCCESSFUL;
 
     if (!CheckObjects()) {

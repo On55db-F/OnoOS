@@ -30,6 +30,7 @@
 
 typedef struct OBJECT_TYPE OBJECT_TYPE;
 typedef struct OBJECT_DIRECTORY OBJECT_DIRECTORY;
+struct TOKEN;                           // access token (se.h)
 
 typedef void (*OB_DELETE_METHOD)(void *Object);
 typedef void (*OB_CLOSE_METHOD)(KPROCESS *Process, void *Object, ACCESS_MASK GrantedAccess,
@@ -50,6 +51,9 @@ typedef struct {
     // objects of this type cannot be waited on.
     int32_t WaitObjectOffset;
     bool CaseInsensitive;
+    // Objects get a security descriptor even when unnamed (processes,
+    // threads, tokens, directories, symbolic links).
+    bool SecurityRequired;
     OB_DELETE_METHOD DeleteProcedure;
     OB_CLOSE_METHOD CloseProcedure;
     OB_PARSE_METHOD ParseProcedure;
@@ -66,6 +70,7 @@ struct OBJECT_TYPE {
 #define OB_FLAG_PERMANENT  0x01u
 #define OB_FLAG_IN_DIRECTORY 0x02u
 #define OB_FLAG_KERNEL_ONLY 0x04u
+#define OB_FLAG_SECURITY_EXPLICIT 0x08u   // SecurityDescriptor: the creator's, not assigned yet
 
 typedef struct OBJECT_HEADER {
     volatile int64_t PointerCount;
@@ -77,7 +82,7 @@ typedef struct OBJECT_HEADER {
     uint32_t Flags;                     // OB_FLAG_*
     uint32_t Attributes;                // OBJ_* given at creation
     uint64_t Reserved;                  // root directory captured at creation
-    uint64_t Spare;
+    void *SecurityDescriptor;           // counted self-relative descriptor (se/), or NULL
     // The object body follows (16-byte aligned).
 } OBJECT_HEADER;
 

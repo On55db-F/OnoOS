@@ -48,8 +48,20 @@
     X(0x0015, NtMapViewOfSection, 10)           \
     X(0x0016, NtUnmapViewOfSection, 2)          \
     X(0x0017, NtQuerySection, 5)                \
-    X(0x0018, NtQueryInformationProcess, 5)
+    X(0x0018, NtQueryInformationProcess, 5)     \
+    X(0x0019, NtOpenProcessToken, 3)            \
+    X(0x001A, NtOpenProcessTokenEx, 4)          \
+    X(0x001B, NtOpenThreadToken, 4)             \
+    X(0x001C, NtOpenThreadTokenEx, 5)           \
+    X(0x001D, NtQueryInformationToken, 5)       \
+    X(0x001E, NtSetInformationToken, 4)         \
+    X(0x001F, NtAdjustTokenPrivileges, 6)       \
+    X(0x0020, NtDuplicateToken, 6)              \
+    X(0x0021, NtAccessCheck, 8)                 \
+    X(0x0022, NtPrivilegeCheck, 3)              \
+    X(0x0023, NtQuerySecurityObject, 5)         \
+    X(0x0024, NtSetSecurityObject, 3)
 
-#define ONOOS_SYSTEM_SERVICE_COUNT 25
+#define ONOOS_SYSTEM_SERVICE_COUNT 37
 
 #endif

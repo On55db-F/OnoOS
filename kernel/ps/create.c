@@ -22,6 +22,7 @@
 #include <onoos/mm.h>
 #include <onoos/image.h>
 #include <onoos/ob.h>
+#include <onoos/se.h>
 
 #define PS_MIN_STACK        (64ULL << 10)
 #define PS_MAX_STACK        (256ULL << 20)
@@ -353,10 +354,23 @@ NTSTATUS PsCreateUserProcess(const char *ImageName, EPROCESS **OutProcess, ETHRE
         goto Fail;
     Process->UniqueProcessId = PspAllocateId();
 
+    // Security: the new process runs with a copy of its creator's primary
+    // token; the process object is protected by that token's default DACL.
+    TOKEN *Creator = SeGetCurrentToken();
+    if (!NT_SUCCESS(Status = SeDuplicateToken(Creator, TokenPrimary, SecurityAnonymous, false, &Process->Token)) ||
+        !NT_SUCCESS(Status = ObAssignObjectSecurity(Process->Token, NULL, Creator, KernelMode)) ||
+        !NT_SUCCESS(Status = ObAssignObjectSecurity(Process, NULL, Process->Token, KernelMode)))
+        goto Fail;
+
     Status = ObCreateObject(KernelMode, PsThreadType, NULL, sizeof(ETHREAD), (void **)&Thread);
     if (!NT_SUCCESS(Status))
         goto Fail;
     memset(Thread, 0, sizeof(*Thread));
+    if (!NT_SUCCESS(Status = ObAssignObjectSecurity(Thread, NULL, Process->Token, KernelMode))) {
+        ObDereferenceObject(Thread);
+        Thread = NULL;
+        goto Fail;
+    }
     ObReferenceObject(Process);   // released by the thread's delete procedure
     Thread->Process = Process;
     Thread->Cid.UniqueProcess = (HANDLE)Process->UniqueProcessId;

@@ -6,6 +6,7 @@
 
 #include <onoos/ps.h>
 #include <onoos/mm.h>
+#include <onoos/se.h>
 
 #define PS_INITIAL_PROCESS "ONOINIT.EXE"
 
@@ -40,6 +41,8 @@ static void PspDeleteProcess(void *Object)
     ObKillProcess(&Process->Pcb);   // no-op if already done at exit
     if (Process->AddressSpaceCreated)
         MmDeleteProcessAddressSpace(&Process->Pcb);
+    if (Process->Token)
+        ObDereferenceObject(Process->Token);
 }
 
 static void PspDeleteThread(void *Object)
@@ -57,6 +60,7 @@ static void CreateType(const WCHAR *Name, uint32_t Tag, ACCESS_MASK Read, ACCESS
     Init.ValidAccessMask = All;
     Init.PoolTag = Tag;
     Init.WaitObjectOffset = 0;   // Pcb/Tcb, with their DISPATCHER_HEADER, come first
+    Init.SecurityRequired = true;
     Init.DeleteProcedure = Delete;
     if (!NT_SUCCESS(ObCreateObjectType(Name, &Init, Type)))
         KeBugCheck(KE_STOP_OBJECT_MANAGER, (uint64_t)Name, 0, 0, 0);
