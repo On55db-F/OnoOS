@@ -13,8 +13,11 @@
 // signalled. Everything here runs under the dispatcher lock.
 
 #include <onoos/ke.h>
+#include <onoos/hal.h>
 
 void KiSwapThread(void);
+void KiBoostPriority(KTHREAD *Thread, KPRIORITY Increment);
+bool KiKernelApcDeliverable(KTHREAD *Thread);
 
 extern volatile uint64_t KiNextTimerDue;
 static LIST_ENTRY KiTimerList = { &KiTimerList, &KiTimerList };   // sorted by DueTime
@@ -82,8 +85,8 @@ void KiInsertTimer(KTIMER *Timer)
 }
 
 // Ends Thread's wait with Status: unlinks all its wait blocks, cancels its
-// timeout and makes it ready.
-void KiUnwaitThread(KTHREAD *Thread, NTSTATUS Status)
+// timeout, applies the priority increment and makes it ready.
+void KiUnwaitThread(KTHREAD *Thread, NTSTATUS Status, KPRIORITY Increment)
 {
     for (uint32_t i = 0; i < Thread->WaitCount; i++)
         RemoveEntryList(&Thread->WaitBlockList[i].WaitListEntry);
@@ -91,6 +94,7 @@ void KiUnwaitThread(KTHREAD *Thread, NTSTATUS Status)
     KiRemoveTimer(&Thread->Timer);
     Thread->WaitCount = 0;
     Thread->WaitStatus = Status;
+    KiBoostPriority(Thread, Increment);
     KiReadyThreadLocked(Thread);
 }
 
@@ -105,7 +109,7 @@ void KiWaitTest(DISPATCHER_HEADER *Object, KPRIORITY Increment)
             bool Abandoned = SatisfyObject(Object, Thread);
             NTSTATUS Status = W->WaitKey == TIMER_WAIT_KEY ? STATUS_TIMEOUT
                             : (Abandoned ? STATUS_ABANDONED_WAIT_0 : STATUS_WAIT_0) + W->WaitKey;
-            KiUnwaitThread(Thread, Status);
+            KiUnwaitThread(Thread, Status, Increment);
             E = Head->Flink;
             continue;
         }
@@ -120,7 +124,7 @@ void KiWaitTest(DISPATCHER_HEADER *Object, KPRIORITY Increment)
         bool Abandoned = false;
         for (uint32_t i = 0; i < Thread->WaitCount; i++)
             Abandoned |= SatisfyObject(Thread->WaitBlockList[i].Object, Thread);
-        KiUnwaitThread(Thread, Abandoned ? STATUS_ABANDONED_WAIT_0 : STATUS_WAIT_0);
+        KiUnwaitThread(Thread, Abandoned ? STATUS_ABANDONED_WAIT_0 : STATUS_WAIT_0, Increment);
         E = Head->Flink;
     }
 }
@@ -147,6 +151,11 @@ static uint64_t DueTimeFrom(LARGE_INTEGER Timeout)
     return Now + (uint64_t)(Timeout.QuadPart - SystemNow.QuadPart);
 }
 
+// Waits, with APCs: a kernel APC queued to the waiting thread (if it waits
+// at PASSIVE_LEVEL and may receive it) ends the wait with STATUS_KERNEL_APC
+// internally; the APC runs when the IRQL drops and the wait starts again with
+// the same absolute deadline, invisible to the caller. A user APC ends an
+// alertable user-mode wait with STATUS_USER_APC.
 NTSTATUS KeWaitForMultipleObjects(uint32_t Count, void *Objects[], WAIT_TYPE WaitType,
                                   KWAIT_REASON Reason, KPROCESSOR_MODE Mode, bool Alertable,
                                   const LARGE_INTEGER *Timeout, KWAIT_BLOCK *WaitBlockArray)
@@ -155,85 +164,106 @@ NTSTATUS KeWaitForMultipleObjects(uint32_t Count, void *Objects[], WAIT_TYPE Wai
     if (Count > MAXIMUM_WAIT_OBJECTS || (Count > THREAD_WAIT_OBJECTS && !WaitBlockArray))
         KeBugCheck(KE_STOP_INVALID_WAIT, Count, (uint64_t)WaitBlockArray, 0, 1);
     KWAIT_BLOCK *Blocks = Count > THREAD_WAIT_OBJECTS ? WaitBlockArray : Thread->WaitBlock;
+    bool Poll = Timeout && Timeout->QuadPart == 0;
+    uint64_t DueTime = (Timeout && !Poll) ? DueTimeFrom(*Timeout) : 0;
 
-    uint64_t OldIrql = KiAcquireDispatcherLock();
-    NTSTATUS Status;
+    for (;;) {
+        uint64_t OldIrql = KiAcquireDispatcherLock();
+        NTSTATUS Status;
 
-    if (Alertable && Thread->Alerted) {
-        Thread->Alerted = false;
-        KiReleaseDispatcherLock(OldIrql);
-        return STATUS_ALERTED;
-    }
+        // A kernel APC that may run now goes first: blocking with it
+        // pending would delay it until the wait ends.
+        if (OldIrql == PASSIVE_LEVEL && Thread->KernelApcPending && KiKernelApcDeliverable(Thread)) {
+            HalApicSelfIpi(KI_APC_VECTOR);
+            KiReleaseDispatcherLock(OldIrql);
+            continue;
+        }
 
-    // Already satisfied?
-    if (WaitType == WaitAny) {
-        for (uint32_t i = 0; i < Count; i++) {
-            DISPATCHER_HEADER *O = Objects[i];
-            if (IsSignaledFor(O, Thread)) {
-                if (O->Type == KObjectMutant && O->SignalState <= INT32_MIN + 1)
-                    KeBugCheck(KE_STOP_MUTEX_NOT_OWNED, (uint64_t)O, 0, 0, 1);
-                Status = (SatisfyObject(O, Thread) ? STATUS_ABANDONED_WAIT_0 : STATUS_WAIT_0) + (NTSTATUS)i;
+        if (Alertable) {
+            if (Thread->Alerted) {
+                Thread->Alerted = false;
                 KiReleaseDispatcherLock(OldIrql);
-                return Status;
+                return STATUS_ALERTED;
+            }
+            if (Mode == UserMode && !IsListEmpty(&Thread->ApcListHead[UserMode])) {
+                Thread->UserApcPending = true;
+                KiReleaseDispatcherLock(OldIrql);
+                return STATUS_USER_APC;
             }
         }
-    } else if (Count) {
-        bool All = true;
-        for (uint32_t i = 0; i < Count && All; i++)
-            All = IsSignaledFor(Objects[i], Thread);
-        if (All) {
-            bool Abandoned = false;
-            for (uint32_t i = 0; i < Count; i++)
-                Abandoned |= SatisfyObject(Objects[i], Thread);
-            KiReleaseDispatcherLock(OldIrql);
-            return Abandoned ? STATUS_ABANDONED_WAIT_0 : STATUS_WAIT_0;
+
+        // Already satisfied?
+        if (WaitType == WaitAny) {
+            for (uint32_t i = 0; i < Count; i++) {
+                DISPATCHER_HEADER *O = Objects[i];
+                if (IsSignaledFor(O, Thread)) {
+                    if (O->Type == KObjectMutant && O->SignalState <= INT32_MIN + 1)
+                        KeBugCheck(KE_STOP_MUTEX_NOT_OWNED, (uint64_t)O, 0, 0, 1);
+                    Status = (SatisfyObject(O, Thread) ? STATUS_ABANDONED_WAIT_0 : STATUS_WAIT_0) + (NTSTATUS)i;
+                    KiReleaseDispatcherLock(OldIrql);
+                    return Status;
+                }
+            }
+        } else if (Count) {
+            bool All = true;
+            for (uint32_t i = 0; i < Count && All; i++)
+                All = IsSignaledFor(Objects[i], Thread);
+            if (All) {
+                bool Abandoned = false;
+                for (uint32_t i = 0; i < Count; i++)
+                    Abandoned |= SatisfyObject(Objects[i], Thread);
+                KiReleaseDispatcherLock(OldIrql);
+                return Abandoned ? STATUS_ABANDONED_WAIT_0 : STATUS_WAIT_0;
+            }
         }
+
+        if (Poll) {
+            KiReleaseDispatcherLock(OldIrql);
+            return STATUS_TIMEOUT;
+        }
+        if (OldIrql >= DISPATCH_LEVEL || Thread == KeGetPcr()->IdleThread)
+            KeBugCheck(KE_STOP_INVALID_WAIT, OldIrql, (uint64_t)Thread, 0, 2);
+
+        // Block.
+        for (uint32_t i = 0; i < Count; i++) {
+            KWAIT_BLOCK *W = &Blocks[i];
+            W->Thread = Thread;
+            W->Object = Objects[i];
+            W->WaitKey = (uint16_t)i;
+            W->WaitType = (uint8_t)WaitType;
+            InsertTailList(&W->Object->WaitListHead, &W->WaitListEntry);
+        }
+        Thread->WaitBlockList = Blocks;
+        Thread->WaitCount = Count;
+
+        if (Timeout) {
+            KTIMER *T = &Thread->Timer;
+            T->Header.SignalState = 0;
+            T->Period = 0;
+            T->Dpc = NULL;
+            T->DueTime = DueTime;
+            KWAIT_BLOCK *W = &Thread->WaitBlock[THREAD_WAIT_OBJECTS];
+            W->Thread = Thread;
+            W->Object = &T->Header;
+            W->WaitKey = TIMER_WAIT_KEY;
+            W->WaitType = WaitAny;
+            InsertTailList(&T->Header.WaitListHead, &W->WaitListEntry);
+            KiInsertTimer(T);
+        }
+
+        Thread->WaitMode = (uint8_t)Mode;
+        Thread->WaitReason = (uint8_t)Reason;
+        Thread->WaitIrql = (uint8_t)OldIrql;
+        Thread->Alertable = Alertable;
+        Thread->WaitStatus = STATUS_PENDING;
+        Thread->State = Waiting;
+        KiSwapThread();
+
+        Status = Thread->WaitStatus;
+        KeLowerIrql((KIRQL)OldIrql);    // an APC that interrupted the wait runs here
+        if (Status != STATUS_KERNEL_APC)
+            return Status;
     }
-
-    if (Timeout && Timeout->QuadPart == 0) {
-        KiReleaseDispatcherLock(OldIrql);
-        return STATUS_TIMEOUT;
-    }
-    if (OldIrql >= DISPATCH_LEVEL || Thread == KeGetPcr()->IdleThread)
-        KeBugCheck(KE_STOP_INVALID_WAIT, OldIrql, (uint64_t)Thread, 0, 2);
-
-    // Block.
-    for (uint32_t i = 0; i < Count; i++) {
-        KWAIT_BLOCK *W = &Blocks[i];
-        W->Thread = Thread;
-        W->Object = Objects[i];
-        W->WaitKey = (uint16_t)i;
-        W->WaitType = (uint8_t)WaitType;
-        InsertTailList(&W->Object->WaitListHead, &W->WaitListEntry);
-    }
-    Thread->WaitBlockList = Blocks;
-    Thread->WaitCount = Count;
-
-    if (Timeout) {
-        KTIMER *T = &Thread->Timer;
-        T->Header.SignalState = 0;
-        T->Period = 0;
-        T->Dpc = NULL;
-        T->DueTime = DueTimeFrom(*Timeout);
-        KWAIT_BLOCK *W = &Thread->WaitBlock[THREAD_WAIT_OBJECTS];
-        W->Thread = Thread;
-        W->Object = &T->Header;
-        W->WaitKey = TIMER_WAIT_KEY;
-        W->WaitType = WaitAny;
-        InsertTailList(&T->Header.WaitListHead, &W->WaitListEntry);
-        KiInsertTimer(T);
-    }
-
-    Thread->WaitMode = (uint8_t)Mode;
-    Thread->WaitReason = (uint8_t)Reason;
-    Thread->Alertable = Alertable;
-    Thread->WaitStatus = STATUS_PENDING;
-    Thread->State = Waiting;
-    KiSwapThread();
-
-    Status = Thread->WaitStatus;
-    KeLowerIrql((KIRQL)OldIrql);
-    return Status;
 }
 
 NTSTATUS KeWaitForSingleObject(void *Object, KWAIT_REASON Reason, KPROCESSOR_MODE Mode,
@@ -376,7 +406,8 @@ void KeInitializeSemaphore(KSEMAPHORE *Semaphore, int32_t Count, int32_t Limit)
     Semaphore->Limit = Limit;
 }
 
-NTSTATUS KeReleaseSemaphoreEx(KSEMAPHORE *Semaphore, int32_t Adjustment, int32_t *PreviousCount)
+static NTSTATUS ReleaseSemaphore(KSEMAPHORE *Semaphore, KPRIORITY Increment, int32_t Adjustment,
+                                 int32_t *PreviousCount)
 {
     uint64_t Old = KiAcquireDispatcherLock();
     int32_t Previous = Semaphore->Header.SignalState;
@@ -385,17 +416,22 @@ NTSTATUS KeReleaseSemaphoreEx(KSEMAPHORE *Semaphore, int32_t Adjustment, int32_t
         return STATUS_SEMAPHORE_LIMIT_EXCEEDED;
     }
     Semaphore->Header.SignalState = Previous + Adjustment;
-    KiWaitTest(&Semaphore->Header, 0);
+    KiWaitTest(&Semaphore->Header, Increment);
     KiReleaseDispatcherLock(Old);
     if (PreviousCount)
         *PreviousCount = Previous;
     return STATUS_SUCCESS;
 }
 
+NTSTATUS KeReleaseSemaphoreEx(KSEMAPHORE *Semaphore, int32_t Adjustment, int32_t *PreviousCount)
+{
+    return ReleaseSemaphore(Semaphore, SEMAPHORE_INCREMENT, Adjustment, PreviousCount);
+}
+
 int32_t KeReleaseSemaphore(KSEMAPHORE *Semaphore, KPRIORITY Increment, int32_t Adjustment, bool Wait)
 {
     int32_t Previous;
-    if (!NT_SUCCESS(KeReleaseSemaphoreEx(Semaphore, Adjustment, &Previous)))
+    if (!NT_SUCCESS(ReleaseSemaphore(Semaphore, Increment, Adjustment, &Previous)))
         KeBugCheck(KE_STOP_SEMAPHORE_LIMIT, (uint64_t)Semaphore, (uint64_t)Adjustment, 0, 0);
     return Previous;
 }

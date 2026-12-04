@@ -10,6 +10,7 @@
 #include <onoos/ke.h>
 #include <onoos/peb.h>
 #include <onoos/ob.h>
+#include <onoos/mm.h>
 
 typedef struct EPROCESS {
     KPROCESS Pcb;                   // must stay first
@@ -20,6 +21,7 @@ typedef struct EPROCESS {
     volatile bool Exiting;
     bool AddressSpaceCreated;
     char ImageFileName[48];
+    struct TOKEN *Token;            // primary access token (se/), referenced
 } EPROCESS;
 
 typedef struct ETHREAD {
@@ -58,11 +60,16 @@ NTSTATUS PsRunInitialProcess(void);
 // System-call MSRs (ke/syscall.c), set once per processor before user mode.
 void KiInitializeSystemCalls(void);
 
+// New image section (see mm.h) for a system file such as "NTDLL.DLL".
+NTSTATUS PsOpenSystemImageSection(const char *Name, SECTION **Section);
+
 // Internal.
 void PspInitializeSystemFiles(LOADER_BLOCK *Lb);
+void PspInitializeCreate(void);
 NTSTATUS PspReadSystemFile(const char *Name, const void **Data, uint64_t *Size);
 void PspReleaseSystemFile(const void *Data);
 bool PspNamesEqual(const char *A, const char *B);
 NORETURN void PspExitThread(NTSTATUS ExitStatus);
+bool PspTerminateThreadByApc(ETHREAD *Thread, NTSTATUS ExitStatus);
 
 #endif

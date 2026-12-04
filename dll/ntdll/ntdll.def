@@ -5,52 +5,133 @@
 LIBRARY ntdll.dll
 EXPORTS
     ; System services
+    NtAccessCheck
+    NtAdjustTokenPrivileges
+    NtAlertThread
     NtAllocateVirtualMemory
     NtClearEvent
     NtClose
+    NtContinue
     NtCreateEvent
+    NtCreateSection
     NtDelayExecution
     NtDisplayString
     NtDuplicateObject
+    NtDuplicateToken
     NtFreeVirtualMemory
+    NtMapViewOfSection
     NtOpenEvent
+    NtOpenProcessToken
+    NtOpenProcessTokenEx
+    NtOpenSection
+    NtOpenThreadToken
+    NtOpenThreadTokenEx
+    NtPrivilegeCheck
     NtProtectVirtualMemory
+    NtQueryInformationProcess
+    NtQueryInformationToken
+    NtQuerySection
+    NtQuerySecurityObject
+    NtQueueApcThread
     NtQuerySystemTime
     NtQueryVirtualMemory
     NtResetEvent
     NtSetEvent
+    NtSetInformationToken
+    NtSetSecurityObject
     NtTerminateProcess
     NtTerminateThread
+    NtUnmapViewOfSection
+    NtTestAlert
     NtWaitForMultipleObjects
     NtWaitForSingleObject
     NtYieldExecution
+    ZwAccessCheck=NtAccessCheck
+    ZwAdjustTokenPrivileges=NtAdjustTokenPrivileges
+    ZwAlertThread=NtAlertThread
     ZwAllocateVirtualMemory=NtAllocateVirtualMemory
     ZwClearEvent=NtClearEvent
     ZwClose=NtClose
+    ZwContinue=NtContinue
     ZwCreateEvent=NtCreateEvent
+    ZwCreateSection=NtCreateSection
     ZwDelayExecution=NtDelayExecution
     ZwDisplayString=NtDisplayString
     ZwDuplicateObject=NtDuplicateObject
+    ZwDuplicateToken=NtDuplicateToken
     ZwFreeVirtualMemory=NtFreeVirtualMemory
+    ZwMapViewOfSection=NtMapViewOfSection
     ZwOpenEvent=NtOpenEvent
+    ZwOpenProcessToken=NtOpenProcessToken
+    ZwOpenProcessTokenEx=NtOpenProcessTokenEx
+    ZwOpenSection=NtOpenSection
+    ZwOpenThreadToken=NtOpenThreadToken
+    ZwOpenThreadTokenEx=NtOpenThreadTokenEx
+    ZwPrivilegeCheck=NtPrivilegeCheck
     ZwProtectVirtualMemory=NtProtectVirtualMemory
+    ZwQueryInformationProcess=NtQueryInformationProcess
+    ZwQueryInformationToken=NtQueryInformationToken
+    ZwQuerySection=NtQuerySection
+    ZwQuerySecurityObject=NtQuerySecurityObject
+    ZwQueueApcThread=NtQueueApcThread
     ZwQuerySystemTime=NtQuerySystemTime
     ZwQueryVirtualMemory=NtQueryVirtualMemory
     ZwResetEvent=NtResetEvent
     ZwSetEvent=NtSetEvent
+    ZwSetInformationToken=NtSetInformationToken
+    ZwSetSecurityObject=NtSetSecurityObject
     ZwTerminateProcess=NtTerminateProcess
     ZwTerminateThread=NtTerminateThread
+    ZwUnmapViewOfSection=NtUnmapViewOfSection
+    ZwTestAlert=NtTestAlert
     ZwWaitForMultipleObjects=NtWaitForMultipleObjects
     ZwWaitForSingleObject=NtWaitForSingleObject
     ZwYieldExecution=NtYieldExecution
+    ; Kernel-to-user callbacks
+    KiUserApcDispatcher
     ; Loader
     LdrGetProcedureAddress
     LdrInitializeThunk
     ; Run-time library
+    RtlAbsoluteToSelfRelativeSD
+    RtlAddAccessAllowedAce
+    RtlAddAccessAllowedAceEx
+    RtlAddAccessDeniedAce
+    RtlAddAccessDeniedAceEx
+    RtlAddMandatoryAce
+    RtlAdjustPrivilege
+    RtlAreAllAccessesGranted
+    RtlAreAnyAccessesGranted
     RtlCompareMemory
+    RtlCopySid
+    RtlCreateAcl
+    RtlCreateSecurityDescriptor
+    RtlEqualSid
+    RtlGetAce
+    RtlGetControlSecurityDescriptor
     RtlGetCurrentPeb
+    RtlGetDaclSecurityDescriptor
+    RtlGetGroupSecurityDescriptor
+    RtlGetOwnerSecurityDescriptor
+    RtlGetSaclSecurityDescriptor
+    RtlIdentifierAuthoritySid
     RtlInitAnsiString
     RtlInitUnicodeString
+    RtlInitializeSid
+    RtlLengthRequiredSid
+    RtlLengthSecurityDescriptor
+    RtlLengthSid
+    RtlMapGenericMask
+    RtlSetDaclSecurityDescriptor
+    RtlSetGroupSecurityDescriptor
+    RtlSetOwnerSecurityDescriptor
+    RtlSetSaclSecurityDescriptor
+    RtlSubAuthorityCountSid
+    RtlSubAuthoritySid
+    RtlValidAcl
+    RtlValidRelativeSecurityDescriptor
+    RtlValidSecurityDescriptor
+    RtlValidSid
     ; C run-time routines
     _snprintf
     _vsnprintf

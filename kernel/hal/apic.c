@@ -70,16 +70,114 @@ void HalApicEoi(void)
     ApicWrite(APIC_EOI, 0);
 }
 
+#define ICR_FIXED         (0u << 8)
+#define ICR_NMI           (4u << 8)
+#define ICR_INIT          (5u << 8)
+#define ICR_STARTUP       (6u << 8)
+#define ICR_SEND_PENDING  (1u << 12)
+#define ICR_ASSERT        (1u << 14)
+#define ICR_LEVEL         (1u << 15)
+#define ICR_SELF          (1u << 18)
+#define ICR_ALL_BUT_SELF  (3u << 18)
+
+// Writes the interrupt command register. Interrupts are disabled around the
+// two xAPIC writes: an interrupt handler sending its own IPI in between would
+// change the destination.
+static void ApicSendIcr(uint32_t Destination, uint32_t Low)
+{
+    bool Enabled = KeDisableInterruptsSave();
+    if (X2Apic) {
+        // x2APIC: one 64-bit write, destination in bits 63:32 (SDM 11.12.9).
+        KeWriteMsr(X2APIC_MSR_BASE + (APIC_ICR_LOW >> 4), ((uint64_t)Destination << 32) | Low);
+    } else {
+        while (ApicRead(APIC_ICR_LOW) & ICR_SEND_PENDING)
+            KePause();
+        ApicWrite(APIC_ICR_HIGH, Destination << 24);
+        ApicWrite(APIC_ICR_LOW, Low);
+        while (ApicRead(APIC_ICR_LOW) & ICR_SEND_PENDING)
+            KePause();
+    }
+    KeRestoreInterrupts(Enabled);
+}
+
 void HalApicSelfIpi(uint8_t Vector)
 {
     if (X2Apic) {
         KeWriteMsr(X2APIC_SELF_IPI, Vector);
         return;
     }
-    while (ApicRead(APIC_ICR_LOW) & (1u << 12))   // delivery status: send pending
-        KePause();
-    ApicWrite(APIC_ICR_HIGH, 0);
-    ApicWrite(APIC_ICR_LOW, Vector | (1u << 18));   // fixed, shorthand "self"
+    ApicSendIcr(0, Vector | ICR_FIXED | ICR_SELF);
+}
+
+void HalSendIpi(uint32_t ApicId, uint8_t Vector)
+{
+    ApicSendIcr(ApicId, Vector | ICR_FIXED | ICR_ASSERT);
+}
+
+void HalSendNmiAllButSelf(void)
+{
+    ApicSendIcr(0, ICR_NMI | ICR_ASSERT | ICR_ALL_BUT_SELF);
+}
+
+// INIT-SIPI-SIPI start-up sequence (Intel SDM vol. 3, 9.4.4 "MP
+// Initialization Example"): INIT, 10 ms, STARTUP, 200 us, STARTUP. The
+// processor starts in real mode at TrampolinePa (4 KiB aligned, below 1 MiB).
+// Started() is polled between the steps so that a processor that is already
+// running does not get the second STARTUP.
+void HalStartProcessor(uint32_t ApicId, uint64_t TrampolinePa, bool (*Started)(void *), void *Context)
+{
+    if (!X2Apic) {
+        ApicWrite(APIC_ESR, 0);
+        ApicWrite(APIC_ESR, 0);
+    }
+    ApicSendIcr(ApicId, ICR_INIT | ICR_ASSERT | ICR_LEVEL);
+    KeStallExecutionProcessor(200);
+    if (!X2Apic)
+        ApicSendIcr(ApicId, ICR_INIT | ICR_LEVEL);       // de-assert (older processors)
+    KeStallExecutionProcessor(10000);
+    for (int i = 0; i < 2; i++) {
+        ApicSendIcr(ApicId, ICR_STARTUP | (uint32_t)(TrampolinePa >> 12));
+        for (int Us = 0; Us < 200; Us += 10) {
+            if (Started(Context))
+                return;
+            KeStallExecutionProcessor(10);
+        }
+    }
+}
+
+// Local APIC set-up shared by every processor.
+static void ProgramLocalApic(void)
+{
+    KiSetIrql(HIGH_LEVEL);
+    ApicWrite(APIC_TPR, 0);
+    ApicWrite(APIC_LVT_TIMER, LVT_MASKED);
+    ApicWrite(APIC_LVT_LINT0, LVT_MASKED);            // the 8259 is not used
+    if (KeGetCurrentProcessorNumber() == 0)
+        ApicWrite(APIC_LVT_LINT1, LVT_NMI);           // LINT1 = NMI (virtual wire)
+    else
+        ApicWrite(APIC_LVT_LINT1, LVT_MASKED);
+    if (((ApicRead(APIC_VERSION) >> 16) & 0xFF) >= 4)
+        ApicWrite(APIC_LVT_PERF, LVT_MASKED);
+    if (((ApicRead(APIC_VERSION) >> 16) & 0xFF) >= 5)
+        ApicWrite(APIC_LVT_THERMAL, LVT_MASKED);
+    ApicWrite(APIC_LVT_ERROR, KI_APIC_ERROR_VECTOR);
+    ApicWrite(APIC_ESR, 0);
+    ApicWrite(APIC_ESR, 0);
+    ApicWrite(APIC_SVR, 0x100 | KI_SPURIOUS_VECTOR);  // software enable
+    HalApicEoi();
+    KeGetPcr()->ApicId = HalApicId();
+}
+
+// Called on each application processor. The boot processor decided the mode
+// (xAPIC or x2APIC); application processors follow it.
+void HalInitializeLocalApicProcessor(void)
+{
+    uint64_t Base = KeReadMsr(MSR_APIC_BASE);
+    if (!(Base & APIC_BASE_ENABLE))
+        KeWriteMsr(MSR_APIC_BASE, Base |= APIC_BASE_ENABLE);
+    if (X2Apic && !(Base & APIC_BASE_X2APIC))
+        KeWriteMsr(MSR_APIC_BASE, Base | APIC_BASE_X2APIC);
+    ProgramLocalApic();
 }
 
 void HalInitializeLocalApic(void)
@@ -99,22 +197,7 @@ void HalInitializeLocalApic(void)
             KeBugCheck(KE_STOP_HAL_INITIALIZATION, 2, Base, 0, 0);
     }
 
-    KiSetIrql(HIGH_LEVEL);
-    ApicWrite(APIC_TPR, 0);
-    ApicWrite(APIC_LVT_TIMER, LVT_MASKED);
-    ApicWrite(APIC_LVT_LINT0, LVT_MASKED);            // the 8259 is not used
-    ApicWrite(APIC_LVT_LINT1, LVT_NMI);               // LINT1 = NMI (virtual wire)
-    if (((ApicRead(APIC_VERSION) >> 16) & 0xFF) >= 4)
-        ApicWrite(APIC_LVT_PERF, LVT_MASKED);
-    if (((ApicRead(APIC_VERSION) >> 16) & 0xFF) >= 5)
-        ApicWrite(APIC_LVT_THERMAL, LVT_MASKED);
-    ApicWrite(APIC_LVT_ERROR, KI_APIC_ERROR_VECTOR);
-    ApicWrite(APIC_ESR, 0);
-    ApicWrite(APIC_ESR, 0);
-    ApicWrite(APIC_SVR, 0x100 | KI_SPURIOUS_VECTOR);  // software enable
-    HalApicEoi();
-
-    KeGetPcr()->ApicId = HalApicId();
+    ProgramLocalApic();
     KdPrint("hal: local APIC id %u, %s, version 0x%x\n", HalApicId(), X2Apic ? "x2APIC" : "xAPIC",
             ApicRead(APIC_VERSION) & 0xFF);
 }

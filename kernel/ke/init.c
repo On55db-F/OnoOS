@@ -24,7 +24,10 @@ static void PrintBanner(void)
 }
 
 void KiRunSchedulerSelfTests(void);
+void KiRunMultiprocessorSelfTests(void);
 void ObRunSelfTests(void);
+void SeInitSystem(void);
+void SeRunSelfTests(void);
 static void KiPhase1Initialize(LOADER_BLOCK *Lb);
 
 void KiSelfTestCheck(bool Ok, const char *What)
@@ -162,7 +165,9 @@ static void RunSelfTests(void)
     TestInterrupts();
     TestSystemVa();
     KiRunSchedulerSelfTests();
+    KiRunMultiprocessorSelfTests();
     ObRunSelfTests();
+    SeRunSelfTests();
 }
 
 void KiInitializeKernel(uint64_t LoaderBlockPa)
@@ -193,6 +198,7 @@ void KiInitializeKernel(uint64_t LoaderBlockPa)
         KdPrint("ke: command line: %s\n", Lb->CommandLine);
 
     KeInitializeProcessor();
+    KiInitializeSystemCalls();      // per-processor MSRs: each processor sets its own
     KdPrint("ke: GDT, TSS and IDT loaded; NX enabled\n");
 
     HalMaskLegacyPic();
@@ -227,9 +233,12 @@ void KiInitializeKernel(uint64_t LoaderBlockPa)
 // processor idles until other threads have work.
 static void KiPhase1Initialize(LOADER_BLOCK *Lb)
 {
+    KeStartAllProcessors();
     ExInitializeWorkerThreads();
     ObInitSystem();
+    SeInitSystem();
     ExInitializeExecutiveObjects();
+    MmInitSystemPhase1();   // section objects, working-set manager
 
     RunSelfTests();
 
@@ -239,8 +248,8 @@ static void KiPhase1Initialize(LOADER_BLOCK *Lb)
     // User mode: system calls, then the first process (onoinit). Like the
     // session manager on Windows, it must succeed for the boot to complete.
     KdPrint("\n");
-    KiInitializeSystemCalls();
     PsInitialize(Lb);
+    MmRunSectionSelfTests();
     NTSTATUS InitStatus = PsRunInitialProcess();
     if (!NT_SUCCESS(InitStatus))
         KeBugCheck(KE_STOP_SESSION_INIT_FAILED, (uint64_t)(uint32_t)InitStatus, 0, 0, 0);
@@ -250,6 +259,12 @@ static void KiPhase1Initialize(LOADER_BLOCK *Lb)
     KdPrint("\nMemory: %llu MiB free of %llu MiB usable, pool %llu KiB reserved\n",
             (MmGetFreePageCount() * PAGE_SIZE) >> 20, (MmGetTotalPageCount() * PAGE_SIZE) >> 20,
             Reserved >> 10);
+    MM_SYSTEM_STATISTICS Mm;
+    MmQuerySystemStatistics(&Mm);
+    KdPrint("        %llu KiB in sections (image and file cache), %llu page faults "
+            "(%llu demand-zero, %llu copy-on-write, %llu read from files)\n",
+            (Mm.SectionPages * PAGE_SIZE) >> 10, Mm.PageFaults, Mm.DemandZeroFaults, Mm.CopyOnWriteFaults,
+            Mm.PageReads);
 
     VidSetColor(VID_COLOR_OK, VID_COLOR_BG);
     KdPrint("\nOnoOS: boot complete\n");

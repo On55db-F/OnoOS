@@ -4,22 +4,25 @@
 // User-mode process creation.
 //
 // PsCreateUserProcess builds a process the way ntdll expects to find it:
-//   - the executable and every DLL it imports, recursively, mapped at their
-//     preferred base when free (otherwise relocated), each section with its
-//     own protection (W^X), ntdll always present;
+//   - the executable and every DLL it imports, recursively, mapped as image
+//     views at their preferred base when free (otherwise relocated), each
+//     section with its own protection (W^X), ntdll always present;
 //   - a PEB, a TEB for the first thread and its user stack;
 //   - a read-only ONOOS_START_INFO page listing the modules, dependencies
 //     first, passed to ntdll!LdrInitializeThunk in RCX.
 // The first thread then enters user mode at LdrInitializeThunk, which
 // resolves imports and calls the entry points (dll/ntdll/ldr.c).
 //
-// Until ntdll can map DLLs itself (NtCreateSection/NtMapViewOfSection),
-// the kernel does the mapping; images are private copies for now.
+// Until ntdll can open files and map DLLs itself, the kernel does the
+// mapping, through image sections: the pages of NTDLL.DLL and of every
+// other image are shared by all processes (copy-on-write for writable
+// sections).
 
 #include <onoos/ps.h>
 #include <onoos/mm.h>
 #include <onoos/image.h>
 #include <onoos/ob.h>
+#include <onoos/se.h>
 
 #define PS_MIN_STACK        (64ULL << 10)
 #define PS_MAX_STACK        (256ULL << 20)
@@ -75,19 +78,17 @@ static NTSTATUS LoadImport(void *Context, const char *DllName)
     return LoadModule(Context, DllName, false);
 }
 
-// Copies a prepared image into the process (the caller is attached) and sets
-// the protection of the headers and of every section.
-static NTSTATUS CommitImage(PSP_BUILD *B, uint8_t *Image, uint64_t Size, uint64_t Base, const char *Name)
+// Gives every page of a relocated image view its section's protection back:
+// headers read-only, then each section (writable sections stay
+// copy-on-write, pages with fixups are already private copies).
+static NTSTATUS RestoreImageProtection(PSP_BUILD *B, const uint8_t *Image, uint64_t Size, uint64_t Base,
+                                       const char *Name)
 {
-    NTSTATUS Status = MmCopyToUser((void *)Base, Image, Size);
-    if (!NT_SUCCESS(Status))
-        return Status;
-
     PE_NT_HEADERS64 *Nt = (PE_NT_HEADERS64 *)(Image + ((PE_DOS_HEADER *)Image)->PeHeaderOffset);
     uint32_t Old;
     void *P = (void *)Base;
     size_t S = Size;
-    Status = MmProtectVirtualMemory(&B->Process->Pcb, &P, &S, PAGE_READONLY, &Old);
+    NTSTATUS Status = MmProtectVirtualMemory(&B->Process->Pcb, &P, &S, PAGE_READONLY, &Old);
     if (!NT_SUCCESS(Status))
         return Status;
 
@@ -106,6 +107,9 @@ static NTSTATUS CommitImage(PSP_BUILD *B, uint8_t *Image, uint64_t Size, uint64_
     return STATUS_SUCCESS;
 }
 
+// Maps one image (and, first, the DLLs it imports) into the process through
+// its image section: the pages are shared with every other process that
+// maps the same file at the same address.
 static NTSTATUS LoadModule(PSP_BUILD *B, const char *RawName, bool IsExecutable)
 {
     char Name[sizeof(B->Info.Modules[0].Name)];
@@ -123,37 +127,34 @@ static NTSTATUS LoadModule(PSP_BUILD *B, const char *RawName, bool IsExecutable)
     if (B->PendingCount == PS_MAX_NESTING || B->Info.ModuleCount == ONOOS_START_MAX_MODULES)
         return STATUS_INSUFFICIENT_RESOURCES;
 
-    const void *File;
-    uint64_t FileSize;
-    NTSTATUS Status = PspReadSystemFile(Name, &File, &FileSize);
+    SECTION *Section;
+    NTSTATUS Status = PsOpenSystemImageSection(Name, &Section);
     if (!NT_SUCCESS(Status)) {
-        KdPrint("ps: %s: file not found\n", Name);
+        if (Status == STATUS_INVALID_IMAGE_FORMAT || Status == STATUS_INVALID_IMAGE_NOT_MZ) {
+            KdPrint("ps: %s: not a valid x86-64 image (0x%08x)\n", Name, (unsigned)Status);
+            return Status;
+        }
+        KdPrint("ps: %s: file not found (0x%08x)\n", Name, (unsigned)Status);
         return IsExecutable ? Status : STATUS_DLL_NOT_FOUND;
     }
-
-    const PE_NT_HEADERS64 *FileNt;
-    Status = MiValidateImage(File, FileSize, &FileNt);
-    if (!NT_SUCCESS(Status)) {
-        KdPrint("ps: %s: not a valid x86-64 image (0x%08x)\n", Name, (unsigned)Status);
-        PspReleaseSystemFile(File);
-        return Status;
-    }
-    bool IsDll = FileNt->FileHeader.Characteristics & PE_FILE_DLL;
+    MM_IMAGE_INFORMATION ImageInfo;
+    MmGetImageInformation(Section, &ImageInfo);
+    bool IsDll = ImageInfo.Characteristics & PE_FILE_DLL;
     if (IsDll == IsExecutable) {
         KdPrint("ps: %s: expected %s\n", Name, IsExecutable ? "an executable" : "a DLL");
-        PspReleaseSystemFile(File);
+        ObDereferenceObject(Section);
         return STATUS_INVALID_IMAGE_FORMAT;
     }
 
-    uint64_t Size = ALIGN_UP(FileNt->OptionalHeader.SizeOfImage, PAGE_SIZE);
-    uint8_t *Image = MmAllocateNonPagedMemory(Size);
-    if (!Image) {
-        PspReleaseSystemFile(File);
-        return STATUS_INSUFFICIENT_RESOURCES;
+    // A kernel view of the image to read its imports and exports.
+    void *View;
+    size_t Size;
+    Status = MmMapViewInSystemSpace(Section, &View, &Size);
+    if (!NT_SUCCESS(Status)) {
+        ObDereferenceObject(Section);
+        return Status;
     }
-    MiLayOutImage(File, FileNt, Image);
-    PspReleaseSystemFile(File);
-    PE_NT_HEADERS64 *Nt = (PE_NT_HEADERS64 *)(Image + ((PE_DOS_HEADER *)Image)->PeHeaderOffset);
+    uint8_t *Image = View;
 
     // Dependencies first, so that the module list is in initialisation order.
     B->Pending[B->PendingCount++] = Name;
@@ -162,26 +163,28 @@ static NTSTATUS LoadModule(PSP_BUILD *B, const char *RawName, bool IsExecutable)
     if (!NT_SUCCESS(Status))
         goto Out;
 
-    // Preferred base if free, otherwise anywhere (relocations needed).
-    void *Base = (void *)Nt->OptionalHeader.ImageBase;
-    size_t Region = Size;
-    Status = MmAllocateVirtualMemory(&B->Process->Pcb, &Base, &Region, MEM_RESERVE | MEM_COMMIT,
-                                     PAGE_READWRITE);
-    if (!NT_SUCCESS(Status)) {
-        Base = NULL;
-        Region = Size;
-        Status = MmAllocateVirtualMemory(&B->Process->Pcb, &Base, &Region, MEM_RESERVE | MEM_COMMIT,
-                                         PAGE_READWRITE);
-        if (!NT_SUCCESS(Status))
+    // Preferred base if free, otherwise anywhere, relocated in place.
+    void *Base = NULL;
+    size_t ViewSize = 0;
+    Status = MmMapViewOfSection(Section, &B->Process->Pcb, &Base, NULL, &ViewSize, 0, PAGE_EXECUTE_WRITECOPY);
+    if (Status == STATUS_IMAGE_NOT_AT_BASE) {
+        void *P = Base;
+        size_t S = ViewSize;
+        uint32_t Old;
+        Status = MmProtectVirtualMemory(&B->Process->Pcb, &P, &S, PAGE_WRITECOPY, &Old);
+        if (NT_SUCCESS(Status))
+            Status = MiRelocateImageView(Image, Size, (uint64_t)Base);
+        if (NT_SUCCESS(Status))
+            Status = RestoreImageProtection(B, Image, Size, (uint64_t)Base, Name);
+        if (!NT_SUCCESS(Status)) {
+            KdPrint("ps: %s: cannot be relocated to %p (0x%08x)\n", Name, Base, (unsigned)Status);
+            MmUnmapViewOfSection(&B->Process->Pcb, Base);
             goto Out;
-    }
-    Status = MiRelocateImage(Image, Size, (uint64_t)Base);
-    if (!NT_SUCCESS(Status)) {
-        KdPrint("ps: %s: cannot be relocated to %p (0x%08x)\n", Name, Base, (unsigned)Status);
+        }
+        KdPrint("ps: %s relocated to %p\n", Name, Base);
+    } else if (!NT_SUCCESS(Status)) {
         goto Out;
     }
-    if ((uint64_t)Base != FileNt->OptionalHeader.ImageBase)
-        KdPrint("ps: %s relocated to %p\n", Name, Base);
 
     if (PspNamesEqual(Name, "NTDLL.DLL")) {
         uint32_t Rva = MiFindExportRva(Image, Size, "LdrInitializeThunk");
@@ -192,26 +195,28 @@ static NTSTATUS LoadModule(PSP_BUILD *B, const char *RawName, bool IsExecutable)
         }
         B->LdrInitializeThunk = (uint64_t)Base + Rva;
         B->Info.NtdllIndex = B->Info.ModuleCount;
+        // User APCs enter user mode here (optional: without it, user APCs
+        // are queued but never delivered).
+        uint32_t ApcRva = MiFindExportRva(Image, Size, "KiUserApcDispatcher");
+        B->Process->Pcb.UserApcDispatcher = ApcRva ? (uint64_t)Base + ApcRva : 0;
     }
     if (IsExecutable) {
         B->Info.ExecutableIndex = B->Info.ModuleCount;
         B->Process->SectionBaseAddress = Base;
-        B->StackReserve = Nt->OptionalHeader.SizeOfStackReserve;
-        B->StackCommit = Nt->OptionalHeader.SizeOfStackCommit;
+        B->StackReserve = ImageInfo.StackReserve;
+        B->StackCommit = ImageInfo.StackCommit;
     }
-
-    Status = CommitImage(B, Image, Size, (uint64_t)Base, Name);
-    if (!NT_SUCCESS(Status))
-        goto Out;
 
     ONOOS_START_MODULE *M = &B->Info.Modules[B->Info.ModuleCount++];
     M->Base = (uint64_t)Base;
     M->Size = Size;
     memcpy(M->Name, Name, sizeof(M->Name));
-    KdPrint("ps:   %-12s %p-%p\n", Name, Base, (void *)((uint64_t)Base + Size - 1));
+    KdPrint("ps:   %-12s %p-%p (image section)\n", Name, Base, (void *)((uint64_t)Base + Size - 1));
+    Status = STATUS_SUCCESS;
 
 Out:
-    MmFreeNonPagedMemory(Image, Size);
+    MmUnmapViewInSystemSpace(View);
+    ObDereferenceObject(Section);       // the view keeps its own reference
     return Status;
 }
 
@@ -287,7 +292,7 @@ static NTSTATUS BuildProcess(PSP_BUILD *B, const char *ImageName, ETHREAD *Threa
     Process->Peb = Peb;
     B->Info.Peb = Peb;
 
-    static ONOOS_PEB KPeb;     // built here, then copied (callers are serialised)
+    static ONOOS_PEB KPeb;     // built here, then copied (serialised by PspCreateMutex)
     static ONOOS_TEB KTeb;
     memset(&KPeb, 0, sizeof(KPeb));
     KPeb.ImageBaseAddress = Process->SectionBaseAddress;
@@ -328,9 +333,28 @@ static NTSTATUS BuildProcess(PSP_BUILD *B, const char *ImageName, ETHREAD *Threa
     return STATUS_SUCCESS;
 }
 
+// The build state is static (large): process creations are serialised, as
+// several processors may now create processes at the same time.
+static KMUTEX PspCreateMutex;
+
+void PspInitializeCreate(void)
+{
+    KeInitializeMutex(&PspCreateMutex, 0);
+}
+
+static NTSTATUS CreateUserProcess(const char *ImageName, EPROCESS **OutProcess, ETHREAD **OutThread);
+
 NTSTATUS PsCreateUserProcess(const char *ImageName, EPROCESS **OutProcess, ETHREAD **OutThread)
 {
-    static PSP_BUILD Build;   // large; process creation is serialised by the caller
+    KeWaitForSingleObject(&PspCreateMutex, Executive, KernelMode, false, NULL);
+    NTSTATUS Status = CreateUserProcess(ImageName, OutProcess, OutThread);
+    KeReleaseMutex(&PspCreateMutex, false);
+    return Status;
+}
+
+static NTSTATUS CreateUserProcess(const char *ImageName, EPROCESS **OutProcess, ETHREAD **OutThread)
+{
+    static PSP_BUILD Build;   // large; serialised by PspCreateMutex
     EPROCESS *Process = NULL;
     ETHREAD *Thread = NULL;
     NTSTATUS Status;
@@ -353,10 +377,23 @@ NTSTATUS PsCreateUserProcess(const char *ImageName, EPROCESS **OutProcess, ETHRE
         goto Fail;
     Process->UniqueProcessId = PspAllocateId();
 
+    // Security: the new process runs with a copy of its creator's primary
+    // token; the process object is protected by that token's default DACL.
+    TOKEN *Creator = SeGetCurrentToken();
+    if (!NT_SUCCESS(Status = SeDuplicateToken(Creator, TokenPrimary, SecurityAnonymous, false, &Process->Token)) ||
+        !NT_SUCCESS(Status = ObAssignObjectSecurity(Process->Token, NULL, Creator, KernelMode)) ||
+        !NT_SUCCESS(Status = ObAssignObjectSecurity(Process, NULL, Process->Token, KernelMode)))
+        goto Fail;
+
     Status = ObCreateObject(KernelMode, PsThreadType, NULL, sizeof(ETHREAD), (void **)&Thread);
     if (!NT_SUCCESS(Status))
         goto Fail;
     memset(Thread, 0, sizeof(*Thread));
+    if (!NT_SUCCESS(Status = ObAssignObjectSecurity(Thread, NULL, Process->Token, KernelMode))) {
+        ObDereferenceObject(Thread);
+        Thread = NULL;
+        goto Fail;
+    }
     ObReferenceObject(Process);   // released by the thread's delete procedure
     Thread->Process = Process;
     Thread->Cid.UniqueProcess = (HANDLE)Process->UniqueProcessId;

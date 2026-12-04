@@ -11,12 +11,16 @@
 #include <stdarg.h>
 #include <onoos/ntdef.h>
 #include <onoos/peb.h>
+#include <onoos/ntseapi.h>
+#include <onoos/context.h>
 
 #ifdef ONOOS_BUILDING_NTDLL
 #define NTSYSAPI
 #else
 #define NTSYSAPI __declspec(dllimport)
 #endif
+
+#include <onoos/rtlsec.h>
 
 // System services (one SYSCALL each, see include/onoos/syscall.h).
 NTSYSAPI NTSTATUS NtTerminateProcess(HANDLE ProcessHandle, NTSTATUS ExitStatus);
@@ -48,6 +52,61 @@ NTSYSAPI NTSTATUS NtOpenEvent(HANDLE *EventHandle, ACCESS_MASK DesiredAccess,
 NTSYSAPI NTSTATUS NtSetEvent(HANDLE EventHandle, LONG *PreviousState);
 NTSYSAPI NTSTATUS NtResetEvent(HANDLE EventHandle, LONG *PreviousState);
 NTSYSAPI NTSTATUS NtClearEvent(HANDLE EventHandle);
+NTSYSAPI NTSTATUS NtCreateSection(HANDLE *SectionHandle, ACCESS_MASK DesiredAccess,
+                                  const OBJECT_ATTRIBUTES *ObjectAttributes, const LARGE_INTEGER *MaximumSize,
+                                  ULONG SectionPageProtection, ULONG AllocationAttributes, HANDLE FileHandle);
+NTSYSAPI NTSTATUS NtOpenSection(HANDLE *SectionHandle, ACCESS_MASK DesiredAccess,
+                                const OBJECT_ATTRIBUTES *ObjectAttributes);
+NTSYSAPI NTSTATUS NtMapViewOfSection(HANDLE SectionHandle, HANDLE ProcessHandle, void **BaseAddress,
+                                     ULONG_PTR ZeroBits, SIZE_T CommitSize, LARGE_INTEGER *SectionOffset,
+                                     SIZE_T *ViewSize, SECTION_INHERIT InheritDisposition, ULONG AllocationType,
+                                     ULONG Win32Protect);
+NTSYSAPI NTSTATUS NtUnmapViewOfSection(HANDLE ProcessHandle, void *BaseAddress);
+NTSYSAPI NTSTATUS NtQuerySection(HANDLE SectionHandle, ULONG SectionInformationClass, void *SectionInformation,
+                                 SIZE_T Length, SIZE_T *ReturnLength);
+NTSYSAPI NTSTATUS NtQueryInformationProcess(HANDLE ProcessHandle, ULONG ProcessInformationClass,
+                                            void *ProcessInformation, ULONG Length, ULONG *ReturnLength);
+// User APCs: Routine(Argument1, Argument2, Argument3) runs in the target
+// thread at its next alertable wait or NtTestAlert.
+typedef void (*PPS_APC_ROUTINE)(void *Argument1, void *Argument2, void *Argument3);
+NTSYSAPI NTSTATUS NtQueueApcThread(HANDLE ThreadHandle, PPS_APC_ROUTINE ApcRoutine, void *Argument1,
+                                   void *Argument2, void *Argument3);
+NTSYSAPI NTSTATUS NtTestAlert(void);
+NTSYSAPI NTSTATUS NtAlertThread(HANDLE ThreadHandle);
+NTSYSAPI NTSTATUS NtContinue(const CONTEXT *Context, BOOLEAN TestAlert);
+
+// Security (tokens, access checks, object security).
+NTSYSAPI NTSTATUS NtOpenProcessToken(HANDLE ProcessHandle, ACCESS_MASK DesiredAccess, HANDLE *TokenHandle);
+NTSYSAPI NTSTATUS NtOpenProcessTokenEx(HANDLE ProcessHandle, ACCESS_MASK DesiredAccess, ULONG HandleAttributes,
+                                       HANDLE *TokenHandle);
+NTSYSAPI NTSTATUS NtOpenThreadToken(HANDLE ThreadHandle, ACCESS_MASK DesiredAccess, BOOLEAN OpenAsSelf,
+                                    HANDLE *TokenHandle);
+NTSYSAPI NTSTATUS NtOpenThreadTokenEx(HANDLE ThreadHandle, ACCESS_MASK DesiredAccess, BOOLEAN OpenAsSelf,
+                                      ULONG HandleAttributes, HANDLE *TokenHandle);
+NTSYSAPI NTSTATUS NtQueryInformationToken(HANDLE TokenHandle, TOKEN_INFORMATION_CLASS TokenInformationClass,
+                                          void *TokenInformation, ULONG TokenInformationLength,
+                                          ULONG *ReturnLength);
+NTSYSAPI NTSTATUS NtSetInformationToken(HANDLE TokenHandle, TOKEN_INFORMATION_CLASS TokenInformationClass,
+                                        void *TokenInformation, ULONG TokenInformationLength);
+NTSYSAPI NTSTATUS NtAdjustTokenPrivileges(HANDLE TokenHandle, BOOLEAN DisableAllPrivileges,
+                                          TOKEN_PRIVILEGES *NewState, ULONG BufferLength,
+                                          TOKEN_PRIVILEGES *PreviousState, ULONG *ReturnLength);
+NTSYSAPI NTSTATUS NtDuplicateToken(HANDLE ExistingTokenHandle, ACCESS_MASK DesiredAccess,
+                                   const OBJECT_ATTRIBUTES *ObjectAttributes, BOOLEAN EffectiveOnly,
+                                   TOKEN_TYPE TokenType, HANDLE *NewTokenHandle);
+NTSYSAPI NTSTATUS NtAccessCheck(PSECURITY_DESCRIPTOR SecurityDescriptor, HANDLE ClientToken,
+                                ACCESS_MASK DesiredAccess, const GENERIC_MAPPING *GenericMapping,
+                                PRIVILEGE_SET *PrivilegeSet, ULONG *PrivilegeSetLength,
+                                ACCESS_MASK *GrantedAccess, NTSTATUS *AccessStatus);
+NTSYSAPI NTSTATUS NtPrivilegeCheck(HANDLE ClientToken, PRIVILEGE_SET *RequiredPrivileges, BOOLEAN *Result);
+NTSYSAPI NTSTATUS NtQuerySecurityObject(HANDLE Handle, SECURITY_INFORMATION SecurityInformation,
+                                        PSECURITY_DESCRIPTOR SecurityDescriptor, ULONG Length,
+                                        ULONG *LengthNeeded);
+NTSYSAPI NTSTATUS NtSetSecurityObject(HANDLE Handle, SECURITY_INFORMATION SecurityInformation,
+                                      PSECURITY_DESCRIPTOR SecurityDescriptor);
+// Enables or disables a privilege in the process token (or, with
+// CurrentThread, the thread token, which does not exist yet: STATUS_NO_TOKEN).
+NTSYSAPI NTSTATUS RtlAdjustPrivilege(ULONG Privilege, BOOLEAN Enable, BOOLEAN CurrentThread, BOOLEAN *WasEnabled);
 
 // NtQueryVirtualMemory information classes, NtDuplicateObject options.
 #define MemoryBasicInformation    0

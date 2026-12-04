@@ -19,7 +19,7 @@ OBJECT_TYPE *PsProcessType;
 OBJECT_TYPE *PsThreadType;
 
 static OBJECT_DIRECTORY *ObpTypeDirectory;
-static KSPIN_LOCK ObpNamespaceLock;
+KSPIN_LOCK ObpNamespaceLock;            // also read by obsec.c
 static uint32_t ObpTypeCount;
 
 // Objects whose last reference went away above APC_LEVEL are deleted by a
@@ -30,6 +30,20 @@ static WORK_QUEUE_ITEM ObpDeferredItem;
 static bool ObpDeferredQueued;
 
 void ObpInitializeHandleTables(void);
+
+// Security glue (obsec.c).
+NTSTATUS ObpCaptureCreationSecurity(void *Object, void *Explicit);
+void ObpDeleteObjectSecurity(OBJECT_HEADER *H);
+bool ObpNeedsSecurity(void *Object);
+NTSTATUS ObpAssignSecurity(void *Object, void *Parent, void *Explicit, struct TOKEN *Token, KPROCESSOR_MODE Mode);
+NTSTATUS ObCheckObjectAccess(void *Object, ACCESS_MASK DesiredAccess, KPROCESSOR_MODE Mode, struct TOKEN *Token,
+                             ACCESS_MASK *GrantedAccess);
+
+// Kernel-mode requests are trusted unless the caller asks for a check.
+static KPROCESSOR_MODE AccessMode(KPROCESSOR_MODE Mode, uint32_t Attributes)
+{
+    return (Mode == UserMode || (Attributes & OBJ_FORCE_ACCESS_CHECK)) ? UserMode : KernelMode;
+}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -89,9 +103,11 @@ static ACCESS_MASK MapAccess(OBJECT_TYPE *Type, ACCESS_MASK Desired)
     return A;
 }
 
+// Access given to the creator of a new object (and to kernel-mode callers):
+// what was asked, mapped. Opening an existing object goes through
+// ObCheckObjectAccess instead.
 ACCESS_MASK ObpGrantedAccess(void *Object, ACCESS_MASK Desired)
 {
-    // No security reference monitor yet: every valid right asked for is granted.
     return MapAccess(ObpHeader(Object)->Type, Desired);
 }
 
@@ -111,6 +127,7 @@ static void DeleteObject(OBJECT_HEADER *H)
         Type->TypeInfo.DeleteProcedure(H + 1);
     if (H->Reserved)
         ObDereferenceObject((void *)H->Reserved);   // creation-time root directory
+    ObpDeleteObjectSecurity(H);
     RtlFreeUnicodeString(&H->Name, OB_NAME_TAG);
     __atomic_sub_fetch(&Type->TotalNumberOfObjects, 1, __ATOMIC_RELAXED);
     ExFreePoolWithTag(H, OB_TAG);
@@ -262,6 +279,14 @@ NTSTATUS ObCreateObject(KPROCESSOR_MODE Mode, OBJECT_TYPE *Type, const OBJECT_AT
     }
     if (Mode == KernelMode && (H->Attributes & OBJ_KERNEL_HANDLE))
         H->Flags |= OB_FLAG_KERNEL_ONLY;
+    // The caller's explicit security descriptor (already in kernel memory).
+    if (Attributes && Attributes->SecurityDescriptor) {
+        Status = ObpCaptureCreationSecurity(*Object, Attributes->SecurityDescriptor);
+        if (!NT_SUCCESS(Status)) {
+            ObDereferenceObject(*Object);
+            return Status;
+        }
+    }
     return STATUS_SUCCESS;
 }
 
@@ -486,7 +511,11 @@ NTSTATUS ObOpenObjectByName(const OBJECT_ATTRIBUTES *Attributes, OBJECT_TYPE *Ty
         ObDereferenceObject(Found);
         return STATUS_OBJECT_TYPE_MISMATCH;
     }
-    NTSTATUS HStatus = ObpCreateHandle(Found, ObpGrantedAccess(Found, DesiredAccess), Attributes->Attributes, Mode, Handle);
+    ACCESS_MASK Granted;
+    NTSTATUS HStatus = ObCheckObjectAccess(Found, DesiredAccess, AccessMode(Mode, Attributes->Attributes), NULL,
+                                           &Granted);
+    if (NT_SUCCESS(HStatus))
+        HStatus = ObpCreateHandle(Found, Granted, Attributes->Attributes, Mode, Handle);
     if (!NT_SUCCESS(HStatus)) {
         ObDereferenceObject(Found);
         return HStatus;
@@ -498,7 +527,7 @@ NTSTATUS ObOpenObjectByName(const OBJECT_ATTRIBUTES *Attributes, OBJECT_TYPE *Ty
 // Insertion
 // ---------------------------------------------------------------------------
 
-static NTSTATUS InsertName(void *Object, void **Existing)
+static NTSTATUS InsertName(void *Object, KPROCESSOR_MODE Mode, void **Existing)
 {
     OBJECT_HEADER *H = ObpHeader(Object);
     void *Root = (void *)H->Reserved;
@@ -513,6 +542,24 @@ static NTSTATUS InsertName(void *Object, void **Existing)
     if (!IsDirectory(Parent)) {
         ObDereferenceObject(Parent);
         Status = STATUS_OBJECT_TYPE_MISMATCH;
+        goto Out;
+    }
+    // The creator needs the right to add to the directory, then the object
+    // gets its security (inherited from the directory, or the creator's
+    // default) before anyone can find it.
+    if (Mode == UserMode) {
+        ACCESS_MASK Granted;
+        Status = ObCheckObjectAccess(Parent, IsDirectory(Object) ? DIRECTORY_CREATE_SUBDIRECTORY
+                                                                 : DIRECTORY_CREATE_OBJECT,
+                                     UserMode, NULL, &Granted);
+        if (!NT_SUCCESS(Status)) {
+            ObDereferenceObject(Parent);
+            goto Out;
+        }
+    }
+    Status = ObpAssignSecurity(Object, Parent, NULL, NULL, Mode);
+    if (!NT_SUCCESS(Status)) {
+        ObDereferenceObject(Parent);
         goto Out;
     }
     UNICODE_STRING LeafCopy;
@@ -568,9 +615,10 @@ NTSTATUS ObInsertObject(void *Object, ACCESS_MASK DesiredAccess, KPROCESSOR_MODE
         return STATUS_INVALID_PARAMETER;
     }
     NTSTATUS NameStatus = STATUS_SUCCESS;
+    KPROCESSOR_MODE CheckMode = AccessMode(Mode, H->Attributes);
     if (H->Name.Length) {
         void *Existing = NULL;
-        NameStatus = InsertName(Object, &Existing);
+        NameStatus = InsertName(Object, CheckMode, &Existing);
         if (NameStatus == STATUS_OBJECT_NAME_EXISTS) {
             uint32_t Attr = H->Attributes;
             ObDereferenceObject(Object);                // the new one was never visible
@@ -579,7 +627,11 @@ NTSTATUS ObInsertObject(void *Object, ACCESS_MASK DesiredAccess, KPROCESSOR_MODE
                 ObDereferenceObject(Object);
                 return NameStatus;
             }
-            NTSTATUS S = ObpCreateHandle(Object, ObpGrantedAccess(Object, DesiredAccess), Attr, Mode, Handle);
+            // Opening the existing object: a normal access check.
+            ACCESS_MASK Granted;
+            NTSTATUS S = ObCheckObjectAccess(Object, DesiredAccess, CheckMode, NULL, &Granted);
+            if (NT_SUCCESS(S))
+                S = ObpCreateHandle(Object, Granted, Attr, Mode, Handle);
             if (!NT_SUCCESS(S)) {
                 ObDereferenceObject(Object);
                 return S;
@@ -589,6 +641,14 @@ NTSTATUS ObInsertObject(void *Object, ACCESS_MASK DesiredAccess, KPROCESSOR_MODE
         if (!NT_SUCCESS(NameStatus)) {
             ObDereferenceObject(Object);
             return NameStatus;
+        }
+    } else if (ObpNeedsSecurity(Object)) {
+        // Unnamed object with an explicit descriptor, or of a type that
+        // always has security.
+        NTSTATUS S = ObpAssignSecurity(Object, NULL, NULL, NULL, CheckMode);
+        if (!NT_SUCCESS(S)) {
+            ObDereferenceObject(Object);
+            return S;
         }
     }
     if (!Handle) {
@@ -677,6 +737,7 @@ void ObInitSystem(void)
 
     Init.PoolTag = POOL_TAG('D', 'i', 'r', 'e');
     Init.CaseInsensitive = true;
+    Init.SecurityRequired = true;
     Init.GenericMapping = (GENERIC_MAPPING){ STANDARD_RIGHTS_READ | DIRECTORY_QUERY | DIRECTORY_TRAVERSE,
                                              STANDARD_RIGHTS_WRITE | DIRECTORY_CREATE_OBJECT | DIRECTORY_CREATE_SUBDIRECTORY,
                                              STANDARD_RIGHTS_EXECUTE | DIRECTORY_QUERY | DIRECTORY_TRAVERSE,

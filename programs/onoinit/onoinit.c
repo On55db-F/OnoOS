@@ -152,6 +152,288 @@ static bool CheckObjects(void)
     return true;
 }
 
+// Shared memory through a named section: two views of it in this process
+// see the same pages, a write-copy view gets private copies, and the
+// images (this program, ntdll) are image views.
+static bool CheckSections(void)
+{
+    static const WCHAR NameText[] = u"\\BaseNamedObjects\\OnoInitSharedMemory";
+    UNICODE_STRING Name;
+    RtlInitUnicodeString(&Name, NameText);
+    OBJECT_ATTRIBUTES Attributes;
+    InitializeObjectAttributes(&Attributes, &Name, 0, NULL, NULL);
+    LARGE_INTEGER Size = { .QuadPart = 64 * 1024 };
+    HANDLE Section, Opened;
+    NTSTATUS Status = NtCreateSection(&Section, SECTION_ALL_ACCESS, &Attributes, &Size, PAGE_READWRITE, SEC_COMMIT,
+                                      NULL);
+    if (!NT_SUCCESS(Status)) {
+        Print("onoinit: NtCreateSection failed (0x%08X)\n", (unsigned)Status);
+        return false;
+    }
+    if (!NT_SUCCESS(NtOpenSection(&Opened, SECTION_MAP_READ | SECTION_MAP_WRITE, &Attributes)))
+        return false;
+
+    void *First = NULL, *Second = NULL, *Copy = NULL;
+    SIZE_T FirstSize = 0, SecondSize = 0, CopySize = 0;
+    if (!NT_SUCCESS(NtMapViewOfSection(Section, NtCurrentProcess(), &First, 0, 0, NULL, &FirstSize, ViewUnmap, 0,
+                                       PAGE_READWRITE)) ||
+        !NT_SUCCESS(NtMapViewOfSection(Opened, NtCurrentProcess(), &Second, 0, 0, NULL, &SecondSize, ViewUnmap, 0,
+                                       PAGE_READWRITE)) ||
+        !NT_SUCCESS(NtMapViewOfSection(Section, NtCurrentProcess(), &Copy, 0, 0, NULL, &CopySize, ViewUnmap, 0,
+                                       PAGE_WRITECOPY)))
+        return false;
+    if (First == Second || FirstSize != 64 * 1024)
+        return false;
+
+    volatile uint32_t *A = First, *B = Second, *C = Copy;
+    A[1000] = 0x0A0B0C0D;
+    if (B[1000] != 0x0A0B0C0D || C[1000] != 0x0A0B0C0D)   // all three views share the page
+        return false;
+    C[1000] = 42;                                           // private copy for this view only
+    if (A[1000] != 0x0A0B0C0D || B[1000] != 0x0A0B0C0D || C[1000] != 42)
+        return false;
+
+    // A view opened for reading only cannot be mapped writable.
+    HANDLE ReadOnly;
+    void *Refused = NULL;
+    SIZE_T RefusedSize = 0;
+    if (!NT_SUCCESS(NtOpenSection(&ReadOnly, SECTION_MAP_READ, &Attributes)) ||
+        NtMapViewOfSection(ReadOnly, NtCurrentProcess(), &Refused, 0, 0, NULL, &RefusedSize, ViewUnmap, 0,
+                           PAGE_READWRITE) != STATUS_ACCESS_DENIED)
+        return false;
+    NtClose(ReadOnly);
+
+    SECTION_BASIC_INFORMATION Basic;
+    MEMORY_BASIC_INFORMATION Mapped, Image, Ntdll;
+    if (!NT_SUCCESS(NtQuerySection(Section, SectionBasicInformation, &Basic, sizeof(Basic), NULL)) ||
+        Basic.MaximumSize.QuadPart != 64 * 1024 || !(Basic.AllocationAttributes & SEC_COMMIT))
+        return false;
+    if (!NT_SUCCESS(NtQueryVirtualMemory(NtCurrentProcess(), First, MemoryBasicInformation, &Mapped,
+                                         sizeof(Mapped), NULL)) ||
+        !NT_SUCCESS(NtQueryVirtualMemory(NtCurrentProcess(), (void *)CheckSections, MemoryBasicInformation,
+                                         &Image, sizeof(Image), NULL)) ||
+        !NT_SUCCESS(NtQueryVirtualMemory(NtCurrentProcess(), (void *)NtClose, MemoryBasicInformation, &Ntdll,
+                                         sizeof(Ntdll), NULL)))
+        return false;
+    if (Mapped.Type != MEM_MAPPED || Image.Type != MEM_IMAGE || Ntdll.Type != MEM_IMAGE ||
+        Ntdll.Protect != PAGE_EXECUTE_READ)
+        return false;
+
+    if (!NT_SUCCESS(NtUnmapViewOfSection(NtCurrentProcess(), First)) ||
+        !NT_SUCCESS(NtUnmapViewOfSection(NtCurrentProcess(), Second)) ||
+        !NT_SUCCESS(NtUnmapViewOfSection(NtCurrentProcess(), Copy)) ||
+        NtUnmapViewOfSection(NtCurrentProcess(), Copy) != STATUS_NOT_MAPPED_VIEW)
+        return false;
+    NtClose(Opened);
+    NtClose(Section);
+
+    VM_COUNTERS_EX Counters;
+    ULONG Returned = 0;
+    if (!NT_SUCCESS(NtQueryInformationProcess(NtCurrentProcess(), ProcessVmCounters, &Counters, sizeof(Counters),
+                                              &Returned)) ||
+        Returned != sizeof(Counters) || !Counters.WorkingSetSize || !Counters.PageFaultCount)
+        return false;
+    Print("onoinit: sections: shared views, copy-on-write, image views work "
+          "(working set %llu KiB, private %llu KiB, %u page faults)\n",
+          (unsigned long long)(Counters.WorkingSetSize >> 10), (unsigned long long)(Counters.PrivateUsage >> 10),
+          (unsigned)Counters.PageFaultCount);
+    return true;
+}
+
+// Security: the process token, privileges, object security, access checks.
+static const GENERIC_MAPPING EventMapping = {
+    STANDARD_RIGHTS_READ | EVENT_QUERY_STATE, STANDARD_RIGHTS_WRITE | EVENT_MODIFY_STATE,
+    STANDARD_RIGHTS_EXECUTE | SYNCHRONIZE, EVENT_ALL_ACCESS,
+};
+
+#define SECURITY_FAIL(What) do { Print("onoinit: security check failed: %s\n", What); return false; } while (0)
+
+static bool PrivilegeEnabled(HANDLE Token, ULONG Privilege)
+{
+    uint64_t Buffer[64];
+    ULONG Length;
+    if (!NT_SUCCESS(NtQueryInformationToken(Token, TokenPrivileges, Buffer, sizeof(Buffer), &Length)))
+        return false;
+    TOKEN_PRIVILEGES *P = (TOKEN_PRIVILEGES *)Buffer;
+    for (ULONG i = 0; i < P->PrivilegeCount; i++)
+        if (P->Privileges[i].Luid.LowPart == Privilege)
+            return (P->Privileges[i].Attributes & SE_PRIVILEGE_ENABLED) != 0;
+    return false;
+}
+
+static bool CheckSecurity(void)
+{
+    HANDLE Token;
+    if (!NT_SUCCESS(NtOpenProcessToken(NtCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES | TOKEN_DUPLICATE,
+                                       &Token)))
+        SECURITY_FAIL("NtOpenProcessToken");
+
+    // Who are we? The local system account, at system integrity.
+    static const SID_IDENTIFIER_AUTHORITY Nt = SECURITY_NT_AUTHORITY;
+    uint64_t Buffer[64];
+    ULONG Length = 0;
+    if (NtQueryInformationToken(Token, TokenUser, Buffer, 8, &Length) != STATUS_BUFFER_TOO_SMALL || Length != 28)
+        SECURITY_FAIL("TokenUser size");
+    if (!NT_SUCCESS(NtQueryInformationToken(Token, TokenUser, Buffer, sizeof(Buffer), &Length)))
+        SECURITY_FAIL("TokenUser");
+    static uint8_t UserSid[SECURITY_MAX_SID_SIZE];
+    if (!NT_SUCCESS(RtlCopySid(sizeof(UserSid), UserSid, ((TOKEN_USER *)Buffer)->User.Sid)))
+        SECURITY_FAIL("copy the user SID");
+    SID *User = (SID *)UserSid;
+    if (User->SubAuthorityCount != 1 || User->SubAuthority[0] != SECURITY_LOCAL_SYSTEM_RID ||
+        memcmp(&User->IdentifierAuthority, &Nt, sizeof(Nt)))
+        SECURITY_FAIL("user is not S-1-5-18");
+    if (!NT_SUCCESS(NtQueryInformationToken(Token, TokenIntegrityLevel, Buffer, sizeof(Buffer), &Length)) ||
+        *RtlSubAuthoritySid(((TOKEN_MANDATORY_LABEL *)Buffer)->Label.Sid, 0) != SECURITY_MANDATORY_SYSTEM_RID)
+        SECURITY_FAIL("integrity level");
+
+    // Privileges: off by default, enabled on request, then off again.
+    BOOLEAN Was = true;
+    if (PrivilegeEnabled(Token, SE_SHUTDOWN_PRIVILEGE) ||
+        !NT_SUCCESS(RtlAdjustPrivilege(SE_SHUTDOWN_PRIVILEGE, true, false, &Was)) || Was ||
+        !PrivilegeEnabled(Token, SE_SHUTDOWN_PRIVILEGE) ||
+        !NT_SUCCESS(RtlAdjustPrivilege(SE_SHUTDOWN_PRIVILEGE, false, false, &Was)) || !Was ||
+        PrivilegeEnabled(Token, SE_SHUTDOWN_PRIVILEGE))
+        SECURITY_FAIL("enable and disable a privilege");
+    TOKEN_PRIVILEGES Unknown = { 1, { { { 99, 0 }, SE_PRIVILEGE_ENABLED } } };
+    if (NtAdjustTokenPrivileges(Token, false, &Unknown, 0, NULL, NULL) != STATUS_NOT_ALL_ASSIGNED)
+        SECURITY_FAIL("privilege not held");
+    HANDLE ThreadToken;
+    if (NtOpenThreadToken(NtCurrentThread(), TOKEN_QUERY, false, &ThreadToken) != STATUS_NO_TOKEN)
+        SECURITY_FAIL("thread token");
+
+    // A named event that everyone may only wait on and query.
+    uint8_t AclBuffer[64];
+    ACL *Dacl = (ACL *)AclBuffer;
+    static SID World = { SID_REVISION, 1, SECURITY_WORLD_SID_AUTHORITY, { SECURITY_WORLD_RID } };
+    RtlCreateAcl(Dacl, sizeof(AclBuffer), ACL_REVISION);
+    RtlAddAccessAllowedAce(Dacl, ACL_REVISION, SYNCHRONIZE | EVENT_QUERY_STATE, &World);
+    SECURITY_DESCRIPTOR Sd;
+    RtlCreateSecurityDescriptor(&Sd, SECURITY_DESCRIPTOR_REVISION);
+    RtlSetDaclSecurityDescriptor(&Sd, true, Dacl, false);
+    UNICODE_STRING Name;
+    RtlInitUnicodeString(&Name, u"\\BaseNamedObjects\\OnoInitSecured");
+    OBJECT_ATTRIBUTES Oa;
+    InitializeObjectAttributes(&Oa, &Name, 0, NULL, &Sd);
+    HANDLE Event, Opened;
+    if (!NT_SUCCESS(NtCreateEvent(&Event, EVENT_ALL_ACCESS, &Oa, NotificationEvent, false)))
+        SECURITY_FAIL("create a secured event");
+    InitializeObjectAttributes(&Oa, &Name, 0, NULL, NULL);
+    if (NtOpenEvent(&Opened, EVENT_MODIFY_STATE, &Oa) != STATUS_ACCESS_DENIED)
+        SECURITY_FAIL("open refused by the DACL");
+    if (!NT_SUCCESS(NtOpenEvent(&Opened, SYNCHRONIZE, &Oa)))
+        SECURITY_FAIL("open allowed by the DACL");
+    NtClose(Opened);
+
+    // Read the DACL back, then open it up.
+    if (!NT_SUCCESS(NtQuerySecurityObject(Event, DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION, Buffer,
+                                          sizeof(Buffer), &Length)))
+        SECURITY_FAIL("NtQuerySecurityObject");
+    BOOLEAN Present, Defaulted;
+    ACL *Read = NULL;
+    PSID Owner = NULL;
+    RtlGetDaclSecurityDescriptor(Buffer, &Present, &Read, &Defaulted);
+    RtlGetOwnerSecurityDescriptor(Buffer, &Owner, &Defaulted);
+    if (!Present || !Read || Read->AceCount != 1 || !Owner)
+        SECURITY_FAIL("DACL read back");
+    RtlCreateAcl(Dacl, sizeof(AclBuffer), ACL_REVISION);
+    RtlAddAccessAllowedAce(Dacl, ACL_REVISION, EVENT_ALL_ACCESS, &World);
+    if (!NT_SUCCESS(NtSetSecurityObject(Event, DACL_SECURITY_INFORMATION, &Sd)) ||
+        !NT_SUCCESS(NtOpenEvent(&Opened, EVENT_MODIFY_STATE, &Oa)))
+        SECURITY_FAIL("NtSetSecurityObject");
+    NtClose(Opened);
+    NtClose(Event);
+
+    // A low-integrity copy of our token, checked by NtAccessCheck.
+    SECURITY_QUALITY_OF_SERVICE Qos = { sizeof(Qos), SecurityImpersonation, SECURITY_STATIC_TRACKING, false, 0 };
+    InitializeObjectAttributes(&Oa, NULL, 0, NULL, NULL);
+    Oa.SecurityQualityOfService = &Qos;
+    HANDLE Client;
+    if (!NT_SUCCESS(NtDuplicateToken(Token, TOKEN_QUERY | TOKEN_ADJUST_DEFAULT, &Oa, false, TokenImpersonation,
+                                     &Client)))
+        SECURITY_FAIL("NtDuplicateToken");
+    static SID Low = { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY, { SECURITY_MANDATORY_LOW_RID } };
+    TOKEN_MANDATORY_LABEL Label = { { &Low, SE_GROUP_INTEGRITY } };
+    if (!NT_SUCCESS(NtSetInformationToken(Client, TokenIntegrityLevel, &Label, sizeof(Label))))
+        SECURITY_FAIL("lower the integrity level");
+
+    RtlCreateSecurityDescriptor(&Sd, SECURITY_DESCRIPTOR_REVISION);
+    RtlSetOwnerSecurityDescriptor(&Sd, User, false);
+    RtlSetGroupSecurityDescriptor(&Sd, User, false);
+    RtlSetDaclSecurityDescriptor(&Sd, true, NULL, false);      // NULL DACL: only integrity applies
+    struct { PRIVILEGE_SET Set; LUID_AND_ATTRIBUTES More; } Privileges;
+    ULONG SetLength = sizeof(Privileges);
+    ACCESS_MASK Granted = 0;
+    NTSTATUS Result = 0;
+    NTSTATUS Status = NtAccessCheck(&Sd, Client, EVENT_MODIFY_STATE, &EventMapping, &Privileges.Set, &SetLength,
+                                    &Granted, &Result);
+    if (!NT_SUCCESS(Status) || Result != STATUS_ACCESS_DENIED) {
+        Print("onoinit: NtAccessCheck 0x%08X, access 0x%08X, granted 0x%X\n", (unsigned)Status, (unsigned)Result,
+              (unsigned)Granted);
+        SECURITY_FAIL("low integrity may not write up");
+    }
+    if (!NT_SUCCESS(NtAccessCheck(&Sd, Client, EVENT_QUERY_STATE, &EventMapping, &Privileges.Set, &SetLength,
+                                  &Granted, &Result)) || Result != STATUS_SUCCESS || Granted != EVENT_QUERY_STATE)
+        SECURITY_FAIL("low integrity may read");
+    if (NtAccessCheck(&Sd, Token, EVENT_QUERY_STATE, &EventMapping, &Privileges.Set, &SetLength, &Granted,
+                      &Result) != STATUS_NO_IMPERSONATION_TOKEN)
+        SECURITY_FAIL("NtAccessCheck needs an impersonation token");
+    PRIVILEGE_SET Needed = { 1, PRIVILEGE_SET_ALL_NECESSARY, { { { SE_CHANGE_NOTIFY_PRIVILEGE, 0 }, 0 } } };
+    BOOLEAN Held = false;
+    if (!NT_SUCCESS(NtPrivilegeCheck(Client, &Needed, &Held)) || !Held ||
+        !(Needed.Privilege[0].Attributes & SE_PRIVILEGE_USED_FOR_ACCESS))
+        SECURITY_FAIL("NtPrivilegeCheck");
+    NtClose(Client);
+    NtClose(Token);
+
+    Print("onoinit: security: system token, privileges, DACLs, integrity and access checks work\n");
+    return true;
+}
+
+// --- User APCs ------------------------------------------------------------------
+
+static volatile int ApcCalls;
+static volatile uintptr_t ApcSum;
+
+static void CountApc(void *Argument1, void *Argument2, void *Argument3)
+{
+    ApcCalls++;
+    ApcSum += (uintptr_t)Argument1 + (uintptr_t)Argument2 + (uintptr_t)Argument3;
+}
+
+static bool CheckApcs(void)
+{
+    // Queued APCs only run at an alertable wait (or NtTestAlert).
+    if (!NT_SUCCESS(NtQueueApcThread(NtCurrentThread(), CountApc, (void *)1, (void *)2, (void *)3)) ||
+        !NT_SUCCESS(NtQueueApcThread(NtCurrentThread(), CountApc, (void *)10, (void *)20, (void *)30)))
+        return false;
+    LARGE_INTEGER Short = { .QuadPart = -1 * 10000 };      // 1 ms
+    if (!NT_SUCCESS(NtDelayExecution(false, &Short)) || ApcCalls != 0) {
+        Print("onoinit: a user APC ran outside an alertable wait\n");
+        return false;
+    }
+    // An alertable wait returns STATUS_USER_APC at once, after running both
+    // (NtContinue chains from one to the next), and the thread resumes with
+    // its registers intact.
+    LARGE_INTEGER Long = { .QuadPart = -10000 * 10000LL };  // 10 s: must not be waited for
+    volatile uint64_t Marker = 0x0123456789ABCDEFULL;
+    NTSTATUS Status = NtDelayExecution(true, &Long);
+    if (Status != STATUS_USER_APC || ApcCalls != 2 || ApcSum != 66 || Marker != 0x0123456789ABCDEFULL) {
+        Print("onoinit: alertable wait: status 0x%08X, %d APC(s) run\n", (unsigned)Status, ApcCalls);
+        return false;
+    }
+    // NtTestAlert delivers too.
+    NtQueueApcThread(NtCurrentThread(), CountApc, (void *)100, NULL, NULL);
+    NtTestAlert();
+    if (ApcCalls != 3 || ApcSum != 166)
+        return false;
+    // An alert ends the next alertable wait with STATUS_ALERTED.
+    if (!NT_SUCCESS(NtAlertThread(NtCurrentThread())) || NtDelayExecution(true, &Long) != STATUS_ALERTED)
+        return false;
+    Print("onoinit: APCs: user APCs run at alertable waits and NtTestAlert, alerts work\n");
+    return true;
+}
+
 // A table of pointers: the image needs base relocations if it is moved.
 static const char *const Words[] = { "hello", "from", "user", "mode!" };
 
@@ -171,8 +453,20 @@ NTSTATUS NtProcessStartup(ONOOS_PEB *Peb)
     if (!CheckVirtualMemory())
         return STATUS_UNSUCCESSFUL;
 
+    if (!CheckSecurity())
+        return STATUS_UNSUCCESSFUL;
+
     if (!CheckObjects()) {
         Print("onoinit: object services check failed\n");
+        return STATUS_UNSUCCESSFUL;
+    }
+
+    if (!CheckSections()) {
+        Print("onoinit: section services check failed\n");
+        return STATUS_UNSUCCESSFUL;
+    }
+    if (!CheckApcs()) {
+        Print("onoinit: APC check failed\n");
         return STATUS_UNSUCCESSFUL;
     }
 

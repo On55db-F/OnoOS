@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 OnoOS contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// Interrupt dispatch (vectors 32-255) and DPC queue.
+// Interrupt dispatch (vectors 32-255) and the per-processor DPC queues.
 //
 // On entry the hardware has already masked lower and equal priority vectors
 // through the APIC in-service register. The handler sets CR8 to the vector's
@@ -34,7 +34,13 @@ void KeInitializeDpc(KDPC *Dpc, KDEFERRED_ROUTINE Routine, void *Context)
     Dpc->DeferredRoutine = Routine;
     Dpc->DeferredContext = Context;
     Dpc->SystemArgument1 = Dpc->SystemArgument2 = NULL;
-    Dpc->Inserted = false;
+    Dpc->DpcData = NULL;
+    Dpc->TargetProcessor = KE_DPC_CURRENT_PROCESSOR;
+}
+
+void KeSetTargetProcessorDpc(KDPC *Dpc, uint32_t Number)
+{
+    Dpc->TargetProcessor = Number;
 }
 
 void KiRequestDispatchInterrupt(void)
@@ -43,36 +49,52 @@ void KiRequestDispatchInterrupt(void)
         HalApicSelfIpi(KI_DISPATCH_VECTOR);
 }
 
+// A DPC is on at most one processor's queue: DpcData names that processor
+// and is only changed under its DpcLock (taken with interrupts disabled).
 bool KeInsertQueueDpc(KDPC *Dpc, void *Arg1, void *Arg2)
 {
-    KPCR *Pcr = KeGetPcr();
     bool Enabled = KeDisableInterruptsSave();
+    KPCR *Self = KeGetPcr();
+    KPCR *Pcr = Self;
+    uint32_t Target = Dpc->TargetProcessor;
+    if (Target != KE_DPC_CURRENT_PROCESSOR && Target < MAXIMUM_PROCESSORS &&
+        (KeActiveProcessors & AFFINITY_MASK(Target)))
+        Pcr = KiProcessorBlock[Target];
+
     KeAcquireSpinLockAtDpcLevel(&Pcr->DpcLock);
-    bool Queued = !Dpc->Inserted;
+    KPCR *Expected = NULL;
+    bool Queued = __atomic_compare_exchange_n(&Dpc->DpcData, &Expected, Pcr, false, __ATOMIC_ACQUIRE,
+                                              __ATOMIC_RELAXED);
     if (Queued) {
-        Dpc->Inserted = true;
         Dpc->SystemArgument1 = Arg1;
         Dpc->SystemArgument2 = Arg2;
         InsertTailList(&Pcr->DpcListHead, &Dpc->DpcListEntry);
     }
     KeReleaseSpinLockFromDpcLevel(&Pcr->DpcLock);
+    if (Queued) {
+        if (Pcr == Self)
+            KiRequestDispatchInterrupt();
+        else
+            KiIpiSend(Pcr->SetMember, KI_IPI_DPC);
+    }
     KeRestoreInterrupts(Enabled);
-    if (Queued)
-        KiRequestDispatchInterrupt();
     return Queued;
 }
 
 bool KeRemoveQueueDpc(KDPC *Dpc)
 {
-    KPCR *Pcr = KeGetPcr();
     bool Enabled = KeDisableInterruptsSave();
-    KeAcquireSpinLockAtDpcLevel(&Pcr->DpcLock);
-    bool Was = Dpc->Inserted;
-    if (Was) {
-        RemoveEntryList(&Dpc->DpcListEntry);
-        Dpc->Inserted = false;
+    bool Was = false;
+    KPCR *Pcr = __atomic_load_n(&Dpc->DpcData, __ATOMIC_ACQUIRE);
+    if (Pcr) {
+        KeAcquireSpinLockAtDpcLevel(&Pcr->DpcLock);
+        if (Dpc->DpcData == Pcr) {
+            RemoveEntryList(&Dpc->DpcListEntry);
+            __atomic_store_n(&Dpc->DpcData, NULL, __ATOMIC_RELEASE);
+            Was = true;
+        }
+        KeReleaseSpinLockFromDpcLevel(&Pcr->DpcLock);
     }
-    KeReleaseSpinLockFromDpcLevel(&Pcr->DpcLock);
     KeRestoreInterrupts(Enabled);
     return Was;
 }
@@ -92,7 +114,7 @@ void KiRetireDpcList(void)
         KDPC *Dpc = CONTAINING_RECORD(RemoveHeadList(&Pcr->DpcListHead), KDPC, DpcListEntry);
         KDEFERRED_ROUTINE Routine = Dpc->DeferredRoutine;
         void *Context = Dpc->DeferredContext, *A1 = Dpc->SystemArgument1, *A2 = Dpc->SystemArgument2;
-        Dpc->Inserted = false;
+        __atomic_store_n(&Dpc->DpcData, NULL, __ATOMIC_RELEASE);
         KeReleaseSpinLockFromDpcLevel(&Pcr->DpcLock);
         KeEnableInterrupts();
 
@@ -177,6 +199,8 @@ void KiInterruptDispatch(KTRAP_FRAME *Frame)
 
     if (Vector == KI_CLOCK_VECTOR) {
         KiClockInterrupt(Frame);
+    } else if (Vector == KI_IPI_VECTOR) {
+        KiIpiInterrupt();
     } else if (Vector == KI_APIC_ERROR_VECTOR) {
         KdPrint("hal: local APIC error interrupt\n");
     } else {

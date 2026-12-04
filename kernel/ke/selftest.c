@@ -30,13 +30,37 @@ static void Spinner(void *Context)
         SpinCount[Index]++;
 }
 
+// Creates a thread restricted to the current processor (round robin and
+// preemption are per processor: on SMP the threads would otherwise run side
+// by side).
+static NTSTATUS CreateOnThisProcessor(KSTART_ROUTINE Routine, void *Context, KPRIORITY Priority,
+                                      const char *Name, KTHREAD **Out)
+{
+    KTHREAD *T = ExAllocatePoolZero(sizeof(KTHREAD), POOL_TAG('T', 'h', 'r', 'd'));
+    if (!T)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    NTSTATUS S = KeInitializeThread(T, NULL, Routine, Context, Priority, Name);
+    if (!NT_SUCCESS(S)) {
+        ExFreePoolWithTag(T, 0);
+        return S;
+    }
+    T->Affinity = T->UserAffinity = KeGetPcr()->SetMember;
+    T->AutoDelete = Out == NULL;
+    if (Out)
+        *Out = T;
+    KeReadyThread(T);
+    return STATUS_SUCCESS;
+}
+
 static void TestRoundRobin(void)
 {
     KTHREAD *A = NULL, *B = NULL;
     StopSpinning = false;
     SpinCount[0] = SpinCount[1] = 0;
-    Check(NT_SUCCESS(KeCreateSystemThread(Spinner, (void *)0, KE_SYSTEM_THREAD_PRIORITY, "SpinA", &A)) &&
-          NT_SUCCESS(KeCreateSystemThread(Spinner, (void *)1, KE_SYSTEM_THREAD_PRIORITY, "SpinB", &B)),
+    // Stay on one processor with the two spinners.
+    KeSetSystemAffinityThread(KeGetPcr()->SetMember);
+    Check(NT_SUCCESS(CreateOnThisProcessor(Spinner, (void *)0, KE_SYSTEM_THREAD_PRIORITY, "SpinA", &A)) &&
+          NT_SUCCESS(CreateOnThisProcessor(Spinner, (void *)1, KE_SYSTEM_THREAD_PRIORITY, "SpinB", &B)),
           "threads: create two kernel threads");
 
     LARGE_INTEGER Delay = Ms(120);
@@ -47,6 +71,7 @@ static void TestRoundRobin(void)
 
     void *Objects[2] = { A, B };
     NTSTATUS W = KeWaitForMultipleObjects(2, Objects, WaitAll, Executive, KernelMode, false, NULL, NULL);
+    KeRevertToUserAffinityThread();
     KdPrint("  (slept %llu ms; spinners %llu / %llu iterations, %llu / %llu switches)\n", Slept,
             SpinCount[0], SpinCount[1], A->ContextSwitches, B->ContextSwitches);
     Check(S == STATUS_SUCCESS && Slept >= 120, "sched: KeDelayExecutionThread sleeps at least the interval");
@@ -70,12 +95,15 @@ static void HighPriorityThread(void *Context)
 static void TestPreemption(void)
 {
     HighRan = 0;
-    KeCreateSystemThread(HighPriorityThread, NULL, 12, "High", NULL);
+    KeSetSystemAffinityThread(KeGetPcr()->SetMember);
+    CreateOnThisProcessor(HighPriorityThread, NULL, 12, "High", NULL);
     // The self-IPI is delivered as soon as the IRQL drops; allow the APIC a
     // few cycles on real hardware.
     for (int i = 0; i < 1000 && !HighRan; i++)
         KePause();
-    Check(HighRan == 1, "sched: a higher-priority thread preempts its creator at once");
+    int Ran = HighRan;
+    KeRevertToUserAffinityThread();
+    Check(Ran == 1, "sched: a higher-priority thread preempts its creator at once");
 }
 
 // --- Events, semaphores, timeouts -----------------------------------------

@@ -45,7 +45,7 @@ QEMU, the simple way:
 cmake --build build --target run
 ```
 
-This wraps `tools/run-qemu.sh`, which reads `ONOOS_QEMU_MEMORY`, `ONOOS_QEMU_CPU`, `ONOOS_QEMU_HEADLESS=1`, `OVMF_CODE` and `OVMF_VARS`. By hand:
+This wraps `tools/run-qemu.sh`, which reads `ONOOS_QEMU_MEMORY`, `ONOOS_QEMU_CPU`, `ONOOS_QEMU_SMP` (number of processors, default 2), `ONOOS_QEMU_HEADLESS=1`, `OVMF_CODE` and `OVMF_VARS`. By hand:
 
 ```sh
 qemu-system-x86_64 -machine q35 -m 512M -cpu qemu64,+nx \

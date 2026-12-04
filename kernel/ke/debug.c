@@ -5,6 +5,7 @@
 
 #include <onoos/kernel.h>
 #include <onoos/amd64.h>
+#include <onoos/ke.h>
 
 static void KdPutc(void *Context, char Ch)
 {
@@ -12,9 +13,41 @@ static void KdPutc(void *Context, char Ch)
     VidPutChar(Ch);
 }
 
+static volatile int BugCheckActive;
+bool KiPcrReady;                      // GS points to a KPCR
+static volatile uint32_t KdOwner = ~0u;   // processor printing, ~0 = none
+
+// Output of one call is not interleaved with other processors'. The lock is
+// taken at DISPATCH_LEVEL (or the caller's higher IRQL) and is recursive on
+// one processor, so an interrupt handler may print while its processor holds
+// it. A bug check ignores it (the owner may have been stopped).
 void KdPrintV(const char *Format, va_list Args)
 {
+    if (!KiPcrReady || BugCheckActive) {
+        RtlFormatV(KdPutc, NULL, Format, Args);
+        return;
+    }
+    KIRQL Old = KeGetCurrentIrql();
+    if (Old < DISPATCH_LEVEL)
+        KiSetIrql(DISPATCH_LEVEL);
+    uint32_t Me = KeGetCurrentProcessorNumber();
+    bool Locked = false;
+    if (__atomic_load_n(&KdOwner, __ATOMIC_RELAXED) != Me) {
+        uint32_t Expected = ~0u;
+        while (!__atomic_compare_exchange_n(&KdOwner, &Expected, Me, false, __ATOMIC_ACQUIRE,
+                                            __ATOMIC_RELAXED)) {
+            Expected = ~0u;
+            if (BugCheckActive)
+                break;
+            KePause();
+        }
+        Locked = true;
+    }
     RtlFormatV(KdPutc, NULL, Format, Args);
+    if (Locked)
+        __atomic_store_n(&KdOwner, ~0u, __ATOMIC_RELEASE);
+    if (Old < DISPATCH_LEVEL)
+        KiSetIrql(Old);
 }
 
 void KdPrint(const char *Format, ...)
@@ -58,20 +91,25 @@ static const char *StopCodeName(uint32_t Code)
 
 void KiDumpLastTrapFrame(void);
 
-static volatile int BugCheckActive;
+void KiFreezeOtherProcessors(void);
 
 NORETURN void KeBugCheck(uint32_t Code, uint64_t P1, uint64_t P2, uint64_t P3, uint64_t P4)
 {
     KeDisableInterrupts();
-    if (BugCheckActive++)
-        KeHaltSystem();   // a fault while reporting a fault
+    if (__atomic_fetch_add(&BugCheckActive, 1, __ATOMIC_SEQ_CST))
+        KeHaltSystem();   // a fault while reporting a fault, or another processor's bug check
+    if (KiPcrReady)
+        KiFreezeOtherProcessors();
 
     if (VidIsAvailable()) {
         VidSetColor(VID_COLOR_TITLE, VID_COLOR_STOP_BG);
         VidClear();
     }
     KdPrint("\n*** OnoOS STOP 0x%08X: %s\n", Code, StopCodeName(Code));
-    KdPrint("    Parameters: %p %p\n                %p %p\n\n", (void *)P1, (void *)P2, (void *)P3, (void *)P4);
+    KdPrint("    Parameters: %p %p\n                %p %p\n", (void *)P1, (void *)P2, (void *)P3, (void *)P4);
+    if (KiPcrReady)
+        KdPrint("    Processor %u of %u\n", KeGetCurrentProcessorNumber(), KeNumberProcessors);
+    KdPrint("\n");
     KiDumpLastTrapFrame();
     KdPrint("\n");
     KdPrint("The system has been halted. This is a development build for virtual\n"

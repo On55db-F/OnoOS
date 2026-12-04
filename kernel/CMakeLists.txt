@@ -18,6 +18,10 @@ add_executable(onokrnl
     ke/selftest.c
     ke/syscall.c
     ke/amd64/syscall.S
+    ke/amd64/apstart.S
+    ke/mp.c
+    ke/apc.c
+    ke/smptest.c
     hal/serial.c
     hal/pic.c
     hal/apic.c
@@ -31,18 +35,31 @@ add_executable(onokrnl
     mm/virtual.c
     mm/image.c
     mm/vmsvc.c
+    mm/section.c
+    mm/sectsvc.c
+    mm/wsmgr.c
+    mm/mmtest.c
     ex/pool.c
     ex/worker.c
     ex/exobj.c
     ob/obinit.c
     ob/obhandle.c
     ob/obtest.c
+    ob/obsec.c
+    se/sd.c
+    se/access.c
+    se/token.c
+    se/tokensvc.c
+    se/setest.c
+    ${CMAKE_SOURCE_DIR}/dll/ntdll/rtlsec.c
     rtl/unicode.c
     ex/display.c
     ex/obsvc.c
     ps/create.c
     ps/psmgr.c
     ps/sysfile.c
+    ps/psquery.c
+    ps/psapc.c
     rtl/string.c
     rtl/print.c
     vid/fbcon.c

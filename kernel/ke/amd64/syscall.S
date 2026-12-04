@@ -14,7 +14,9 @@
 //
 // Return: SYSRET when the return address is canonical and below the user
 // limit (the usual case), otherwise IRETQ, because SYSRET with a
-// non-canonical RCX faults in ring 0 on the user stack on Intel CPUs.
+// non-canonical RCX faults in ring 0 on the user stack on Intel CPUs. A
+// frame whose ErrorCode is KI_FRAME_FULL_RESTORE (set by NtContinue) also
+// returns with IRETQ, which restores RCX and R11 too.
 
 #define KPCR_KERNEL_RSP   0x10
 #define KPCR_USER_RSP     0x18
@@ -58,9 +60,9 @@ KiSystemCall64:
 
     sti                                 // system services run with interrupts on
     movq    %rsp, %rcx                  // KTRAP_FRAME *
-    subq    $40, %rsp                   // home area, 16-byte alignment
+    subq    $32, %rsp                   // home area; RSP stays 16-byte aligned at the call
     call    KiSystemServiceDispatch     // result in Frame->Rax
-    addq    $40, %rsp
+    addq    $32, %rsp
     cli
 
     popq    %r15
@@ -78,7 +80,9 @@ KiSystemCall64:
     popq    %rcx
     popq    %rbx
     popq    %rax
-    addq    $16, %rsp                   // Vector, ErrorCode
+    cmpq    $0, 8(%rsp)                 // ErrorCode != 0: full restore (NtContinue)
+    leaq    16(%rsp), %rsp              // Vector, ErrorCode (LEA keeps the flags)
+    jne     1f
 
     // RSP -> Rip, SegCs, RFlags, Rsp, SegSs. The dispatcher may have changed
     // the frame (e.g. to start a thread elsewhere): validate before SYSRET.

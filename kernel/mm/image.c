@@ -6,11 +6,10 @@
 // DLLs and export lookup. Written from the Microsoft "PE Format"
 // specification.
 //
-// An image is first laid out in a kernel buffer of SizeOfImage bytes
-// (MiPrepareImage), relocated for the address it will be mapped at
-// (MiRelocateImage), then copied into the target process, where each
-// section gets its own protection (see ps/create.c). Images are private
-// copies for now; shared image sections come with the section object.
+// Processes map images through image sections (mm/section.c): the pages
+// are shared by every process that maps the image at its preferred base.
+// When that base is taken, the view is relocated in place
+// (MiRelocateImageView): the pages holding fixups become private copies.
 
 #include <onoos/mm.h>
 #include <onoos/image.h>
@@ -23,12 +22,20 @@ static bool RangeOk(uint64_t Offset, uint64_t Length, uint64_t Limit)
 
 NTSTATUS MiValidateImage(const void *File, uint64_t FileSize, const PE_NT_HEADERS64 **NtOut)
 {
-    const uint8_t *Bytes = File;
-    const PE_DOS_HEADER *Dos = File;
+    return MiValidateImageHeaders(File, FileSize, FileSize, NtOut);
+}
 
-    if (FileSize < sizeof(*Dos) || Dos->Magic != PE_DOS_SIGNATURE)
+// Checks the headers of an image whose first HeaderBytes bytes (all of it,
+// or at least its headers) are at Headers, the file being FileSize bytes.
+NTSTATUS MiValidateImageHeaders(const void *Headers, uint64_t HeaderBytes, uint64_t FileSize,
+                                const PE_NT_HEADERS64 **NtOut)
+{
+    const uint8_t *Bytes = Headers;
+    const PE_DOS_HEADER *Dos = Headers;
+
+    if (HeaderBytes < sizeof(*Dos) || Dos->Magic != PE_DOS_SIGNATURE)
         return STATUS_INVALID_IMAGE_NOT_MZ;
-    if (!RangeOk(Dos->PeHeaderOffset, sizeof(PE_NT_HEADERS64), FileSize) || (Dos->PeHeaderOffset & 3))
+    if (!RangeOk(Dos->PeHeaderOffset, sizeof(PE_NT_HEADERS64), HeaderBytes) || (Dos->PeHeaderOffset & 3))
         return STATUS_INVALID_IMAGE_FORMAT;
 
     const PE_NT_HEADERS64 *Nt = (const PE_NT_HEADERS64 *)(Bytes + Dos->PeHeaderOffset);
@@ -47,6 +54,7 @@ NTSTATUS MiValidateImage(const void *File, uint64_t FileSize, const PE_NT_HEADER
     if (Opt->SectionAlignment < PAGE_SIZE || (Opt->SectionAlignment & (Opt->SectionAlignment - 1)) ||
         (Opt->ImageBase & 0xFFFF) || !Opt->SizeOfImage || Opt->SizeOfImage > MI_MAX_IMAGE_SIZE ||
         Opt->SizeOfHeaders > Opt->SizeOfImage || Opt->SizeOfHeaders > FileSize ||
+        Opt->SizeOfHeaders > HeaderBytes ||
         Opt->NumberOfRvaAndSizes > 16 ||
         Nt->FileHeader.SizeOfOptionalHeader < __builtin_offsetof(PE_OPTIONAL_HEADER64, DataDirectory))
         return STATUS_INVALID_IMAGE_FORMAT;
@@ -218,4 +226,52 @@ uint32_t MiSectionProtection(uint32_t Characteristics, const char *ImageName)
     if (Characteristics & PE_SCN_MEM_READ)
         return PAGE_READONLY;
     return PAGE_NOACCESS;
+}
+
+// Applies the base relocations of an image mapped at UserBase in the current
+// process (the caller is attached to it and has made the view writable by
+// copy). SystemView is a kernel view of the same, unrelocated image: the
+// relocation directory is read from there. Every page with a fixup gets a
+// private copy in the process.
+NTSTATUS MiRelocateImageView(const uint8_t *SystemView, uint64_t SizeOfImage, uint64_t UserBase)
+{
+    PE_NT_HEADERS64 *Nt = (PE_NT_HEADERS64 *)(SystemView + ((PE_DOS_HEADER *)SystemView)->PeHeaderOffset);
+    uint64_t Delta = UserBase - Nt->OptionalHeader.ImageBase;
+    if (!Delta)
+        return STATUS_SUCCESS;
+    if (Nt->FileHeader.Characteristics & PE_FILE_RELOCS_STRIPPED)
+        return STATUS_CONFLICTING_ADDRESSES;   // cannot move this image
+
+    uint32_t Size = 0;
+    const uint8_t *Block = Directory((uint8_t *)SystemView, PE_DIR_BASERELOC, &Size);
+    if (Block) {
+        const uint8_t *End = Block + Size;
+        while (Block + sizeof(PE_BASE_RELOCATION_BLOCK) <= End) {
+            const PE_BASE_RELOCATION_BLOCK *Header = (const PE_BASE_RELOCATION_BLOCK *)Block;
+            if (Header->BlockSize < sizeof(*Header) || Header->BlockSize > (uint64_t)(End - Block) ||
+                (Header->BlockSize & 1))
+                return STATUS_INVALID_IMAGE_FORMAT;
+            const uint16_t *Entry = (const uint16_t *)(Header + 1);
+            uint32_t Count = (Header->BlockSize - sizeof(*Header)) / 2;
+            for (uint32_t i = 0; i < Count; i++) {
+                unsigned Type = Entry[i] >> 12;
+                uint64_t Rva = (uint64_t)Header->PageRva + (Entry[i] & 0xFFF);
+                if (Type == PE_REL_BASED_ABSOLUTE)
+                    continue;
+                if (Type != PE_REL_BASED_DIR64 || !RangeOk(Rva, 8, SizeOfImage))
+                    return STATUS_INVALID_IMAGE_FORMAT;
+                uint64_t Value;
+                memcpy(&Value, SystemView + Rva, 8);
+                Value += Delta;
+                NTSTATUS Status = MmCopyToUser((void *)(UserBase + Rva), &Value, 8);
+                if (!NT_SUCCESS(Status))
+                    return Status;
+            }
+            Block += Header->BlockSize;
+        }
+    }
+
+    // The headers tell where the image is.
+    uint64_t Offset = (uint64_t)((const uint8_t *)&Nt->OptionalHeader.ImageBase - SystemView);
+    return MmCopyToUser((void *)(UserBase + Offset), &UserBase, 8);
 }

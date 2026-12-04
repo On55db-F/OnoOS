@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // Memory manager (Mm): physical pages, kernel virtual space, I/O space
-// mappings, kernel stacks, process address spaces (VADs), page faults and
-// fault-safe access to user memory.
+// mappings, kernel stacks, process address spaces (VADs), page faults,
+// fault-safe access to user memory, section objects (shared memory, mapped
+// files, images) with copy-on-write, working-set trimming and statistics.
 //
 // Virtual layout (x86-64, 4-level paging, 48-bit addresses):
 //   0x0000000000010000 - 0x00007FFFFFFEFFFF  user space (per process)
@@ -87,6 +88,101 @@ NTSTATUS MmProtectVirtualMemory(KPROCESS *Process, void **BaseAddress, size_t *R
                                 uint32_t NewProtect, uint32_t *OldProtect);
 NTSTATUS MmQueryVirtualMemory(KPROCESS *Process, const void *Address, MEMORY_BASIC_INFORMATION *Info);
 
+// ---------------------------------------------------------------------------
+// Section objects (see docs/KERNEL.md, "Sections and mapped files").
+//
+// A section is an object of type MmSectionObjectType whose body points to a
+// segment: the pages of the section, shared by every view. Three kinds:
+//   - backed by memory only (FileHandle NULL: shared memory, zero-filled);
+//   - backed by a file (data file mapping, read from the file on first touch);
+//   - an image (SEC_IMAGE): a PE32+ file laid out as in memory, one segment
+//     per file, cached by path, so that all processes share its pages.
+// Views of a file or an image are copy-on-write for writable pages: a write
+// gives the process a private copy of the page.
+// ---------------------------------------------------------------------------
+
+typedef struct OBJECT_TYPE OBJECT_TYPE;
+typedef struct _FILE_OBJECT FILE_OBJECT;
+typedef struct SECTION SECTION;
+extern OBJECT_TYPE *MmSectionObjectType;
+
+typedef struct {
+    uint64_t ImageBase;             // preferred base
+    uint64_t SizeOfImage;           // page aligned
+    uint64_t StackReserve, StackCommit;
+    uint32_t EntryPointRva;
+    uint16_t Characteristics;       // PE_FILE_*
+    uint16_t Subsystem;
+} MM_IMAGE_INFORMATION;
+
+// Creates a section object (not inserted in a handle table: pass it to
+// ObInsertObject, or ObDereferenceObject it). File may be NULL (memory-backed
+// section of MaximumSize bytes). With a file, the section takes ownership of
+// it on success (it is closed with the section). SEC_IMAGE is not accepted
+// here, see MmCreateImageSection.
+NTSTATUS MmCreateSection(KPROCESSOR_MODE Mode, const OBJECT_ATTRIBUTES *Attributes, uint64_t MaximumSize,
+                         uint32_t PageProtection, uint32_t AllocationAttributes, FILE_OBJECT *File,
+                         SECTION **Section);
+// Image sections. Path is the cache key (e.g. "\\SystemRoot\\SYSTEM\\NTDLL.DLL").
+// MmLookupImageSection returns a new section on a cached image, or
+// STATUS_OBJECT_NAME_NOT_FOUND. MmCreateImageSection reads the image from
+// File (ownership taken on success) or, if File is NULL, from a copy in
+// memory that stays valid for the life of the system (boot files).
+NTSTATUS MmLookupImageSection(const char *Path, SECTION **Section);
+NTSTATUS MmCreateImageSection(const char *Path, FILE_OBJECT *File, const void *Memory, uint64_t MemorySize,
+                              SECTION **Section);
+NTSTATUS MmGetImageInformation(SECTION *Section, MM_IMAGE_INFORMATION *Info);
+
+// Maps a view in Process (NULL = current). *BaseAddress NULL = anywhere
+// (an image goes to its preferred base when free; elsewhere the result is
+// STATUS_IMAGE_NOT_AT_BASE and the caller applies the relocations).
+// *SectionOffset is rounded down to 64 KiB; *ViewSize 0 = to the end.
+// Protect is ignored for images (each page has its section's protection).
+NTSTATUS MmMapViewOfSection(SECTION *Section, KPROCESS *Process, void **BaseAddress, uint64_t *SectionOffset,
+                            size_t *ViewSize, uint32_t AllocationType, uint32_t Protect);
+NTSTATUS MmUnmapViewOfSection(KPROCESS *Process, void *BaseAddress);
+// Read-only, non-executable view of the whole section in kernel space
+// (every page is read in). For the kernel's own use, e.g. reading the
+// headers and directories of an image.
+NTSTATUS MmMapViewInSystemSpace(SECTION *Section, void **MappedBase, size_t *ViewSize);
+NTSTATUS MmUnmapViewInSystemSpace(void *MappedBase);
+
+// ---------------------------------------------------------------------------
+// Working sets and statistics. There is no page file: only pages that can be
+// read again (clean pages of files and images) or rebuilt (all-zero private
+// pages) are taken away from processes when memory runs low.
+// ---------------------------------------------------------------------------
+
+#define MM_TRIM_AGE         0x1u    // clear the accessed bits (start a new period)
+#define MM_TRIM_UNUSED      0x2u    // trim pages not accessed since the last period
+#define MM_TRIM_ALL         0x4u    // trim every page that can be trimmed
+#define MM_TRIM_ZERO_PAGES  0x8u    // also reclaim all-zero private pages
+
+// Trims Process (NULL = every process). Returns the number of pages taken
+// from working sets.
+uint64_t MmTrimWorkingSets(KPROCESS *Process, uint32_t Flags);
+// Frees the cached pages of files and images that no process maps.
+uint64_t MmTrimSectionCache(void);
+
+typedef struct {
+    uint64_t TotalPages, FreePages;
+    uint64_t CommittedPages;        // private committed memory of all processes
+    uint64_t CommitLimit;           // pages (no page file: usable RAM)
+    uint64_t SharedPages;           // pages with more than one user
+    uint64_t SectionPages;          // pages held by sections (shared memory, file and image cache)
+    uint64_t Sections, ImageSections;
+    uint64_t PageFaults, DemandZeroFaults, CopyOnWriteFaults, PageReads;
+    uint64_t TrimmedPages, ZeroPagesReclaimed, CachePagesFreed;
+} MM_SYSTEM_STATISTICS;
+
+void MmQuerySystemStatistics(MM_SYSTEM_STATISTICS *Stats);
+// Process memory counters (NtQueryInformationProcess ProcessVmCounters).
+NTSTATUS MmQueryProcessVmCounters(KPROCESS *Process, VM_COUNTERS_EX *Counters);
+
+// Starts the working-set manager thread and creates the Section type.
+void MmInitSystemPhase1(void);
+void MmRunSectionSelfTests(void);
+
 // Page fault entry (from the trap handler). Returns STATUS_SUCCESS when the
 // fault is resolved, otherwise the exception code to raise.
 NTSTATUS MmAccessFault(uint64_t ErrorCode, uint64_t Address, KPROCESSOR_MODE Mode, KTRAP_FRAME *Frame);
@@ -105,7 +201,23 @@ NTSTATUS MmProbeForWrite(void *Address, size_t Length, uint32_t Alignment);
 uint64_t *MiGetPte(uint64_t Pml4Pa, uint64_t Va, bool Create);
 bool MiMapPage(uint64_t Pml4Pa, uint64_t Va, uint64_t Pa, uint64_t Flags);
 uint64_t MiUnmapPage(uint64_t Pml4Pa, uint64_t Va);   // returns the old PTE
+// Invalidates Va on every processor that may cache it (kernel address: all;
+// user address: those running the current thread's active process). New
+// code should call KeFlushTlbRange with the right process instead.
 void MiFlushTlbPage(uint64_t Va);
+// Invalidates [Va, Va + Pages pages) for Process (NULL = kernel space) on
+// every processor that may cache it. Call after changing the PTEs and before
+// freeing the pages.
+void MiFlushProcessTlb(KPROCESS *Process, uint64_t Va, uint64_t Pages);
+
+// Physical page reference counts (1 when allocated).
+void MiReferencePage(uint64_t Pa);
+void MiReleasePage(uint64_t Pa);       // frees the page at zero
+uint32_t MiGetPageReferenceCount(uint64_t Pa);
+uint64_t MiCountSharedPages(void);
+// Physical page behind a user address of Process (0 if not resident).
+uint64_t MmGetUserPagePhysical(KPROCESS *Process, uint64_t Va);
+uint64_t MiAllocateLowPage(void);   // usable page below 1 MiB, 0 if none
 
 void MiInitializePfnDatabase(LOADER_BLOCK *Lb);
 void MiInitializePageTables(LOADER_BLOCK *Lb);

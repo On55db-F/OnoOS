@@ -10,21 +10,21 @@
 #include <onoos/ex.h>
 #include <onoos/mm.h>
 #include <onoos/ps.h>
+#include <onoos/se.h>
 
 #define CAPTURE_TAG      0x70614378u   // "xCap"
 #define MAX_NAME_BYTES   1024
 
 // --- Argument capture -------------------------------------------------------
 
-typedef struct {
-    OBJECT_ATTRIBUTES Attributes;
-    UNICODE_STRING Name;
-} CAPTURED_ATTRIBUTES;
+typedef EX_CAPTURED_ATTRIBUTES CAPTURED_ATTRIBUTES;   // see ex.h
+#define CaptureAttributes ExCaptureObjectAttributes
+#define ReleaseAttributes ExReleaseObjectAttributes
 
-// Copies OBJECT_ATTRIBUTES and its name into kernel memory. Release with
-// ReleaseAttributes. A NULL user pointer gives NULL attributes.
-static NTSTATUS CaptureAttributes(const OBJECT_ATTRIBUTES *User, CAPTURED_ATTRIBUTES *C,
-                                  const OBJECT_ATTRIBUTES **Out)
+// Copies OBJECT_ATTRIBUTES, its name, security descriptor and quality of
+// service into kernel memory.
+NTSTATUS ExCaptureObjectAttributes(const OBJECT_ATTRIBUTES *User, CAPTURED_ATTRIBUTES *C,
+                                   const OBJECT_ATTRIBUTES **Out)
 {
     memset(C, 0, sizeof(*C));
     *Out = NULL;
@@ -34,16 +34,34 @@ static NTSTATUS CaptureAttributes(const OBJECT_ATTRIBUTES *User, CAPTURED_ATTRIB
     NTSTATUS Status = MmCopyFromUser(&C->Attributes, User, sizeof(C->Attributes));
     if (!NT_SUCCESS(Status))
         return Status;
-    if (C->Attributes.Length != sizeof(OBJECT_ATTRIBUTES) ||
-        (C->Attributes.Attributes & ~OBJ_VALID_ATTRIBUTES) ||
-        C->Attributes.SecurityDescriptor || C->Attributes.SecurityQualityOfService)
+    if (C->Attributes.Length != sizeof(OBJECT_ATTRIBUTES) || (C->Attributes.Attributes & ~OBJ_VALID_ATTRIBUTES))
         return STATUS_INVALID_PARAMETER;
     // User mode never creates kernel handles.
     C->Attributes.Attributes &= ~OBJ_KERNEL_HANDLE;
+    void *UserSd = C->Attributes.SecurityDescriptor, *UserQos = C->Attributes.SecurityQualityOfService;
+    C->Attributes.SecurityDescriptor = NULL;
+    C->Attributes.SecurityQualityOfService = NULL;
+    UNICODE_STRING *UserName = C->Attributes.ObjectName;
+    C->Attributes.ObjectName = NULL;
 
-    if (C->Attributes.ObjectName) {
+    if (UserSd) {
+        if (!NT_SUCCESS(Status = SeCaptureSecurityDescriptor(UserSd, UserMode, &C->SecurityDescriptor)))
+            return Status;
+        C->Attributes.SecurityDescriptor = C->SecurityDescriptor;
+    }
+    if (UserQos) {
+        SECURITY_QUALITY_OF_SERVICE Qos;
+        if (!NT_SUCCESS(Status = MmCopyFromUser(&Qos, UserQos, sizeof(Qos))))
+            return Status;
+        if (Qos.Length != sizeof(Qos) || (uint32_t)Qos.ImpersonationLevel > SecurityDelegation)
+            return STATUS_INVALID_PARAMETER;
+        memcpy(C->QualityOfService, &Qos, sizeof(Qos));
+        C->Attributes.SecurityQualityOfService = C->QualityOfService;
+    }
+
+    if (UserName) {
         UNICODE_STRING Name;
-        if (!NT_SUCCESS(Status = MmCopyFromUser(&Name, C->Attributes.ObjectName, sizeof(Name))))
+        if (!NT_SUCCESS(Status = MmCopyFromUser(&Name, UserName, sizeof(Name))))
             return Status;
         if ((Name.Length & 1) || Name.Length > MAX_NAME_BYTES)
             return STATUS_OBJECT_NAME_INVALID;
@@ -64,11 +82,13 @@ static NTSTATUS CaptureAttributes(const OBJECT_ATTRIBUTES *User, CAPTURED_ATTRIB
     return STATUS_SUCCESS;
 }
 
-static void ReleaseAttributes(CAPTURED_ATTRIBUTES *C)
+void ExReleaseObjectAttributes(CAPTURED_ATTRIBUTES *C)
 {
     if (C->Name.Buffer)
         ExFreePoolWithTag(C->Name.Buffer, CAPTURE_TAG);
     C->Name.Buffer = NULL;
+    SeReleaseSecurityDescriptor(C->SecurityDescriptor);
+    C->SecurityDescriptor = NULL;
 }
 
 // Copies an optional timeout. *Timeout is NULL for "infinite".
@@ -289,3 +309,10 @@ static NTSTATUS ChangeEvent(HANDLE Handle, LONG *UserPreviousState, int Operatio
 NTSTATUS NtSetEvent(HANDLE Handle, LONG *PreviousState)   { return ChangeEvent(Handle, PreviousState, 0); }
 NTSTATUS NtResetEvent(HANDLE Handle, LONG *PreviousState) { return ChangeEvent(Handle, PreviousState, 1); }
 NTSTATUS NtClearEvent(HANDLE Handle)                      { return ChangeEvent(Handle, NULL, 2); }
+
+// --- Helpers for the services of other components (ex.h) ------------------
+
+NTSTATUS ExReturnHandle(HANDLE *UserHandle, HANDLE Handle, NTSTATUS Status)
+{
+    return ReturnHandle(UserHandle, Handle, Status);
+}

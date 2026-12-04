@@ -1,27 +1,40 @@
 // SPDX-FileCopyrightText: 2026 OnoOS contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// Threads and the preemptive priority scheduler.
+// Threads and the preemptive priority scheduler, for one or more processors.
 //
-// 32 priority levels with one ready queue each and a summary bitmap. The
-// highest-priority ready thread runs; threads of equal priority share the
-// processor in KE_QUANTUM_TICKS slices (round robin). A thread readied with a
-// higher priority than the running one preempts it at once.
+// 32 priority levels with one global ready queue each and a summary bitmap.
+// Each processor runs the highest-priority ready thread whose affinity
+// allows it; threads of equal priority share a processor in
+// KE_QUANTUM_TICKS slices (round robin). When a thread becomes ready, the
+// scheduler picks a processor for it: an idle one (preferably the one it
+// last ran on), otherwise the one running the lowest priority below its own,
+// and interrupts that processor (DISPATCH_LEVEL self-interrupt, or a
+// reschedule IPI for another processor).
+//
+// Dynamic priorities: a wait satisfied with a priority increment lifts a
+// thread of the dynamic range (1-15) above its base priority; the boost
+// decays by one level at each quantum end. Real-time priorities (16-31) are
+// never changed by the scheduler.
 //
 // All scheduler and dispatcher-object state is protected by the dispatcher
 // lock, taken at DISPATCH_LEVEL. A context switch happens with the lock held;
-// the thread that resumes releases it (KiAfterSwitch). Thread switches are
-// only made at DISPATCH_LEVEL: from a wait, a yield, a termination, or the
-// DISPATCH_LEVEL software interrupt (quantum end, preemption), never directly
-// from a device or clock interrupt.
+// the thread that resumes releases it (KiAfterSwitch), so a thread that was
+// put back in a ready queue cannot be picked by another processor before its
+// registers are saved. Thread switches are only made at DISPATCH_LEVEL: from
+// a wait, a yield, a termination, or the DISPATCH_LEVEL software interrupt
+// (quantum end, preemption, reschedule IPI), never directly from a device or
+// clock interrupt.
 
 #include <onoos/ke.h>
 #include <onoos/mm.h>
 #include <onoos/amd64.h>
+#include <onoos/hal.h>
 
 static KSPIN_LOCK KiDispatcherLock;
 static LIST_ENTRY KiReadyQueue[MAXIMUM_PRIORITY];
-static uint32_t KiReadySummary;
+static volatile uint32_t KiReadySummary;
+static volatile KAFFINITY KiIdleSummary;     // processors running their idle thread
 
 KPROCESS KiSystemProcess;
 static KTHREAD KiInitialThread;     // the boot thread
@@ -31,7 +44,7 @@ void KiSwapContext(KTHREAD *Old, KTHREAD *New);
 void KiThreadStartup(void);
 NORETURN void KiEnterUserModeAsm(uint64_t Rip, uint64_t Rsp, uint64_t Arg1);
 void KiRetireDpcList(void);
-void KiUnwaitThread(KTHREAD *Thread, NTSTATUS Status);
+void KiRundownApcs(KTHREAD *Thread);
 
 uint64_t KiAcquireDispatcherLock(void)
 {
@@ -49,6 +62,11 @@ void KiReleaseDispatcherLock(uint64_t OldIrql)
 // Ready queues
 // ---------------------------------------------------------------------------
 
+static inline bool CanRunOn(const KTHREAD *Thread, uint32_t Processor)
+{
+    return (Thread->Affinity & AFFINITY_MASK(Processor)) != 0;
+}
+
 static void InsertReady(KTHREAD *Thread, bool AtHead)
 {
     Thread->State = Ready;
@@ -65,29 +83,112 @@ static void RemoveReady(KTHREAD *Thread)
         KiReadySummary &= ~(1u << Thread->Priority);
 }
 
-// Highest-priority ready thread with priority >= MinPriority, removed from its
-// queue; NULL if none.
-static KTHREAD *SelectReadyThread(int MinPriority)
+// Highest-priority ready thread that may run on Processor, with priority >=
+// MinPriority, removed from its queue; NULL if none.
+static KTHREAD *SelectReadyThread(uint32_t Processor, int MinPriority)
 {
-    if (!KiReadySummary)
-        return NULL;
-    int Highest = 31 - __builtin_clz(KiReadySummary);
-    if (Highest < MinPriority)
-        return NULL;
-    KTHREAD *Thread = CONTAINING_RECORD(KiReadyQueue[Highest].Flink, KTHREAD, QueueEntry);
-    RemoveReady(Thread);
-    return Thread;
+    uint32_t Summary = KiReadySummary;
+    while (Summary) {
+        int Priority = 31 - __builtin_clz(Summary);
+        if (Priority < MinPriority)
+            return NULL;
+        LIST_ENTRY *Head = &KiReadyQueue[Priority];
+        for (LIST_ENTRY *E = Head->Flink; E != Head; E = E->Flink) {
+            KTHREAD *Thread = CONTAINING_RECORD(E, KTHREAD, QueueEntry);
+            if (CanRunOn(Thread, Processor)) {
+                RemoveReady(Thread);
+                return Thread;
+            }
+        }
+        Summary &= ~(1u << Priority);
+    }
+    return NULL;
+}
+
+// Read without the lock by the clock interrupt of an idle processor.
+bool KiHasReadyThreadFor(uint32_t Processor)
+{
+    uint32_t Summary = __atomic_load_n(&KiReadySummary, __ATOMIC_RELAXED);
+    if (!Summary)
+        return false;
+    if (KeNumberProcessors == 1)
+        return true;
+    // Called at CLOCK_LEVEL: only try the lock (this processor may hold it).
+    bool Found = false;
+    if (KeTryToAcquireSpinLockAtDpcLevel(&KiDispatcherLock)) {
+        for (int P = 31; P >= 0 && !Found; P--) {
+            if (!(KiReadySummary & (1u << P)))
+                continue;
+            LIST_ENTRY *Head = &KiReadyQueue[P];
+            for (LIST_ENTRY *E = Head->Flink; E != Head && !Found; E = E->Flink)
+                Found = CanRunOn(CONTAINING_RECORD(E, KTHREAD, QueueEntry), Processor);
+        }
+        KeReleaseSpinLockFromDpcLevel(&KiDispatcherLock);
+    }
+    return Found;
+}
+
+// Asks Processor to run its dispatcher (with the lock held).
+static void RequestReschedule(uint32_t Processor)
+{
+    KPCR *Self = KeGetPcr();
+    if (Processor == Self->Number) {
+        Self->ReschedulePending = true;
+        KiRequestDispatchInterrupt();
+    } else {
+        KiIpiSend(AFFINITY_MASK(Processor), KI_IPI_RESCHEDULE);
+    }
+}
+
+// Picks the processor that should run Thread, which just became ready: an
+// idle processor (the one it last ran on, then this one, then any), else the
+// processor running the lowest priority below Thread's. -1 if none.
+static int FindProcessorFor(KTHREAD *Thread)
+{
+    KAFFINITY Allowed = Thread->Affinity & KeActiveProcessors;
+    KAFFINITY Idle = Allowed & KiIdleSummary;
+    uint32_t Self = KeGetCurrentProcessorNumber();
+    if (Idle) {
+        if (Idle & AFFINITY_MASK(Thread->NextProcessor))
+            return (int)Thread->NextProcessor;
+        if (Idle & AFFINITY_MASK(Self))
+            return (int)Self;
+        return __builtin_ctzll(Idle);
+    }
+    int Best = -1;
+    int BestPriority = Thread->Priority;
+    // The current processor first: on a tie it saves an IPI.
+    if ((Allowed & AFFINITY_MASK(Self)) && KeGetPcr()->CurrentThread->Priority < BestPriority) {
+        Best = (int)Self;
+        BestPriority = KeGetPcr()->CurrentThread->Priority;
+    }
+    for (KAFFINITY Set = Allowed & ~AFFINITY_MASK(Self); Set; Set &= Set - 1) {
+        uint32_t Cpu = (uint32_t)__builtin_ctzll(Set);
+        KTHREAD *Running = KiProcessorBlock[Cpu]->CurrentThread;
+        if (Running && Running->Priority < BestPriority) {
+            Best = (int)Cpu;
+            BestPriority = Running->Priority;
+        }
+    }
+    return Best;
+}
+
+static void ReadyThread(KTHREAD *Thread, bool AtHead)
+{
+    InsertReady(Thread, AtHead);
+    int Cpu = FindProcessorFor(Thread);
+    if (Cpu < 0)
+        return;
+    // Not idle any more as far as the next ready thread is concerned: it will
+    // pick another processor. The processor sets the bit again if it finds
+    // nothing to run.
+    __atomic_and_fetch(&KiIdleSummary, ~AFFINITY_MASK(Cpu), __ATOMIC_RELAXED);
+    RequestReschedule((uint32_t)Cpu);
 }
 
 void KiReadyThreadLocked(KTHREAD *Thread)
 {
-    KPCR *Pcr = KeGetPcr();
-    InsertReady(Thread, false);
-    KTHREAD *Current = Pcr->CurrentThread;
-    if (Current == Pcr->IdleThread || Thread->Priority > Current->Priority) {
-        Pcr->ReschedulePending = true;
-        KiRequestDispatchInterrupt();
-    }
+    ReadyThread(Thread, false);
 }
 
 void KeReadyThread(KTHREAD *Thread)
@@ -95,6 +196,20 @@ void KeReadyThread(KTHREAD *Thread)
     uint64_t Old = KiAcquireDispatcherLock();
     KiReadyThreadLocked(Thread);
     KiReleaseDispatcherLock(Old);
+}
+
+// Applies a priority increment to a thread whose wait was just satisfied.
+void KiBoostPriority(KTHREAD *Thread, KPRIORITY Increment)
+{
+    if (Increment <= 0 || Thread->BasePriority >= LOW_REALTIME_PRIORITY)
+        return;
+    int Priority = Thread->BasePriority + Increment;
+    if (Priority >= LOW_REALTIME_PRIORITY)
+        Priority = LOW_REALTIME_PRIORITY - 1;
+    if (Priority > Thread->Priority) {
+        Thread->Priority = (int8_t)Priority;
+        Thread->Quantum = KE_QUANTUM_TICKS;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -108,41 +223,62 @@ void KiFxInitialize(KFX_SAVE_AREA *Area)
     *(uint32_t *)&Area->Data[24] = 0x1F80;     // MXCSR: all SSE exceptions masked
 }
 
-static void DeleteDeadThread(KTHREAD *Thread)
-{
-    if (Thread->StackLimit) {
-        MmDeleteKernelStack(Thread->InitialStack, KE_KERNEL_STACK_SIZE);
-        Thread->StackLimit = 0;
-    }
-    if (Thread->AutoDelete)
-        ExFreePoolWithTag(Thread, POOL_TAG('T', 'h', 'r', 'd'));
-}
-
 // Runs in the resumed (or new) thread right after a switch: releases the
 // dispatcher lock taken by the thread that switched away, and frees the
-// stack of a thread that just terminated. Stays at DISPATCH_LEVEL.
+// stack of a thread that just terminated. Stays at DISPATCH_LEVEL. Once the
+// lock is released, a waiter on another processor may free the dead
+// KTHREAD: everything needed is read before.
 static void KiAfterSwitch(void)
 {
     KPCR *Pcr = KeGetPcr();
     KTHREAD *Dead = Pcr->DeadThread;
-    Pcr->DeadThread = NULL;
+    uint64_t StackTop = 0;
+    bool FreeThread = false;
+    if (Dead) {
+        Pcr->DeadThread = NULL;
+        if (Dead->StackLimit)
+            StackTop = Dead->InitialStack;
+        Dead->StackLimit = 0;
+        FreeThread = Dead->AutoDelete;
+    }
     KeReleaseSpinLockFromDpcLevel(&KiDispatcherLock);
-    if (Dead)
-        DeleteDeadThread(Dead);
+    if (StackTop)
+        MmDeleteKernelStack(StackTop, KE_KERNEL_STACK_SIZE);
+    if (FreeThread)
+        ExFreePoolWithTag(Dead, POOL_TAG('T', 'h', 'r', 'd'));
 }
 
 // Switches from Old (current) to New. Called with the dispatcher lock held
 // at DISPATCH_LEVEL; returns (much later) when Old runs again, with the lock
 // released by whoever switched back to Old.
+// Switches the processor to Process's address space (with the lock held, or
+// at DISPATCH_LEVEL for attach). The processor joins the new process's set
+// before loading CR3 and leaves the old one's after, so a TLB shootdown
+// never misses it.
+void KiSwapAddressSpace(KPROCESS *From, KPROCESS *To)
+{
+    if (From->DirectoryTableBase == To->DirectoryTableBase)
+        return;
+    KAFFINITY Me = KeGetPcr()->SetMember;
+    __atomic_or_fetch(&To->ActiveProcessors, Me, __ATOMIC_SEQ_CST);
+    KeWriteCr3(To->DirectoryTableBase);
+    __atomic_and_fetch(&From->ActiveProcessors, ~Me, __ATOMIC_SEQ_CST);
+}
+
 static void KiSwitchTo(KTHREAD *Old, KTHREAD *New)
 {
     KPCR *Pcr = KeGetPcr();
     New->State = Running;
+    New->NextProcessor = Pcr->Number;
     if (New->Quantum <= 0)
         New->Quantum = KE_QUANTUM_TICKS;
     New->ContextSwitches++;
     if (Old->State == Terminated)
         Pcr->DeadThread = Old;
+    if (New == Pcr->IdleThread)
+        __atomic_or_fetch(&KiIdleSummary, Pcr->SetMember, __ATOMIC_RELAXED);
+    else
+        __atomic_and_fetch(&KiIdleSummary, ~Pcr->SetMember, __ATOMIC_RELAXED);
 
     __asm__ volatile("fxsave64 %0" : "=m"(Old->FxState));
     __asm__ volatile("fxrstor64 %0" : : "m"(New->FxState));
@@ -150,8 +286,11 @@ static void KiSwitchTo(KTHREAD *Old, KTHREAD *New)
     Pcr->CurrentThread = New;
     KiSetKernelStack(New->InitialStack);
     KeWriteMsr(MSR_KERNEL_GS_BASE, New->UserGsBase);
-    if (New->ActiveProcess->DirectoryTableBase != Old->ActiveProcess->DirectoryTableBase)
-        KeWriteCr3(New->ActiveProcess->DirectoryTableBase);
+    KiSwapAddressSpace(Old->ActiveProcess, New->ActiveProcess);
+    // A kernel APC queued while the thread was not running: the APC_LEVEL
+    // interrupt fires once it lowers its IRQL.
+    if (New->KernelApcPending)
+        HalApicSelfIpi(KI_APC_VECTOR);
 
     KiSwapContext(Old, New);
     KiAfterSwitch();
@@ -164,7 +303,7 @@ void KiSwapThread(void)
 {
     KPCR *Pcr = KeGetPcr();
     KTHREAD *Old = Pcr->CurrentThread;
-    KTHREAD *New = SelectReadyThread(0);
+    KTHREAD *New = SelectReadyThread(Pcr->Number, 0);
     if (!New)
         New = Pcr->IdleThread;
     if (!New || New == Old)
@@ -192,19 +331,31 @@ void KiDispatchInterrupt(void)
     bool QuantumEnd = Pcr->QuantumEnd;
     Pcr->QuantumEnd = false;
     Pcr->ReschedulePending = false;
+    uint32_t Cpu = Pcr->Number;
     KTHREAD *Current = Pcr->CurrentThread;
     KTHREAD *New;
     if (Current == Pcr->IdleThread) {
-        New = SelectReadyThread(0);
+        New = SelectReadyThread(Cpu, 0);
+        if (!New)
+            __atomic_or_fetch(&KiIdleSummary, Pcr->SetMember, __ATOMIC_RELAXED);
+    } else if (!CanRunOn(Current, Cpu)) {
+        // Its affinity changed: leave this processor even for a lower
+        // priority, and let the thread be placed elsewhere.
+        New = SelectReadyThread(Cpu, 0);
+        if (!New)
+            New = Pcr->IdleThread;
+        ReadyThread(Current, false);
     } else if (QuantumEnd) {
         Current->Quantum = KE_QUANTUM_TICKS;
-        New = SelectReadyThread(Current->Priority);       // round robin among equals
+        if (Current->Priority > Current->BasePriority && Current->Priority < LOW_REALTIME_PRIORITY)
+            Current->Priority--;                               // a boost decays
+        New = SelectReadyThread(Cpu, Current->Priority);       // round robin among equals
         if (New)
-            InsertReady(Current, false);
+            ReadyThread(Current, false);
     } else {
-        New = SelectReadyThread(Current->Priority + 1);   // preemption
+        New = SelectReadyThread(Cpu, Current->Priority + 1);   // preemption
         if (New)
-            InsertReady(Current, true);                   // keeps the rest of its quantum
+            ReadyThread(Current, true);                        // keeps the rest of its quantum
     }
     if (New)
         KiSwitchTo(Current, New);
@@ -216,12 +367,12 @@ NTSTATUS KeYieldExecution(void)
 {
     uint64_t Old = KiAcquireDispatcherLock();
     KTHREAD *Current = KeGetCurrentThread();
-    KTHREAD *New = SelectReadyThread(Current->Priority);
+    KTHREAD *New = SelectReadyThread(KeGetCurrentProcessorNumber(), Current->Priority);
     if (!New) {
         KiReleaseDispatcherLock(Old);
         return STATUS_NO_YIELD_PERFORMED;
     }
-    InsertReady(Current, false);
+    ReadyThread(Current, false);
     KiSwitchTo(Current, New);
     KeLowerIrql((KIRQL)Old);
     return STATUS_SUCCESS;
@@ -247,6 +398,11 @@ static void InitializeThreadCommon(KTHREAD *Thread, KPROCESS *Process, KPRIORITY
     InitializeListHead(&Thread->Header.WaitListHead);
     Thread->Process = Thread->ActiveProcess = Process ? Process : &KiSystemProcess;
     Thread->Priority = Thread->BasePriority = (int8_t)Priority;
+    Thread->Affinity = Thread->UserAffinity = Thread->Process->Affinity;
+    Thread->NextProcessor = KeGetCurrentProcessorNumber();
+    InitializeListHead(&Thread->ApcListHead[KernelMode]);
+    InitializeListHead(&Thread->ApcListHead[UserMode]);
+    Thread->ApcQueueable = true;
     Thread->Quantum = KE_QUANTUM_TICKS;
     Thread->State = Initialized;
     Thread->SystemThread = Thread->Process == &KiSystemProcess;
@@ -343,6 +499,7 @@ NORETURN void KeTerminateThread(NTSTATUS ExitStatus)
     KTHREAD *Thread = KeGetCurrentThread();
     if (Thread == KeGetPcr()->IdleThread)
         KeBugCheck(KE_STOP_SCHEDULER_ERROR, (uint64_t)Thread, 0, 0, 3);
+    KiRundownApcs(Thread);      // no APC can be queued any more
     KiAcquireDispatcherLock();
 
     // Abandon the mutants the thread still owns.
@@ -386,10 +543,8 @@ KPRIORITY KeSetPriorityThread(KTHREAD *Thread, KPRIORITY Priority)
     } else {
         Thread->Priority = Thread->BasePriority = (int8_t)Priority;
         if (Thread->State == Running && KiReadySummary &&
-            31 - __builtin_clz(KiReadySummary) > Priority) {
-            KeGetPcr()->ReschedulePending = true;
-            KiRequestDispatchInterrupt();
-        }
+            31 - __builtin_clz(KiReadySummary) > Priority)
+            RequestReschedule(Thread->NextProcessor);
     }
     KiReleaseDispatcherLock(Old);
     return Previous;
@@ -400,12 +555,51 @@ KPRIORITY KeQueryPriorityThread(KTHREAD *Thread)
     return Thread->Priority;
 }
 
+// Changes the processors Thread may run on. A running thread outside its new
+// set moves at its processor's next dispatch (at once for the current thread
+// when called below DISPATCH_LEVEL).
+KAFFINITY KeSetAffinityThread(KTHREAD *Thread, KAFFINITY Affinity)
+{
+    if (!(Affinity & KeActiveProcessors))
+        KeBugCheck(KE_STOP_SCHEDULER_ERROR, (uint64_t)Thread, Affinity, KeActiveProcessors, 7);
+    uint64_t Old = KiAcquireDispatcherLock();
+    KAFFINITY Previous = Thread->Affinity;
+    Thread->Affinity = Affinity;
+    if (Thread->State == Ready) {
+        RemoveReady(Thread);
+        KiReadyThreadLocked(Thread);
+    } else if (Thread->State == Running && !CanRunOn(Thread, Thread->NextProcessor)) {
+        RequestReschedule(Thread->NextProcessor);
+    }
+    KiReleaseDispatcherLock(Old);
+    return Previous;
+}
+
+void KeSetSystemAffinityThread(KAFFINITY Affinity)
+{
+    KTHREAD *Thread = KeGetCurrentThread();
+    if (!Thread->SystemAffinityActive) {
+        Thread->UserAffinity = Thread->Affinity;
+        Thread->SystemAffinityActive = true;
+    }
+    KeSetAffinityThread(Thread, Affinity);
+}
+
+void KeRevertToUserAffinityThread(void)
+{
+    KTHREAD *Thread = KeGetCurrentThread();
+    if (!Thread->SystemAffinityActive)
+        return;
+    Thread->SystemAffinityActive = false;
+    KeSetAffinityThread(Thread, Thread->UserAffinity);
+}
+
 bool KeAlertThread(KTHREAD *Thread, KPROCESSOR_MODE Mode)
 {
     uint64_t Old = KiAcquireDispatcherLock();
     bool Was = Thread->Alerted;
     if (Thread->State == Waiting && Thread->Alertable && (Mode == KernelMode || Thread->WaitMode == UserMode))
-        KiUnwaitThread(Thread, STATUS_ALERTED);
+        KiUnwaitThread(Thread, STATUS_ALERTED, 0);
     else
         Thread->Alerted = true;
     KiReleaseDispatcherLock(Old);
@@ -423,6 +617,7 @@ NTSTATUS KeInitializeProcess(KPROCESS *Process, KPRIORITY BasePriority, const ch
     InitializeListHead(&Process->Header.WaitListHead);
     Process->DirectoryTableBase = MmGetKernelDirectoryTableBase();
     InitializeListHead(&Process->ThreadListHead);
+    Process->Affinity = ~(KAFFINITY)0;      // any processor, including later ones
     Process->BasePriority = BasePriority;
     if (Name) {
         size_t n = strlen(Name);
@@ -440,8 +635,7 @@ void KeStackAttachProcess(KPROCESS *Process, KAPC_STATE *State)
     KeRaiseIrql(DISPATCH_LEVEL, &Old);
     State->SavedProcess = Thread->ActiveProcess;
     Thread->ActiveProcess = Process;
-    if (State->SavedProcess->DirectoryTableBase != Process->DirectoryTableBase)
-        KeWriteCr3(Process->DirectoryTableBase);
+    KiSwapAddressSpace(State->SavedProcess, Process);
     KeLowerIrql(Old);
 }
 
@@ -452,8 +646,10 @@ void KeUnstackDetachProcess(KAPC_STATE *State)
     KeRaiseIrql(DISPATCH_LEVEL, &Old);
     KPROCESS *Current = Thread->ActiveProcess;
     Thread->ActiveProcess = State->SavedProcess;
-    if (Current->DirectoryTableBase != State->SavedProcess->DirectoryTableBase)
-        KeWriteCr3(State->SavedProcess->DirectoryTableBase);
+    KiSwapAddressSpace(Current, State->SavedProcess);
+    // APCs held back while attached can run now.
+    if (Thread->ActiveProcess == Thread->Process && Thread->KernelApcPending)
+        HalApicSelfIpi(KI_APC_VECTOR);
     KeLowerIrql(Old);
 }
 
@@ -473,10 +669,41 @@ NORETURN void KeEnterUserMode(uint64_t Rip, uint64_t Rsp, uint64_t Arg1)
 // Initialisation and idle
 // ---------------------------------------------------------------------------
 
-static void KiIdleLoop(void *Context)
+void KiIdleLoop(void *Context)
 {
     for (;;)
         __asm__ volatile("sti; hlt" ::: "memory");
+}
+
+// Idle thread of a processor: never in a ready queue, runs when nothing else
+// may run there.
+KTHREAD *KiCreateIdleThread(KPCR *Pcr)
+{
+    KTHREAD *Idle = ExAllocatePoolWithTag(sizeof(KTHREAD), POOL_TAG('T', 'h', 'r', 'd'));
+    if (!Idle)
+        return NULL;
+    if (!NT_SUCCESS(KeInitializeThread(Idle, NULL, KiIdleLoop, NULL, 0, "Idle"))) {
+        ExFreePoolWithTag(Idle, 0);
+        return NULL;
+    }
+    Idle->Affinity = Idle->UserAffinity = Pcr->SetMember;
+    Idle->NextProcessor = Pcr->Number;
+    Idle->State = Running;
+    Pcr->IdleThread = Idle;
+    return Idle;
+}
+
+// An application processor is ready to run threads (called on it, at
+// HIGH_LEVEL with interrupts disabled).
+void KiProcessorStarted(void)
+{
+    KPCR *Pcr = KeGetPcr();
+    KeAcquireSpinLockAtDpcLevel(&KiDispatcherLock);
+    __atomic_or_fetch(&KiSystemProcess.ActiveProcessors, Pcr->SetMember, __ATOMIC_SEQ_CST);
+    __atomic_or_fetch(&KiIdleSummary, Pcr->SetMember, __ATOMIC_SEQ_CST);
+    __atomic_or_fetch(&KeActiveProcessors, Pcr->SetMember, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&KeNumberProcessors, 1, __ATOMIC_SEQ_CST);
+    KeReleaseSpinLockFromDpcLevel(&KiDispatcherLock);
 }
 
 extern uint8_t KiBootStack[0x10000];
@@ -497,10 +724,9 @@ void KiInitializeScheduler(void)
     KPCR *Pcr = KeGetPcr();
     Pcr->CurrentThread = Boot;
 
-    KTHREAD *Idle = ExAllocatePoolWithTag(sizeof(KTHREAD), POOL_TAG('T', 'h', 'r', 'd'));
-    if (!Idle || !NT_SUCCESS(KeInitializeThread(Idle, NULL, KiIdleLoop, NULL, 0, "Idle")))
+    KiSystemProcess.ActiveProcessors = Pcr->SetMember;
+    if (!KiCreateIdleThread(Pcr))
         KeBugCheck(KE_STOP_NO_MEMORY, 4, 0, 0, 0);
-    Idle->State = Ready;                   // never in a ready queue
-    Pcr->IdleThread = Idle;
+    Pcr->IdleThread->State = Ready;        // not running yet: the boot thread is
     KiSchedulerReady = true;
 }

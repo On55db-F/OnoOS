@@ -6,8 +6,11 @@
 # native programs and, later, by the other system DLLs.
 add_executable(ntdll
     syscalls.S
+    apc.S
     ldr.c
     rtl.c
+    rtlsec.c
+    rtlpriv.c
     print.c
 )
 set_target_properties(ntdll PROPERTIES OUTPUT_NAME "NTDLL" SUFFIX ".DLL")

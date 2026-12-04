@@ -37,4 +37,23 @@ extern OBJECT_TYPE *ExSemaphoreObjectType;
 extern OBJECT_TYPE *ExTimerObjectType;
 void ExInitializeExecutiveObjects(void);
 
+// Capture of user-mode OBJECT_ATTRIBUTES for system services (ex/obsvc.c):
+// the structure, its name, its security descriptor (as a counted kernel
+// descriptor, see se.h) and its security quality of service are copied into
+// kernel memory. A NULL user pointer gives *Attributes == NULL. Always call
+// ExReleaseObjectAttributes, even on failure.
+typedef struct {
+    OBJECT_ATTRIBUTES Attributes;
+    UNICODE_STRING Name;
+    void *SecurityDescriptor;
+    uint8_t QualityOfService[16];   // SECURITY_QUALITY_OF_SERVICE
+} EX_CAPTURED_ATTRIBUTES;
+
+NTSTATUS ExCaptureObjectAttributes(const OBJECT_ATTRIBUTES *User, EX_CAPTURED_ATTRIBUTES *Captured,
+                                   const OBJECT_ATTRIBUTES **Attributes);
+void ExReleaseObjectAttributes(EX_CAPTURED_ATTRIBUTES *Captured);
+// Writes a new handle to user memory, closing it if that fails; returns
+// Status or the copy error.
+NTSTATUS ExReturnHandle(HANDLE *UserHandle, HANDLE Handle, NTSTATUS Status);
+
 #endif

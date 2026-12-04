@@ -12,6 +12,9 @@
 #define MI_MAX_IMAGE_SIZE (256ULL << 20)
 
 NTSTATUS MiValidateImage(const void *File, uint64_t FileSize, const PE_NT_HEADERS64 **Nt);
+NTSTATUS MiValidateImageHeaders(const void *Headers, uint64_t HeaderBytes, uint64_t FileSize,
+                                const PE_NT_HEADERS64 **Nt);
+NTSTATUS MiRelocateImageView(const uint8_t *SystemView, uint64_t SizeOfImage, uint64_t UserBase);
 void MiLayOutImage(const void *File, const PE_NT_HEADERS64 *Nt, uint8_t *Image);
 NTSTATUS MiRelocateImage(uint8_t *Image, uint64_t SizeOfImage, uint64_t NewBase);
 NTSTATUS MiEnumerateImports(uint8_t *Image, uint64_t SizeOfImage,

@@ -139,6 +139,7 @@ typedef struct {
 #define PROCESS_ALL_ACCESS                (STANDARD_RIGHTS_REQUIRED | SYNCHRONIZE | 0xFFFFu)
 #define THREAD_TERMINATE                  0x0001u
 #define THREAD_SUSPEND_RESUME             0x0002u
+#define THREAD_ALERT                      0x0004u
 #define THREAD_GET_CONTEXT                0x0008u
 #define THREAD_SET_CONTEXT                0x0010u
 #define THREAD_SET_INFORMATION            0x0020u
@@ -217,7 +218,60 @@ typedef struct {
     uint32_t Pad1;
 } MEMORY_BASIC_INFORMATION;
 
+// Sections (Microsoft Learn: ZwCreateSection, ZwMapViewOfSection,
+// CreateFileMapping). SEC_* go in AllocationAttributes.
+#define SEC_FILE                0x00800000u
+#define SEC_IMAGE               0x01000000u
+#define SEC_RESERVE             0x04000000u
+#define SEC_COMMIT              0x08000000u
+#define SEC_NOCACHE             0x10000000u
+
+#define SECTION_QUERY           0x0001u
+#define SECTION_MAP_WRITE       0x0002u
+#define SECTION_MAP_READ        0x0004u
+#define SECTION_MAP_EXECUTE     0x0008u
+#define SECTION_EXTEND_SIZE     0x0010u
+#define SECTION_ALL_ACCESS      (STANDARD_RIGHTS_REQUIRED | 0x1Fu)
+
+typedef enum {
+    ViewShare = 1,              // the view is mapped in child processes too
+    ViewUnmap = 2,              // it is not
+} SECTION_INHERIT;
+
+// NtQuerySection information classes.
+#define SectionBasicInformation 0
+
+typedef struct {
+    void *BaseAddress;          // always NULL (based sections are not supported)
+    uint32_t AllocationAttributes;
+    uint32_t Pad0;
+    LARGE_INTEGER MaximumSize;
+} SECTION_BASIC_INFORMATION;
+
+// NtQueryInformationProcess(ProcessVmCounters): the process memory counters,
+// in bytes (the fields of PROCESS_MEMORY_COUNTERS_EX, documented for
+// GetProcessMemoryInfo, preceded by the virtual sizes).
+#define ProcessVmCounters 3
+
+typedef struct {
+    SIZE_T PeakVirtualSize;
+    SIZE_T VirtualSize;
+    uint32_t PageFaultCount;
+    uint32_t Pad0;
+    SIZE_T PeakWorkingSetSize;
+    SIZE_T WorkingSetSize;
+    SIZE_T QuotaPeakPagedPoolUsage;
+    SIZE_T QuotaPagedPoolUsage;
+    SIZE_T QuotaPeakNonPagedPoolUsage;
+    SIZE_T QuotaNonPagedPoolUsage;
+    SIZE_T PagefileUsage;       // private committed memory (there is no page file)
+    SIZE_T PeakPagefileUsage;
+    SIZE_T PrivateUsage;        // VM_COUNTERS_EX only
+} VM_COUNTERS_EX;
+
 _Static_assert(sizeof(MEMORY_BASIC_INFORMATION) == 48, "x64 MEMORY_BASIC_INFORMATION layout");
+_Static_assert(sizeof(SECTION_BASIC_INFORMATION) == 24, "x64 SECTION_BASIC_INFORMATION layout");
+_Static_assert(sizeof(VM_COUNTERS_EX) == 96, "x64 VM_COUNTERS_EX layout");
 _Static_assert(sizeof(OBJECT_ATTRIBUTES) == 48, "x64 OBJECT_ATTRIBUTES layout");
 _Static_assert(sizeof(ANSI_STRING) == 16, "x64 ANSI_STRING layout");
 _Static_assert(sizeof(UNICODE_STRING) == 16, "x64 UNICODE_STRING layout");

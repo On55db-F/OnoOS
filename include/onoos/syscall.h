@@ -42,8 +42,30 @@
     X(0x000F, NtOpenEvent, 3)                   \
     X(0x0010, NtSetEvent, 2)                    \
     X(0x0011, NtResetEvent, 2)                  \
-    X(0x0012, NtClearEvent, 1)
+    X(0x0012, NtClearEvent, 1)                  \
+    X(0x0013, NtCreateSection, 7)               \
+    X(0x0014, NtOpenSection, 3)                 \
+    X(0x0015, NtMapViewOfSection, 10)           \
+    X(0x0016, NtUnmapViewOfSection, 2)          \
+    X(0x0017, NtQuerySection, 5)                \
+    X(0x0018, NtQueryInformationProcess, 5)     \
+    X(0x0019, NtOpenProcessToken, 3)            \
+    X(0x001A, NtOpenProcessTokenEx, 4)          \
+    X(0x001B, NtOpenThreadToken, 4)             \
+    X(0x001C, NtOpenThreadTokenEx, 5)           \
+    X(0x001D, NtQueryInformationToken, 5)       \
+    X(0x001E, NtSetInformationToken, 4)         \
+    X(0x001F, NtAdjustTokenPrivileges, 6)       \
+    X(0x0020, NtDuplicateToken, 6)              \
+    X(0x0021, NtAccessCheck, 8)                 \
+    X(0x0022, NtPrivilegeCheck, 3)              \
+    X(0x0023, NtQuerySecurityObject, 5)         \
+    X(0x0024, NtSetSecurityObject, 3)           \
+    X(0x0025, NtQueueApcThread, 5)              \
+    X(0x0026, NtTestAlert, 0)                   \
+    X(0x0027, NtAlertThread, 1)                 \
+    X(0x0028, NtContinue, 2)
 
-#define ONOOS_SYSTEM_SERVICE_COUNT 19
+#define ONOOS_SYSTEM_SERVICE_COUNT 41
 
 #endif

@@ -43,6 +43,9 @@ typedef struct {
 } KTRAP_FRAME;
 
 #define KI_SYSCALL_FRAME_VECTOR 0x1FF
+// ErrorCode of a system-call frame: return with IRETQ and restore every
+// register (set by NtContinue; SYSRET would lose RCX and R11).
+#define KI_FRAME_FULL_RESTORE   1
 
 static inline KPROCESSOR_MODE KiFrameMode(const KTRAP_FRAME *F)
 {
@@ -65,7 +68,9 @@ extern KI_FAULT_PROBE KiFaultProbe;
 // IRQL
 // ---------------------------------------------------------------------------
 // The IRQL is the value of CR8. An interrupt vector V is masked while
-// IRQL >= V >> 4, so every IRQL owns the 16 vectors 0xN0-0xNF.
+// IRQL >= V >> 4, so every IRQL owns the 16 vectors 0xN0-0xNF. APC_LEVEL and
+// DISPATCH_LEVEL are software interrupts: local APIC self-IPIs on 0x1F and
+// 0x2F, held pending by the APIC until the IRQL drops below their level.
 
 typedef uint8_t KIRQL;
 
@@ -85,7 +90,8 @@ typedef uint8_t KIRQL;
 #define KI_DEVICE_VECTOR_MIN 0x30   // device interrupts: IRQL 3 .. 12
 #define KI_DEVICE_VECTOR_MAX 0xCF
 #define KI_CLOCK_VECTOR      0xD1   // local APIC timer
-#define KI_IPI_VECTOR        0xE1   // inter-processor requests (SMP, later)
+#define KI_APC_VECTOR        0x1F   // APC_LEVEL software interrupt (self-IPI)
+#define KI_IPI_VECTOR        0xE1   // inter-processor requests
 #define KI_APIC_ERROR_VECTOR 0xFE
 #define KI_SPURIOUS_VECTOR   0xFF
 
@@ -157,20 +163,29 @@ KIRQL KeAcquireSpinLockRaiseToIrql(KSPIN_LOCK *Lock, KIRQL Irql);
 typedef struct KDPC KDPC;
 typedef void (*KDEFERRED_ROUTINE)(KDPC *Dpc, void *DeferredContext, void *Arg1, void *Arg2);
 
+struct KPCR;
+
 struct KDPC {
     LIST_ENTRY DpcListEntry;
     KDEFERRED_ROUTINE DeferredRoutine;
     void *DeferredContext;
     void *SystemArgument1;
     void *SystemArgument2;
-    volatile bool Inserted;
+    struct KPCR *volatile DpcData;  // processor whose queue holds it, NULL if not queued
+    uint32_t TargetProcessor;       // KE_DPC_CURRENT_PROCESSOR or a processor number
 };
 
+#define KE_DPC_CURRENT_PROCESSOR 0xFFFFFFFFu
+
 void KeInitializeDpc(KDPC *Dpc, KDEFERRED_ROUTINE Routine, void *Context);
-// May be called at any IRQL (including from an ISR). Returns false if the
-// DPC was already queued.
+// Queues the DPC on the current processor (or its target processor). May be
+// called at any IRQL (including from an ISR). Returns false if the DPC was
+// already queued, on any processor.
 bool KeInsertQueueDpc(KDPC *Dpc, void *Arg1, void *Arg2);
 bool KeRemoveQueueDpc(KDPC *Dpc);
+// Runs the DPC on processor Number from now on (KE_DPC_CURRENT_PROCESSOR =
+// wherever it is queued).
+void KeSetTargetProcessorDpc(KDPC *Dpc, uint32_t Number);
 
 // ---------------------------------------------------------------------------
 // Dispatcher objects
@@ -297,6 +312,10 @@ NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE Mode, bool Alertable, const LARG
 // Processes and threads
 // ---------------------------------------------------------------------------
 
+// Processor sets (KAFFINITY, ntdef.h): one bit per processor number.
+#define MAXIMUM_PROCESSORS  64
+#define AFFINITY_MASK(n)    ((KAFFINITY)1 << (n))
+
 typedef struct MM_ADDRESS_SPACE MM_ADDRESS_SPACE;
 typedef struct HANDLE_TABLE HANDLE_TABLE;
 
@@ -309,7 +328,10 @@ struct KPROCESS {
     HANDLE_TABLE *ObjectTable;      // handles of this process
     LIST_ENTRY ThreadListHead;      // KTHREAD.ThreadListEntry
     KSPIN_LOCK ProcessLock;
+    volatile KAFFINITY ActiveProcessors; // processors with this address space in CR3
+    KAFFINITY Affinity;             // default affinity of new threads
     KPRIORITY BasePriority;
+    uint64_t UserApcDispatcher;     // ntdll!KiUserApcDispatcher in this process (ps/)
     volatile int32_t ThreadCount;
     uint64_t KernelTime, UserTime;  // clock ticks
     char ImageName[16];
@@ -334,6 +356,75 @@ typedef void (*KSTART_ROUTINE)(void *Context);
 #define KE_SYSTEM_THREAD_PRIORITY  8
 
 #define KE_KERNEL_STACK_SIZE       (32 * 1024)
+
+// Priority increments for waits satisfied by these objects (the documented
+// driver constants). A boost lifts a thread of the dynamic range (1-15)
+// above its base priority until it has used up quanta; real-time threads
+// (16-31) are never boosted.
+#define IO_NO_INCREMENT            0
+#define EVENT_INCREMENT            1
+#define SEMAPHORE_INCREMENT        1
+#define MUTANT_INCREMENT           1
+#define IO_DISK_INCREMENT          1
+#define IO_KEYBOARD_INCREMENT      6
+#define IO_MOUSE_INCREMENT         6
+#define IO_SOUND_INCREMENT         8
+
+// ---------------------------------------------------------------------------
+// APCs (asynchronous procedure calls)
+// ---------------------------------------------------------------------------
+// An APC runs a routine in the context of a given thread.
+//  - Special kernel APC (NormalRoutine NULL): only KernelRoutine runs, at
+//    APC_LEVEL, as soon as the thread runs at PASSIVE_LEVEL outside a guarded
+//    region, even inside a wait (which then resumes transparently).
+//  - Normal kernel APC: KernelRoutine at APC_LEVEL, then NormalRoutine at
+//    PASSIVE_LEVEL; held back inside critical regions and while another
+//    normal kernel APC runs.
+//  - User APC: KernelRoutine at APC_LEVEL when the thread is about to return
+//    to user mode, then NormalRoutine in user mode (through
+//    ntdll!KiUserApcDispatcher). Delivered only after an alertable user-mode
+//    wait or NtTestAlert, as on Windows.
+// APCs of a thread attached to another process wait until it detaches.
+
+typedef struct KAPC KAPC;
+typedef void (*KNORMAL_ROUTINE)(void *NormalContext, void *SystemArgument1, void *SystemArgument2);
+typedef void (*KKERNEL_ROUTINE)(KAPC *Apc, KNORMAL_ROUTINE *NormalRoutine, void **NormalContext,
+                                void **SystemArgument1, void **SystemArgument2);
+typedef void (*KRUNDOWN_ROUTINE)(KAPC *Apc);
+
+struct KAPC {
+    LIST_ENTRY ApcListEntry;
+    KTHREAD *Thread;
+    KKERNEL_ROUTINE KernelRoutine;
+    KRUNDOWN_ROUTINE RundownRoutine;  // called instead when the thread ends with the APC queued
+    KNORMAL_ROUTINE NormalRoutine;    // NULL = special kernel APC
+    void *NormalContext;
+    void *SystemArgument1;
+    void *SystemArgument2;
+    uint8_t ApcMode;                  // KernelMode or UserMode
+    volatile bool Inserted;
+};
+
+// KernelRoutine is required (it may do nothing); it may change or clear the
+// normal routine and its arguments, or free the APC.
+void KeInitializeApc(KAPC *Apc, KTHREAD *Thread, KKERNEL_ROUTINE KernelRoutine,
+                     KRUNDOWN_ROUTINE RundownRoutine, KNORMAL_ROUTINE NormalRoutine,
+                     KPROCESSOR_MODE ApcMode, void *NormalContext);
+// Queues the APC. Returns false if it is already queued or the thread no
+// longer accepts APCs (terminating). IRQL <= DISPATCH_LEVEL.
+bool KeInsertQueueApc(KAPC *Apc, void *SystemArgument1, void *SystemArgument2, KPRIORITY Increment);
+bool KeRemoveQueueApc(KAPC *Apc);
+// Critical region: no normal kernel APCs. Guarded region: no kernel APCs at
+// all. Both nest and only affect the current thread.
+void KeEnterCriticalRegion(void);
+void KeLeaveCriticalRegion(void);
+void KeEnterGuardedRegion(void);
+void KeLeaveGuardedRegion(void);
+bool KeAreApcsDisabled(void);
+// Returns whether the current thread was alerted (and clears it). For
+// UserMode, also arms delivery of queued user APCs on the return to user
+// mode (NtTestAlert).
+bool KeTestAlertThread(KPROCESSOR_MODE Mode);
 
 // FXSAVE image (512 bytes, 16-byte aligned) for the user-mode x87/SSE state.
 typedef struct __attribute__((aligned(16))) {
@@ -364,7 +455,22 @@ struct KTHREAD {
     bool AutoDelete;                // free the KTHREAD when it terminates
     bool SystemThread;
     uint8_t PreviousMode;           // KPROCESSOR_MODE of the current system service
-    uint8_t Reserved;
+    uint8_t WaitIrql;               // IRQL the current wait was entered from
+
+    // Multiprocessor scheduling.
+    KAFFINITY Affinity;             // processors the thread may run on
+    KAFFINITY UserAffinity;         // saved by KeSetSystemAffinityThread
+    bool SystemAffinityActive;
+    uint32_t NextProcessor;         // processor it last ran on
+
+    // APCs. Queues and flags are protected by the dispatcher lock.
+    LIST_ENTRY ApcListHead[2];      // [KernelMode], [UserMode]
+    volatile bool KernelApcPending;
+    volatile bool UserApcPending;
+    bool KernelApcInProgress;
+    bool ApcQueueable;              // false once the thread is terminating
+    int16_t KernelApcDisable;       // < 0 inside critical regions
+    int16_t SpecialApcDisable;      // < 0 inside guarded regions
 
     LIST_ENTRY QueueEntry;          // ready queue or reaper list
     NTSTATUS WaitStatus;
@@ -398,7 +504,11 @@ typedef struct KPCR {
     uint64_t UserRspScratch;        // gs:0x18  user RSP saved by SYSCALL entry
     uint32_t Number;                // processor number
     uint32_t ApicId;
-    void *Tss;
+    KAFFINITY SetMember;            // AFFINITY_MASK(Number)
+    void *Tss;                      // this processor's TSS
+    uint64_t *Gdt;                  // this processor's GDT
+    volatile uint64_t IpiRequests;  // KI_IPI_* bits sent by other processors
+    volatile bool Started;          // set by an application processor once running
     KTHREAD *IdleThread;
     KTHREAD *DeadThread;            // terminated thread whose stack must be freed
     volatile bool QuantumEnd;
@@ -410,6 +520,8 @@ typedef struct KPCR {
     uint64_t InterruptCount;
     uint64_t DpcCount;
     uint64_t IdleTicks;
+    uint64_t IpiCount;
+    uint64_t ApcInterruptCount;
 } KPCR;
 
 _Static_assert(offsetof(KPCR, Self) == 0x00, "KPCR.Self must be at gs:0");
@@ -439,10 +551,52 @@ static inline KPROCESS *KeGetCurrentProcess(void)
 
 static inline uint32_t KeGetCurrentProcessorNumber(void)
 {
-    return KeGetPcr()->Number;
+    uint32_t Number;
+    __asm__ volatile("movl %%gs:%c1, %0" : "=r"(Number) : "i"(offsetof(KPCR, Number)));
+    return Number;
 }
 
 extern KPROCESS KiSystemProcess;    // owns the kernel address space and system threads
+
+// ---------------------------------------------------------------------------
+// Multiprocessor support
+// ---------------------------------------------------------------------------
+// Processor 0 is the boot processor. The others (application processors)
+// are started from the ACPI MADT during phase 1 (KeStartAllProcessors).
+
+extern volatile uint32_t KeNumberProcessors;     // processors running
+extern volatile KAFFINITY KeActiveProcessors;    // their set
+extern KPCR *KiProcessorBlock[MAXIMUM_PROCESSORS];
+
+// Starts every enabled processor of the MADT. Called once in phase 1.
+void KeStartAllProcessors(void);
+
+// Runs Routine(Context) on every processor of Set (the current one
+// included, if in Set) at IPI_LEVEL with interrupts disabled, and returns
+// once all have run it. IRQL <= DISPATCH_LEVEL, interrupts enabled. The
+// routine must be short and must not take spin locks that code running with
+// interrupts disabled may hold.
+typedef void (*KIPI_ROUTINE)(void *Context);
+void KeIpiGenericCall(KAFFINITY Set, KIPI_ROUTINE Routine, void *Context);
+
+// TLB shootdown. Invalidates [Va, Va + Pages * PAGE_SIZE) on every processor
+// that may cache it: all processors for a kernel address (or Process NULL),
+// otherwise only those running in Process's address space (its
+// ActiveProcessors). More than KE_FLUSH_SINGLE_LIMIT pages flush the whole
+// TLB. Waits until all are done. IRQL <= DISPATCH_LEVEL, interrupts
+// enabled; spin locks may be held. Change the PTE first, then flush, then
+// free the physical page.
+#define KE_FLUSH_SINGLE_LIMIT 32
+void KeFlushTlbRange(KPROCESS *Process, uint64_t Va, uint64_t Pages);
+// Flushes the whole TLB of every processor running in Process (NULL = every
+// processor).
+void KeFlushProcessTlb(KPROCESS *Process);
+
+// Affinity. KeSetSystemAffinityThread restricts the current thread to Set
+// (moving it at once if needed) until KeRevertToUserAffinityThread.
+KAFFINITY KeSetAffinityThread(KTHREAD *Thread, KAFFINITY Affinity);
+void KeSetSystemAffinityThread(KAFFINITY Affinity);
+void KeRevertToUserAffinityThread(void);
 
 // Initialises a thread on a fresh kernel stack. It starts running
 // Routine(Context) at PASSIVE_LEVEL once readied, and terminates when Routine
@@ -535,7 +689,23 @@ bool KeSynchronizeExecution(KINTERRUPT *Interrupt, bool (*Routine)(void *Context
 // Internal (Ki)
 // ---------------------------------------------------------------------------
 
-void KiInitializePcr(void);
+// IPI request bits (KPCR.IpiRequests).
+#define KI_IPI_RESCHEDULE   0x01   // run the dispatcher (a thread became ready)
+#define KI_IPI_DPC          0x02   // a DPC was queued for this processor
+#define KI_IPI_APC          0x04   // the current thread may have a kernel APC
+#define KI_IPI_CALL         0x08   // KeIpiGenericCall packet
+#define KI_IPI_FREEZE       0x10   // stop (bug check)
+
+void KiInitializePcr(KPCR *Pcr, uint32_t Number);
+void KiInitializeProcessorTables(KPCR *Pcr);
+void KiIpiInterrupt(void);
+void KiIpiSend(KAFFINITY Set, uint64_t Request);
+void KiApcInterrupt(KTRAP_FRAME *Frame);
+void KiDeliverApc(KPROCESSOR_MODE Mode, KTRAP_FRAME *Frame);
+void KiRequestApcInterrupt(KTHREAD *Thread);
+void KiFreezeOtherProcessors(void);
+struct _CONTEXT;
+NTSTATUS KeContinue(KTRAP_FRAME *Frame, const struct _CONTEXT *Context);
 void KiInitializeInterrupts(void);
 void KiInitializeScheduler(void);
 void KiInitializeClock(void);
@@ -548,6 +718,8 @@ uint64_t KiAcquireDispatcherLock(void);
 void KiReleaseDispatcherLock(uint64_t OldIrql);
 void KiSignalObject(DISPATCHER_HEADER *Object, KPRIORITY Increment);   // with the lock held
 void KiWaitTest(DISPATCHER_HEADER *Object, KPRIORITY Increment);
+void KiUnwaitThread(KTHREAD *Thread, NTSTATUS Status, KPRIORITY Increment);
+void KiProcessorStarted(void);
 void KiReadyThreadLocked(KTHREAD *Thread);
 void KiInsertTimer(KTIMER *Timer);
 void KiRemoveTimer(KTIMER *Timer);

@@ -83,6 +83,17 @@ void KiSystemServiceDispatch(KTRAP_FRAME *Frame)
     Thread->Tcb.PreviousMode = UserMode;
     NTSTATUS Status = Service->Routine(A[0], A[1], A[2], A[3], A[4], A[5], A[6], A[7],
                                        A[8], A[9], A[10], A[11], A[12], A[13], A[14], A[15]);
+    // NtContinue replaced the whole user state, RAX included.
+    if (Frame->ErrorCode != KI_FRAME_FULL_RESTORE)
+        Frame->Rax = (uint64_t)(int64_t)Status;
+
+    // User APCs armed by an alertable wait or NtTestAlert run on the way out
+    // (the frame is redirected to ntdll!KiUserApcDispatcher).
+    if (Thread->Tcb.UserApcPending) {
+        KIRQL Old;
+        KeRaiseIrql(APC_LEVEL, &Old);
+        KiDeliverApc(UserMode, Frame);
+        KeLowerIrql(Old);
+    }
     Thread->SystemCallFrame = NULL;
-    Frame->Rax = (uint64_t)(int64_t)Status;
 }

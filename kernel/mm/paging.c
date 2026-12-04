@@ -156,7 +156,19 @@ uint64_t *MiGetPte(uint64_t Pml4Pa, uint64_t Va, bool Create)
 
 void MiFlushTlbPage(uint64_t Va)
 {
-    KeInvalidatePage(Va);
+    KPROCESS *Process = Va < MM_USER_PROBE_ADDRESS ? KeGetCurrentThread()->ActiveProcess : NULL;
+    KeFlushTlbRange(Process, Va, 1);
+}
+
+// TLB shootdown for Process (NULL = kernel space): every processor running
+// in that address space, see KeFlushTlbRange. Pages = ~0 flushes the whole
+// TLB of those processors.
+void MiFlushProcessTlb(KPROCESS *Process, uint64_t Va, uint64_t Pages)
+{
+    if (Pages == ~0ULL)
+        KeFlushProcessTlb(Process);
+    else
+        KeFlushTlbRange(Process, Va, Pages);
 }
 
 bool MiMapPage(uint64_t Pml4Pa, uint64_t Va, uint64_t Pa, uint64_t Flags)
