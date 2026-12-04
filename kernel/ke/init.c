@@ -230,6 +230,7 @@ static void KiPhase1Initialize(LOADER_BLOCK *Lb)
     ExInitializeWorkerThreads();
     ObInitSystem();
     ExInitializeExecutiveObjects();
+    MmInitSystemPhase1();   // section objects, working-set manager
 
     RunSelfTests();
 
@@ -241,6 +242,7 @@ static void KiPhase1Initialize(LOADER_BLOCK *Lb)
     KdPrint("\n");
     KiInitializeSystemCalls();
     PsInitialize(Lb);
+    MmRunSectionSelfTests();
     NTSTATUS InitStatus = PsRunInitialProcess();
     if (!NT_SUCCESS(InitStatus))
         KeBugCheck(KE_STOP_SESSION_INIT_FAILED, (uint64_t)(uint32_t)InitStatus, 0, 0, 0);
@@ -250,6 +252,12 @@ static void KiPhase1Initialize(LOADER_BLOCK *Lb)
     KdPrint("\nMemory: %llu MiB free of %llu MiB usable, pool %llu KiB reserved\n",
             (MmGetFreePageCount() * PAGE_SIZE) >> 20, (MmGetTotalPageCount() * PAGE_SIZE) >> 20,
             Reserved >> 10);
+    MM_SYSTEM_STATISTICS Mm;
+    MmQuerySystemStatistics(&Mm);
+    KdPrint("        %llu KiB in sections (image and file cache), %llu page faults "
+            "(%llu demand-zero, %llu copy-on-write, %llu read from files)\n",
+            (Mm.SectionPages * PAGE_SIZE) >> 10, Mm.PageFaults, Mm.DemandZeroFaults, Mm.CopyOnWriteFaults,
+            Mm.PageReads);
 
     VidSetColor(VID_COLOR_OK, VID_COLOR_BG);
     KdPrint("\nOnoOS: boot complete\n");

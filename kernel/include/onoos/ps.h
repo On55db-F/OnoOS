@@ -10,6 +10,7 @@
 #include <onoos/ke.h>
 #include <onoos/peb.h>
 #include <onoos/ob.h>
+#include <onoos/mm.h>
 
 typedef struct EPROCESS {
     KPROCESS Pcb;                   // must stay first
@@ -57,6 +58,9 @@ NTSTATUS PsRunInitialProcess(void);
 
 // System-call MSRs (ke/syscall.c), set once per processor before user mode.
 void KiInitializeSystemCalls(void);
+
+// New image section (see mm.h) for a system file such as "NTDLL.DLL".
+NTSTATUS PsOpenSystemImageSection(const char *Name, SECTION **Section);
 
 // Internal.
 void PspInitializeSystemFiles(LOADER_BLOCK *Lb);

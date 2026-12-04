@@ -42,8 +42,14 @@
     X(0x000F, NtOpenEvent, 3)                   \
     X(0x0010, NtSetEvent, 2)                    \
     X(0x0011, NtResetEvent, 2)                  \
-    X(0x0012, NtClearEvent, 1)
+    X(0x0012, NtClearEvent, 1)                  \
+    X(0x0013, NtCreateSection, 7)               \
+    X(0x0014, NtOpenSection, 3)                 \
+    X(0x0015, NtMapViewOfSection, 10)           \
+    X(0x0016, NtUnmapViewOfSection, 2)          \
+    X(0x0017, NtQuerySection, 5)                \
+    X(0x0018, NtQueryInformationProcess, 5)
 
-#define ONOOS_SYSTEM_SERVICE_COUNT 19
+#define ONOOS_SYSTEM_SERVICE_COUNT 25
 
 #endif

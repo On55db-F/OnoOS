@@ -6,41 +6,32 @@
 //
 // Each process has a PML4 whose upper half is copied from the kernel's (the
 // kernel-half PDPTs are shared, see paging.c) and a list of VADs sorted by
-// address. A VAD describes one reservation (64 KiB aligned) and keeps, per
-// page, whether it is committed and its protection. Committed pages get a
-// physical page on first touch (demand-zero). Semantics follow the public
-// documentation of NtAllocateVirtualMemory, NtFreeVirtualMemory,
-// NtProtectVirtualMemory and NtQueryVirtualMemory.
+// address. A VAD describes one reservation (64 KiB aligned) or one view of a
+// section, and keeps, per page, whether it is committed and its protection.
+// Committed private pages get a physical page on first touch (demand-zero);
+// view pages get the section's page (section.c), shared with every other
+// view, and copy-on-write pages get a private copy on the first write.
+// Semantics follow the public documentation of NtAllocateVirtualMemory,
+// NtFreeVirtualMemory, NtProtectVirtualMemory and NtQueryVirtualMemory.
 
-#include <onoos/mm.h>
+#include "mi.h"
 #include <onoos/amd64.h>
 
-#define VAD_TAG   POOL_TAG('V', 'a', 'd', ' ')
 #define AS_TAG    POOL_TAG('M', 'm', 'A', 's')
 
-#define PAGE_COMMITTED 0x8000u      // in MMVAD.PageState, with the PAGE_* protection
-
-typedef struct MMVAD {
-    LIST_ENTRY Link;                // MM_ADDRESS_SPACE.VadList, sorted by Start
-    uint64_t Start;                 // first byte (64 KiB aligned)
-    uint64_t End;                   // one past the last byte (page aligned)
-    uint32_t AllocationProtect;
-    uint32_t Type;                  // MEM_PRIVATE (MEM_IMAGE / MEM_MAPPED later)
-    uint16_t *PageState;            // per page: PAGE_COMMITTED | protection
-} MMVAD;
-
-struct MM_ADDRESS_SPACE {
-    KSPIN_LOCK Lock;
-    LIST_ENTRY VadList;
-    uint64_t CommittedPages;
-    uint64_t ResidentPages;
-};
-
-static inline uint64_t VadPages(const MMVAD *V) { return (V->End - V->Start) / PAGE_SIZE; }
+KSPIN_LOCK MiAddressSpaceListLock;
+LIST_ENTRY MiAddressSpaceList = { &MiAddressSpaceList, &MiAddressSpaceList };
 
 static KPROCESS *ResolveProcess(KPROCESS *Process)
 {
     return Process ? Process : KeGetCurrentThread()->ActiveProcess;
+}
+
+static void AddCommitted(MM_ADDRESS_SPACE *As, int64_t Pages)
+{
+    As->CommittedPages += Pages;
+    MI_COUNT(CommittedPages, Pages);
+    MiNotePrivate(As);
 }
 
 // ---------------------------------------------------------------------------
@@ -61,6 +52,7 @@ static bool ValidProtection(uint32_t Protect)
     return true;
 }
 
+static bool IsWriteCopy(uint32_t P) { return P & (PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY); }
 static bool ProtCanRead(uint32_t P)  { return (P & 0xFF) != PAGE_NOACCESS; }
 static bool ProtCanWrite(uint32_t P)
 {
@@ -87,11 +79,46 @@ static uint64_t PteFlags(uint32_t Protect)
     return F;
 }
 
+// A view page that is still the section's page and whose protection allows
+// writing by copy: mapped read-only until the first write.
+bool MiIsCopyOnWrite(const MMVAD *V, uint16_t State)
+{
+    return V->Type != MEM_PRIVATE && !(State & MI_PAGE_PRIVATE) && IsWriteCopy(State & MI_PROTECT_MASK);
+}
+
+uint64_t MiPteFlags(const MMVAD *V, uint16_t State)
+{
+    uint64_t F = PteFlags(State & MI_PROTECT_MASK);
+    if (MiIsCopyOnWrite(V, State))
+        F &= ~PTE_WRITE;
+    return F;
+}
+
+// Protection actually stored for a view page: without shared write access,
+// "read/write" means "write by copy" (as for NtProtectVirtualMemory on views
+// of images and files).
+static NTSTATUS ViewProtection(const MMVAD *V, uint32_t Protect, uint32_t *Stored)
+{
+    uint32_t Base = Protect & 0xFF;
+    if (ProtCanExecute(Base) && !V->AllowExecute)
+        return STATUS_SECTION_PROTECTION;
+    if (!V->SharedWrite) {
+        if (Base == PAGE_READWRITE)
+            Protect = (Protect & ~0xFFu) | PAGE_WRITECOPY;
+        else if (Base == PAGE_EXECUTE_READWRITE)
+            Protect = (Protect & ~0xFFu) | PAGE_EXECUTE_WRITECOPY;
+    }
+    if (Protect & (PAGE_NOCACHE | PAGE_WRITECOMBINE))
+        return STATUS_INVALID_PAGE_PROTECTION;   // section pages are always cached
+    *Stored = Protect;
+    return STATUS_SUCCESS;
+}
+
 // ---------------------------------------------------------------------------
 // VAD lookup
 // ---------------------------------------------------------------------------
 
-static MMVAD *FindVad(MM_ADDRESS_SPACE *As, uint64_t Address)
+MMVAD *MiFindVad(MM_ADDRESS_SPACE *As, uint64_t Address)
 {
     for (LIST_ENTRY *E = As->VadList.Flink; E != &As->VadList; E = E->Flink) {
         MMVAD *V = CONTAINING_RECORD(E, MMVAD, Link);
@@ -103,8 +130,10 @@ static MMVAD *FindVad(MM_ADDRESS_SPACE *As, uint64_t Address)
     return NULL;
 }
 
-static bool RangeIsFree(MM_ADDRESS_SPACE *As, uint64_t Start, uint64_t End)
+bool MiRangeIsFree(MM_ADDRESS_SPACE *As, uint64_t Start, uint64_t End)
 {
+    if (Start < MM_LOWEST_USER_ADDRESS || End > MM_HIGHEST_USER_ADDRESS + 1 || End <= Start)
+        return false;
     for (LIST_ENTRY *E = As->VadList.Flink; E != &As->VadList; E = E->Flink) {
         MMVAD *V = CONTAINING_RECORD(E, MMVAD, Link);
         if (V->Start >= End)
@@ -116,7 +145,7 @@ static bool RangeIsFree(MM_ADDRESS_SPACE *As, uint64_t Start, uint64_t End)
 }
 
 // Finds a free, 64 KiB aligned range of Size bytes.
-static uint64_t FindFreeRange(MM_ADDRESS_SPACE *As, uint64_t Size, bool TopDown)
+uint64_t MiFindFreeRange(MM_ADDRESS_SPACE *As, uint64_t Size, bool TopDown)
 {
     uint64_t Lowest = MM_LOWEST_USER_ADDRESS, Highest = MM_HIGHEST_USER_ADDRESS + 1;
     if (TopDown) {
@@ -141,28 +170,44 @@ static uint64_t FindFreeRange(MM_ADDRESS_SPACE *As, uint64_t Size, bool TopDown)
     return Candidate + Size <= Highest ? Candidate : 0;
 }
 
-static void InsertVad(MM_ADDRESS_SPACE *As, MMVAD *New)
+void MiInsertVad(MM_ADDRESS_SPACE *As, MMVAD *New)
 {
     LIST_ENTRY *E = As->VadList.Flink;
     while (E != &As->VadList && CONTAINING_RECORD(E, MMVAD, Link)->Start < New->Start)
         E = E->Flink;
     InsertBeforeList(E, &New->Link);
+    As->VirtualSize += New->End - New->Start;
+    if (As->VirtualSize > As->PeakVirtualSize)
+        As->PeakVirtualSize = As->VirtualSize;
 }
 
-// Releases the physical pages of [Start, End) inside V.
-static void DecommitRange(KPROCESS *P, MMVAD *V, uint64_t Start, uint64_t End)
+void MiRemoveVad(MM_ADDRESS_SPACE *As, MMVAD *V)
+{
+    RemoveEntryList(&V->Link);
+    As->VirtualSize -= V->End - V->Start;
+}
+
+// Unmaps the pages of [Start, End) inside V and drops the references they
+// held (a private page is freed, a shared page stays with its section).
+void MiReleaseRange(KPROCESS *P, MMVAD *V, uint64_t Start, uint64_t End)
 {
     MM_ADDRESS_SPACE *As = P->AddressSpace;
     for (uint64_t Va = Start; Va < End; Va += PAGE_SIZE) {
         uint16_t *State = &V->PageState[(Va - V->Start) / PAGE_SIZE];
-        if (*State & PAGE_COMMITTED)
-            As->CommittedPages--;
+        if (V->Type == MEM_PRIVATE && (*State & MI_PAGE_COMMITTED))
+            AddCommitted(As, -1);
+        if (*State & MI_PAGE_PRIVATE)
+            As->CopiedPages--;
         *State = 0;
-        uint64_t Pte = MiUnmapPage(P->DirectoryTableBase, Va);
-        if (Pte & PTE_PRESENT) {
-            MmFreePhysicalPages(Pte & PTE_ADDR_MASK, 1);
-            As->ResidentPages--;
-        }
+        uint64_t *Pte = MiGetPte(P->DirectoryTableBase, Va, false);
+        if (!Pte || !(*Pte & PTE_ADDR_MASK))
+            continue;
+        // A page kept by a NOACCESS or guard protection is not present but
+        // still owned.
+        uint64_t Old = __atomic_exchange_n(Pte, 0, __ATOMIC_ACQ_REL);
+        MiFlushProcessTlb(P, Va, 1);
+        MiReleasePage(Old & PTE_ADDR_MASK);
+        As->ResidentPages--;
     }
 }
 
@@ -186,8 +231,14 @@ NTSTATUS MmCreateProcessAddressSpace(KPROCESS *Process)
     memcpy(Pml4 + 256, Kernel + 256, PAGE_SIZE / 2);
 
     InitializeListHead(&As->VadList);
+    As->Process = Process;
     Process->AddressSpace = As;
     Process->DirectoryTableBase = Pml4Pa;
+
+    KIRQL Old;
+    KeAcquireSpinLock(&MiAddressSpaceListLock, &Old);
+    InsertTailList(&MiAddressSpaceList, &As->Link);
+    KeReleaseSpinLock(&MiAddressSpaceListLock, Old);
     return STATUS_SUCCESS;
 }
 
@@ -202,6 +253,12 @@ static void FreeTables(uint64_t TablePa, int Level)
     MmFreePhysicalPages(TablePa, 1);
 }
 
+static void FreeVad(MMVAD *V)
+{
+    ExFreePoolWithTag(V->PageState, VAD_TAG);
+    ExFreePoolWithTag(V, VAD_TAG);
+}
+
 void MmDeleteProcessAddressSpace(KPROCESS *Process)
 {
     MM_ADDRESS_SPACE *As = Process->AddressSpace;
@@ -210,11 +267,19 @@ void MmDeleteProcessAddressSpace(KPROCESS *Process)
     if ((KeReadCr3() & PTE_ADDR_MASK) == Process->DirectoryTableBase)
         KeBugCheck(KE_STOP_MEMORY_MANAGEMENT, 0x2000, (uint64_t)Process, 0, 0);
 
+    // Out of the trimmer's reach first.
+    KIRQL Old;
+    KeAcquireSpinLock(&MiAddressSpaceListLock, &Old);
+    RemoveEntryList(&As->Link);
+    KeReleaseSpinLock(&MiAddressSpaceListLock, Old);
+
     while (!IsListEmpty(&As->VadList)) {
-        MMVAD *V = CONTAINING_RECORD(RemoveHeadList(&As->VadList), MMVAD, Link);
-        DecommitRange(Process, V, V->Start, V->End);
-        ExFreePoolWithTag(V->PageState, VAD_TAG);
-        ExFreePoolWithTag(V, VAD_TAG);
+        MMVAD *V = CONTAINING_RECORD(As->VadList.Flink, MMVAD, Link);
+        MiReleaseRange(Process, V, V->Start, V->End);
+        MiRemoveVad(As, V);
+        if (V->Section)
+            ObDereferenceObject(V->Section);
+        FreeVad(V);
     }
     uint64_t *Pml4 = MmPhysToVirt(Process->DirectoryTableBase);
     for (unsigned i = 0; i < 256; i++)
@@ -224,6 +289,20 @@ void MmDeleteProcessAddressSpace(KPROCESS *Process)
     Process->DirectoryTableBase = MmGetKernelDirectoryTableBase();
     Process->AddressSpace = NULL;
     ExFreePoolWithTag(As, AS_TAG);
+}
+
+uint64_t MmGetUserPagePhysical(KPROCESS *Process, uint64_t Va)
+{
+    KPROCESS *P = ResolveProcess(Process);
+    MM_ADDRESS_SPACE *As = P->AddressSpace;
+    if (!As || Va > MM_HIGHEST_USER_ADDRESS)
+        return 0;
+    KIRQL Old;
+    KeAcquireSpinLock(&As->Lock, &Old);
+    uint64_t *Pte = MiGetPte(P->DirectoryTableBase, Va, false);
+    uint64_t Pa = (Pte && (*Pte & PTE_PRESENT)) ? (*Pte & PTE_ADDR_MASK) : 0;
+    KeReleaseSpinLock(&As->Lock, Old);
+    return Pa;
 }
 
 // ---------------------------------------------------------------------------
@@ -240,7 +319,8 @@ NTSTATUS MmAllocateVirtualMemory(KPROCESS *Process, void **BaseAddress, size_t *
     if (!(AllocationType & (MEM_COMMIT | MEM_RESERVE)) ||
         (AllocationType & ~(MEM_COMMIT | MEM_RESERVE | MEM_TOP_DOWN | MEM_RESET)))
         return STATUS_INVALID_PARAMETER;
-    if (!ValidProtection(Protect))
+    // Copy-on-write only makes sense for views of sections.
+    if (!ValidProtection(Protect) || IsWriteCopy(Protect))
         return STATUS_INVALID_PAGE_PROTECTION;
     uint64_t Base = (uint64_t)*BaseAddress, Size = *RegionSize;
     if (Size == 0 || Size > MM_HIGHEST_USER_ADDRESS || Base > MM_HIGHEST_USER_ADDRESS)
@@ -261,13 +341,13 @@ NTSTATUS MmAllocateVirtualMemory(KPROCESS *Process, void **BaseAddress, size_t *
                 Status = STATUS_INVALID_PARAMETER;
                 goto Out;
             }
-            if (!RangeIsFree(As, Start, End)) {
+            if (!MiRangeIsFree(As, Start, End)) {
                 Status = STATUS_CONFLICTING_ADDRESSES;
                 goto Out;
             }
         } else {
             uint64_t Bytes = ALIGN_UP(Size, PAGE_SIZE);
-            Start = FindFreeRange(As, Bytes, AllocationType & MEM_TOP_DOWN);
+            Start = MiFindFreeRange(As, Bytes, AllocationType & MEM_TOP_DOWN);
             if (!Start) {
                 Status = STATUS_NO_MEMORY;
                 goto Out;
@@ -287,11 +367,11 @@ NTSTATUS MmAllocateVirtualMemory(KPROCESS *Process, void **BaseAddress, size_t *
         V->AllocationProtect = Protect;
         V->Type = MEM_PRIVATE;
         V->PageState = State;
-        InsertVad(As, V);
+        MiInsertVad(As, V);
         if (AllocationType & MEM_COMMIT) {
-            for (uint64_t i = 0; i < VadPages(V); i++)
-                State[i] = (uint16_t)(PAGE_COMMITTED | Protect);
-            As->CommittedPages += VadPages(V);
+            for (uint64_t i = 0; i < MiVadPages(V); i++)
+                State[i] = (uint16_t)(MI_PAGE_COMMITTED | Protect);
+            AddCommitted(As, (int64_t)MiVadPages(V));
         }
         *BaseAddress = (void *)Start;
         *RegionSize = End - Start;
@@ -302,26 +382,32 @@ NTSTATUS MmAllocateVirtualMemory(KPROCESS *Process, void **BaseAddress, size_t *
     {
         uint64_t Start = ALIGN_DOWN(Base, PAGE_SIZE);
         uint64_t End = ALIGN_UP(Base + Size, PAGE_SIZE);
-        MMVAD *V = Base ? FindVad(As, Start) : NULL;
+        MMVAD *V = Base ? MiFindVad(As, Start) : NULL;
         if (!V || End > V->End) {
             Status = V ? STATUS_CONFLICTING_ADDRESSES : STATUS_MEMORY_NOT_ALLOCATED;
             goto Out;
         }
+        if (V->Type != MEM_PRIVATE) {
+            Status = STATUS_CONFLICTING_ADDRESSES;   // views are committed as a whole
+            goto Out;
+        }
         for (uint64_t Va = Start; Va < End; Va += PAGE_SIZE) {
             uint16_t *S = &V->PageState[(Va - V->Start) / PAGE_SIZE];
-            if (!(*S & PAGE_COMMITTED))
-                As->CommittedPages++;
-            *S = (uint16_t)(PAGE_COMMITTED | Protect);
+            if (!(*S & MI_PAGE_COMMITTED))
+                AddCommitted(As, 1);
+            *S = (uint16_t)(MI_PAGE_COMMITTED | Protect);
             uint64_t *Pte = MiGetPte(P->DirectoryTableBase, Va, false);
             if (Pte && (*Pte & PTE_PRESENT)) {
                 if (!ProtCanRead(Protect) || (Protect & PAGE_GUARD)) {
-                    MmFreePhysicalPages(*Pte & PTE_ADDR_MASK, 1);
+                    uint64_t Pa = *Pte & PTE_ADDR_MASK;
                     *Pte = 0;
+                    MiFlushProcessTlb(P, Va, 1);
+                    MiReleasePage(Pa);
                     As->ResidentPages--;
                 } else {
                     *Pte = (*Pte & PTE_ADDR_MASK) | PteFlags(Protect) | PTE_PRESENT;
+                    MiFlushProcessTlb(P, Va, 1);
                 }
-                MiFlushTlbPage(Va);
             }
         }
         *BaseAddress = (void *)Start;
@@ -343,9 +429,14 @@ NTSTATUS MmFreeVirtualMemory(KPROCESS *Process, void **BaseAddress, size_t *Regi
     KIRQL Old;
     KeAcquireSpinLock(&As->Lock, &Old);
     NTSTATUS Status = STATUS_SUCCESS;
-    MMVAD *V = FindVad(As, Base);
+    MMVAD *V = MiFindVad(As, Base);
     if (!V) {
         Status = STATUS_MEMORY_NOT_ALLOCATED;
+        goto Out;
+    }
+    if (V->Type != MEM_PRIVATE) {
+        // Views go away with NtUnmapViewOfSection only.
+        Status = FreeType == MEM_RELEASE ? STATUS_UNABLE_TO_DELETE_SECTION : STATUS_UNABLE_TO_FREE_VM;
         goto Out;
     }
     if (FreeType == MEM_RELEASE) {
@@ -354,12 +445,11 @@ NTSTATUS MmFreeVirtualMemory(KPROCESS *Process, void **BaseAddress, size_t *Regi
             Status = STATUS_INVALID_PARAMETER;
             goto Out;
         }
-        DecommitRange(P, V, V->Start, V->End);
-        RemoveEntryList(&V->Link);
+        MiReleaseRange(P, V, V->Start, V->End);
+        MiRemoveVad(As, V);
         *BaseAddress = (void *)V->Start;
         *RegionSize = V->End - V->Start;
-        ExFreePoolWithTag(V->PageState, VAD_TAG);
-        ExFreePoolWithTag(V, VAD_TAG);
+        FreeVad(V);
     } else {
         uint64_t Start = ALIGN_DOWN(Base, PAGE_SIZE);
         uint64_t End = Size ? ALIGN_UP(Base + Size, PAGE_SIZE) : V->End;
@@ -371,7 +461,7 @@ NTSTATUS MmFreeVirtualMemory(KPROCESS *Process, void **BaseAddress, size_t *Regi
             Status = STATUS_INVALID_PARAMETER;
             goto Out;
         }
-        DecommitRange(P, V, Start, End);
+        MiReleaseRange(P, V, Start, End);
         *BaseAddress = (void *)Start;
         *RegionSize = End - Start;
     }
@@ -398,31 +488,47 @@ NTSTATUS MmProtectVirtualMemory(KPROCESS *Process, void **BaseAddress, size_t *R
     KIRQL Old;
     KeAcquireSpinLock(&As->Lock, &Old);
     NTSTATUS Status = STATUS_SUCCESS;
-    MMVAD *V = FindVad(As, Start);
+    MMVAD *V = MiFindVad(As, Start);
     if (!V || End > V->End) {
         Status = V ? STATUS_CONFLICTING_ADDRESSES : STATUS_MEMORY_NOT_ALLOCATED;
         goto Out;
     }
+    uint32_t Stored = NewProtect;
+    if (V->Type == MEM_PRIVATE) {
+        if (IsWriteCopy(NewProtect)) {
+            Status = STATUS_INVALID_PAGE_PROTECTION;
+            goto Out;
+        }
+    } else if (!NT_SUCCESS(Status = ViewProtection(V, NewProtect, &Stored))) {
+        goto Out;
+    }
     for (uint64_t Va = Start; Va < End; Va += PAGE_SIZE)
-        if (!(V->PageState[(Va - V->Start) / PAGE_SIZE] & PAGE_COMMITTED)) {
+        if (!(V->PageState[(Va - V->Start) / PAGE_SIZE] & MI_PAGE_COMMITTED)) {
             Status = STATUS_NOT_COMMITTED;
             goto Out;
         }
     if (OldProtect)
-        *OldProtect = V->PageState[(Start - V->Start) / PAGE_SIZE] & 0x7FF;
+        *OldProtect = V->PageState[(Start - V->Start) / PAGE_SIZE] & MI_PROTECT_MASK;
     for (uint64_t Va = Start; Va < End; Va += PAGE_SIZE) {
-        V->PageState[(Va - V->Start) / PAGE_SIZE] = (uint16_t)(PAGE_COMMITTED | NewProtect);
-        uint64_t *Pte = MiGetPte(P->DirectoryTableBase, Va, false);
-        if (Pte && (*Pte & PTE_PRESENT)) {
-            if (!ProtCanRead(NewProtect) || (NewProtect & PAGE_GUARD))
-                *Pte &= ~PTE_PRESENT;       // keep the page, fault on access
-            else
-                *Pte = (*Pte & PTE_ADDR_MASK) | PteFlags(NewProtect) | PTE_PRESENT;
-            MiFlushTlbPage(Va);
-        } else if (Pte && (*Pte & PTE_ADDR_MASK) && ProtCanRead(NewProtect) && !(NewProtect & PAGE_GUARD)) {
-            *Pte = (*Pte & PTE_ADDR_MASK) | PteFlags(NewProtect) | PTE_PRESENT;
-            MiFlushTlbPage(Va);
+        uint16_t *State = &V->PageState[(Va - V->Start) / PAGE_SIZE];
+        uint32_t Protect = Stored;
+        // A page already copied stays private: "write by copy" is plain
+        // "read/write" for it.
+        if (*State & MI_PAGE_PRIVATE) {
+            if ((Protect & 0xFF) == PAGE_WRITECOPY)
+                Protect = (Protect & ~0xFFu) | PAGE_READWRITE;
+            else if ((Protect & 0xFF) == PAGE_EXECUTE_WRITECOPY)
+                Protect = (Protect & ~0xFFu) | PAGE_EXECUTE_READWRITE;
         }
+        *State = (uint16_t)((*State & (MI_PAGE_COMMITTED | MI_PAGE_PRIVATE)) | Protect);
+        uint64_t *Pte = MiGetPte(P->DirectoryTableBase, Va, false);
+        if (!Pte || !(*Pte & PTE_ADDR_MASK))
+            continue;
+        if (!ProtCanRead(Protect) || (Protect & PAGE_GUARD))
+            *Pte &= ~PTE_PRESENT;           // keep the page, fault on access
+        else
+            *Pte = (*Pte & PTE_ADDR_MASK) | MiPteFlags(V, *State) | PTE_PRESENT;
+        MiFlushProcessTlb(P, Va, 1);
     }
     *BaseAddress = (void *)Start;
     *RegionSize = End - Start;
@@ -442,7 +548,7 @@ NTSTATUS MmQueryVirtualMemory(KPROCESS *Process, const void *Address, MEMORY_BAS
 
     KIRQL Old;
     KeAcquireSpinLock(&As->Lock, &Old);
-    MMVAD *V = FindVad(As, A);
+    MMVAD *V = MiFindVad(As, A);
     if (!V) {
         // Free region up to the next VAD.
         uint64_t Next = MM_HIGHEST_USER_ADDRESS + 1;
@@ -458,16 +564,18 @@ NTSTATUS MmQueryVirtualMemory(KPROCESS *Process, const void *Address, MEMORY_BAS
         Info->State = MEM_FREE;
         Info->Protect = PAGE_NOACCESS;
     } else {
-        uint16_t First = V->PageState[(A - V->Start) / PAGE_SIZE];
+        // A region is a run of pages with the same state and protection
+        // (whether a page was copied does not matter).
+        uint16_t First = V->PageState[(A - V->Start) / PAGE_SIZE] & ~MI_PAGE_PRIVATE;
         uint64_t End = A;
-        while (End < V->End && V->PageState[(End - V->Start) / PAGE_SIZE] == First)
+        while (End < V->End && (V->PageState[(End - V->Start) / PAGE_SIZE] & ~MI_PAGE_PRIVATE) == First)
             End += PAGE_SIZE;
         Info->BaseAddress = (void *)A;
         Info->AllocationBase = (void *)V->Start;
         Info->AllocationProtect = V->AllocationProtect;
         Info->RegionSize = End - A;
-        Info->State = (First & PAGE_COMMITTED) ? MEM_COMMIT : MEM_RESERVE;
-        Info->Protect = (First & PAGE_COMMITTED) ? (First & 0x7FFu) : 0;
+        Info->State = (First & MI_PAGE_COMMITTED) ? MEM_COMMIT : MEM_RESERVE;
+        Info->Protect = (First & MI_PAGE_COMMITTED) ? (First & MI_PROTECT_MASK) : 0;
         Info->Type = V->Type;
     }
     KeReleaseSpinLock(&As->Lock, Old);
@@ -483,6 +591,37 @@ NTSTATUS MmQueryVirtualMemory(KPROCESS *Process, const void *Address, MEMORY_BAS
 #define PF_USER    0x04
 #define PF_FETCH   0x10
 
+// Gives the process its own copy of a copy-on-write view page. Caller holds
+// As->Lock. Source is the section's page (referenced by the PTE, or by the
+// caller if the PTE is empty).
+static NTSTATUS CopyOnWrite(KPROCESS *P, MMVAD *V, uint64_t Va, uint64_t *Pte, uint64_t Source, bool Mapped)
+{
+    MM_ADDRESS_SPACE *As = P->AddressSpace;
+    uint16_t *State = &V->PageState[(Va - V->Start) / PAGE_SIZE];
+    uint64_t Copy = MmAllocatePhysicalPages(1);
+    if (!Copy)
+        return STATUS_NO_MEMORY;
+    memcpy(MmPhysToVirt(Copy), MmPhysToVirt(Source), PAGE_SIZE);
+
+    // From now on the page reads as plain read/write (or execute/read/write).
+    uint32_t Protect = *State & MI_PROTECT_MASK;
+    if ((Protect & 0xFF) == PAGE_WRITECOPY)
+        Protect = (Protect & ~0xFFu) | PAGE_READWRITE;
+    else if ((Protect & 0xFF) == PAGE_EXECUTE_WRITECOPY)
+        Protect = (Protect & ~0xFFu) | PAGE_EXECUTE_READWRITE;
+    *State = (uint16_t)(MI_PAGE_COMMITTED | MI_PAGE_PRIVATE | Protect);
+    As->CopiedPages++;
+    MiNotePrivate(As);
+
+    *Pte = Copy | MiPteFlags(V, *State) | PTE_PRESENT;
+    if (!Mapped)
+        MiNoteResident(As);
+    MiFlushProcessTlb(P, Va, 1);
+    MiReleasePage(Source);
+    MI_COUNT(CopyOnWriteFaults, 1);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS UserFault(uint64_t ErrorCode, uint64_t Address, KPROCESSOR_MODE Mode)
 {
     KTHREAD *Thread = KeGetCurrentThread();
@@ -494,15 +633,20 @@ static NTSTATUS UserFault(uint64_t ErrorCode, uint64_t Address, KPROCESSOR_MODE 
         KeBugCheck(KE_STOP_IRQL_NOT_LESS_OR_EQUAL, Address, KeGetCurrentIrql(), ErrorCode, 0x50);
 
     uint64_t Va = ALIGN_DOWN(Address, PAGE_SIZE);
+    bool Write = ErrorCode & PF_WRITE;
+    bool TrimmedOnce = false;
+Retry:;
     KIRQL Old;
     KeAcquireSpinLock(&As->Lock, &Old);
+    As->PageFaults++;
+    MI_COUNT(PageFaults, 1);
     NTSTATUS Status = STATUS_ACCESS_VIOLATION;
-    MMVAD *V = FindVad(As, Va);
+    MMVAD *V = MiFindVad(As, Va);
     if (!V)
         goto Out;
     uint16_t *State = &V->PageState[(Va - V->Start) / PAGE_SIZE];
-    uint32_t Prot = *State & 0x7FF;
-    if (!(*State & PAGE_COMMITTED) || !ProtCanRead(Prot))
+    uint32_t Prot = *State & MI_PROTECT_MASK;
+    if (!(*State & MI_PAGE_COMMITTED) || !ProtCanRead(Prot))
         goto Out;
 
     if (Prot & PAGE_GUARD) {
@@ -514,9 +658,9 @@ static NTSTATUS UserFault(uint64_t ErrorCode, uint64_t Address, KPROCESSOR_MODE 
         if (Va >= Thread->UserStackReserveBase && Va < Thread->UserStackBase) {
             if (Va - PAGE_SIZE >= V->Start && Va - PAGE_SIZE >= Thread->UserStackReserveBase) {
                 uint16_t *Below = State - 1;
-                if (!(*Below & PAGE_COMMITTED))
-                    As->CommittedPages++;
-                *Below = (uint16_t)(PAGE_COMMITTED | PAGE_READWRITE | PAGE_GUARD);
+                if (!(*Below & MI_PAGE_COMMITTED))
+                    AddCommitted(As, 1);
+                *Below = (uint16_t)(MI_PAGE_COMMITTED | PAGE_READWRITE | PAGE_GUARD);
                 Status = STATUS_SUCCESS;     // retry the access on the now normal page
             } else {
                 Status = STATUS_STACK_OVERFLOW;
@@ -526,7 +670,7 @@ static NTSTATUS UserFault(uint64_t ErrorCode, uint64_t Address, KPROCESSOR_MODE 
             goto Out;
     }
 
-    if ((ErrorCode & PF_WRITE) && !ProtCanWrite(Prot))
+    if (Write && !ProtCanWrite(Prot))
         goto Out;
     if ((ErrorCode & PF_FETCH) && !ProtCanExecute(Prot))
         goto Out;
@@ -537,39 +681,115 @@ static NTSTATUS UserFault(uint64_t ErrorCode, uint64_t Address, KPROCESSOR_MODE 
         goto Out;
     }
     if (*Pte & PTE_PRESENT) {
+        if (Write && !(*Pte & PTE_WRITE) && MiIsCopyOnWrite(V, *State)) {
+            Status = CopyOnWrite(P, V, Va, Pte, *Pte & PTE_ADDR_MASK, true);
+            goto Out;
+        }
+        // A kernel access to a present page that is allowed by the VAD is an
+        // SMAP violation: let the caller's fixup (if any) decide.
+        if (Mode == KernelMode && (ErrorCode & PF_PRESENT)) {
+            Status = STATUS_ACCESS_VIOLATION;
+            goto Out;
+        }
         // Present and allowed by the VAD: another thread resolved it, or the
         // protection was relaxed. Refresh the PTE and retry.
-        *Pte = (*Pte & PTE_ADDR_MASK) | PteFlags(Prot) | PTE_PRESENT;
-        MiFlushTlbPage(Va);
+        *Pte = (*Pte & PTE_ADDR_MASK) | MiPteFlags(V, *State) | PTE_PRESENT;
+        MiFlushProcessTlb(P, Va, 1);
         Status = STATUS_SUCCESS;
         goto Out;
     }
+
     uint64_t Pa = *Pte & PTE_ADDR_MASK;     // kept by a NOACCESS/guard protect
-    if (!Pa) {
+    if (Pa) {
+        *Pte = Pa | MiPteFlags(V, *State) | PTE_PRESENT;
+        MiFlushProcessTlb(P, Va, 1);
+        Status = STATUS_SUCCESS;            // a write to a copy-on-write page faults again
+        goto Out;
+    }
+
+    if (V->Type == MEM_PRIVATE) {
         Pa = MmAllocatePhysicalPages(1);
         if (!Pa) {
             Status = STATUS_NO_MEMORY;
             goto Out;
         }
         memset(MmPhysToVirt(Pa), 0, PAGE_SIZE);
-        As->ResidentPages++;
+        MI_COUNT(DemandZeroFaults, 1);
+    } else {
+        uint64_t Index = V->FirstPage + (Va - V->Start) / PAGE_SIZE;
+        Status = MiAcquireSegmentPage(V->Segment, Index, false, &Pa);
+        if (Status == STATUS_PENDING) {
+            // The page must be read from its file: drop the lock (the view's
+            // section stays referenced), read it, then retry the fault.
+            SECTION *Section = V->Section;
+            ObReferenceObject(Section);
+            KeReleaseSpinLock(&As->Lock, Old);
+            Status = MiAcquireSegmentPage(Section->Segment, Index, true, &Pa);
+            if (NT_SUCCESS(Status))
+                MiReleasePage(Pa);           // the segment keeps it
+            ObDereferenceObject(Section);
+            if (NT_SUCCESS(Status))
+                goto Retry;
+            return Status;
+        }
+        if (!NT_SUCCESS(Status))
+            goto Out;
+        if (Write && MiIsCopyOnWrite(V, *State)) {
+            Status = CopyOnWrite(P, V, Va, Pte, Pa, false);
+            goto Out;
+        }
     }
-    *Pte = Pa | PteFlags(Prot) | PTE_PRESENT;
-    MiFlushTlbPage(Va);
+    *Pte = Pa | MiPteFlags(V, *State) | PTE_PRESENT;
+    MiNoteResident(As);
+    MiFlushProcessTlb(P, Va, 1);
     Status = STATUS_SUCCESS;
 Out:
     KeReleaseSpinLock(&As->Lock, Old);
+    if (Status == STATUS_NO_MEMORY && !TrimmedOnce) {
+        // Out of pages: take back what can be taken from working sets and
+        // the file cache, then try once more.
+        TrimmedOnce = true;
+        MmTrimWorkingSets(NULL, MM_TRIM_ALL | MM_TRIM_ZERO_PAGES);
+        MmTrimSectionCache();
+        goto Retry;
+    }
     return Status;
 }
 
 NTSTATUS MmAccessFault(uint64_t ErrorCode, uint64_t Address, KPROCESSOR_MODE Mode, KTRAP_FRAME *Frame)
 {
     if (Address < MM_USER_PROBE_ADDRESS) {
-        // A kernel access to a present user page is an SMAP violation or a
-        // write to a read-only page: let the caller's fixup (if any) decide.
-        if (Mode == KernelMode && (ErrorCode & PF_PRESENT))
+        // A kernel read of a present user page can only be an SMAP
+        // violation; a kernel write may hit a copy-on-write page (copy
+        // routines writing to a view), UserFault tells them apart.
+        if (Mode == KernelMode && (ErrorCode & PF_PRESENT) && !(ErrorCode & PF_WRITE))
             return STATUS_ACCESS_VIOLATION;
         return UserFault(ErrorCode, Address, Mode);
     }
     return STATUS_ACCESS_VIOLATION;         // kernel space is never demand paged
+}
+
+// ---------------------------------------------------------------------------
+// Counters
+// ---------------------------------------------------------------------------
+
+NTSTATUS MmQueryProcessVmCounters(KPROCESS *Process, VM_COUNTERS_EX *C)
+{
+    KPROCESS *P = ResolveProcess(Process);
+    MM_ADDRESS_SPACE *As = P->AddressSpace;
+    if (!As)
+        return STATUS_INVALID_PARAMETER;
+    memset(C, 0, sizeof(*C));
+    KIRQL Old;
+    KeAcquireSpinLock(&As->Lock, &Old);
+    C->PeakVirtualSize = As->PeakVirtualSize;
+    C->VirtualSize = As->VirtualSize;
+    C->PageFaultCount = (uint32_t)As->PageFaults;
+    C->PeakWorkingSetSize = As->PeakResidentPages * PAGE_SIZE;
+    C->WorkingSetSize = As->ResidentPages * PAGE_SIZE;
+    C->PagefileUsage = (As->CommittedPages + As->CopiedPages) * PAGE_SIZE;
+    C->PeakPagefileUsage = As->PeakPrivatePages * PAGE_SIZE;
+    C->PrivateUsage = C->PagefileUsage;
+    KeReleaseSpinLock(&As->Lock, Old);
+    return STATUS_SUCCESS;
 }

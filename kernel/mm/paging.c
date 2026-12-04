@@ -159,6 +159,22 @@ void MiFlushTlbPage(uint64_t Va)
     KeInvalidatePage(Va);
 }
 
+// One processor for now: only the current address space (and the kernel
+// half) can have TLB entries, since loading CR3 drops the non-global ones.
+// With several processors this becomes a TLB shootdown to every processor
+// running in Process.
+void MiFlushProcessTlb(KPROCESS *Process, uint64_t Va, uint64_t Pages)
+{
+    if (Process && Process != KeGetCurrentThread()->ActiveProcess)
+        return;
+    if (Process && Pages > 32) {            // user pages are never global
+        KeWriteCr3(KeReadCr3());
+        return;
+    }
+    for (uint64_t i = 0; i < Pages; i++)
+        KeInvalidatePage(Va + i * PAGE_SIZE);
+}
+
 bool MiMapPage(uint64_t Pml4Pa, uint64_t Va, uint64_t Pa, uint64_t Flags)
 {
     bool Kernel = Va >= MM_USER_PROBE_ADDRESS;

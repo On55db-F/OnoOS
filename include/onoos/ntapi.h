@@ -48,6 +48,20 @@ NTSYSAPI NTSTATUS NtOpenEvent(HANDLE *EventHandle, ACCESS_MASK DesiredAccess,
 NTSYSAPI NTSTATUS NtSetEvent(HANDLE EventHandle, LONG *PreviousState);
 NTSYSAPI NTSTATUS NtResetEvent(HANDLE EventHandle, LONG *PreviousState);
 NTSYSAPI NTSTATUS NtClearEvent(HANDLE EventHandle);
+NTSYSAPI NTSTATUS NtCreateSection(HANDLE *SectionHandle, ACCESS_MASK DesiredAccess,
+                                  const OBJECT_ATTRIBUTES *ObjectAttributes, const LARGE_INTEGER *MaximumSize,
+                                  ULONG SectionPageProtection, ULONG AllocationAttributes, HANDLE FileHandle);
+NTSYSAPI NTSTATUS NtOpenSection(HANDLE *SectionHandle, ACCESS_MASK DesiredAccess,
+                                const OBJECT_ATTRIBUTES *ObjectAttributes);
+NTSYSAPI NTSTATUS NtMapViewOfSection(HANDLE SectionHandle, HANDLE ProcessHandle, void **BaseAddress,
+                                     ULONG_PTR ZeroBits, SIZE_T CommitSize, LARGE_INTEGER *SectionOffset,
+                                     SIZE_T *ViewSize, SECTION_INHERIT InheritDisposition, ULONG AllocationType,
+                                     ULONG Win32Protect);
+NTSYSAPI NTSTATUS NtUnmapViewOfSection(HANDLE ProcessHandle, void *BaseAddress);
+NTSYSAPI NTSTATUS NtQuerySection(HANDLE SectionHandle, ULONG SectionInformationClass, void *SectionInformation,
+                                 SIZE_T Length, SIZE_T *ReturnLength);
+NTSYSAPI NTSTATUS NtQueryInformationProcess(HANDLE ProcessHandle, ULONG ProcessInformationClass,
+                                            void *ProcessInformation, ULONG Length, ULONG *ReturnLength);
 
 // NtQueryVirtualMemory information classes, NtDuplicateObject options.
 #define MemoryBasicInformation    0

@@ -37,4 +37,19 @@ extern OBJECT_TYPE *ExSemaphoreObjectType;
 extern OBJECT_TYPE *ExTimerObjectType;
 void ExInitializeExecutiveObjects(void);
 
+// System service helpers (ex/obsvc.c). ExCaptureObjectAttributes copies
+// user-mode OBJECT_ATTRIBUTES and the name they point to into Captured
+// (*Attributes is NULL for a NULL user pointer); release with
+// ExReleaseObjectAttributes. ExReturnHandle writes a new handle to user
+// memory, closing it if that fails, and returns Status or the copy error.
+typedef struct {
+    OBJECT_ATTRIBUTES Attributes;
+    UNICODE_STRING Name;
+} EX_CAPTURED_ATTRIBUTES;
+
+NTSTATUS ExCaptureObjectAttributes(const OBJECT_ATTRIBUTES *User, EX_CAPTURED_ATTRIBUTES *Captured,
+                                   const OBJECT_ATTRIBUTES **Attributes);
+void ExReleaseObjectAttributes(EX_CAPTURED_ATTRIBUTES *Captured);
+NTSTATUS ExReturnHandle(HANDLE *UserHandle, HANDLE Handle, NTSTATUS Status);
+
 #endif

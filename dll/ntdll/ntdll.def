@@ -9,18 +9,24 @@ EXPORTS
     NtClearEvent
     NtClose
     NtCreateEvent
+    NtCreateSection
     NtDelayExecution
     NtDisplayString
     NtDuplicateObject
     NtFreeVirtualMemory
+    NtMapViewOfSection
     NtOpenEvent
+    NtOpenSection
     NtProtectVirtualMemory
+    NtQueryInformationProcess
+    NtQuerySection
     NtQuerySystemTime
     NtQueryVirtualMemory
     NtResetEvent
     NtSetEvent
     NtTerminateProcess
     NtTerminateThread
+    NtUnmapViewOfSection
     NtWaitForMultipleObjects
     NtWaitForSingleObject
     NtYieldExecution
@@ -28,18 +34,24 @@ EXPORTS
     ZwClearEvent=NtClearEvent
     ZwClose=NtClose
     ZwCreateEvent=NtCreateEvent
+    ZwCreateSection=NtCreateSection
     ZwDelayExecution=NtDelayExecution
     ZwDisplayString=NtDisplayString
     ZwDuplicateObject=NtDuplicateObject
     ZwFreeVirtualMemory=NtFreeVirtualMemory
+    ZwMapViewOfSection=NtMapViewOfSection
     ZwOpenEvent=NtOpenEvent
+    ZwOpenSection=NtOpenSection
     ZwProtectVirtualMemory=NtProtectVirtualMemory
+    ZwQueryInformationProcess=NtQueryInformationProcess
+    ZwQuerySection=NtQuerySection
     ZwQuerySystemTime=NtQuerySystemTime
     ZwQueryVirtualMemory=NtQueryVirtualMemory
     ZwResetEvent=NtResetEvent
     ZwSetEvent=NtSetEvent
     ZwTerminateProcess=NtTerminateProcess
     ZwTerminateThread=NtTerminateThread
+    ZwUnmapViewOfSection=NtUnmapViewOfSection
     ZwWaitForMultipleObjects=NtWaitForMultipleObjects
     ZwWaitForSingleObject=NtWaitForSingleObject
     ZwYieldExecution=NtYieldExecution

@@ -9,7 +9,8 @@ Everything here was written for OnoOS from public documentation:
 - Intel 64 and IA-32 Architectures Software Developer's Manual, vol. 3 (paging, PAT, SMEP/SMAP, APIC, interrupts, TSS) and the AMD64 Architecture Programmer's Manual;
 - Intel 82093AA IOAPIC datasheet, Intel 8254 PIT datasheet, the PC/AT CMOS RTC and port 0x61 conventions;
 - ACPI specification 6.5 (MADT);
-- Microsoft Learn: the Windows driver documentation (IRQLs, spin locks, DPCs, dispatcher objects, `KeWaitFor*`, timers, work items, object manager, handles, object names and directories, `OBJECT_ATTRIBUTES`) and the documented native API semantics (`NtAllocateVirtualMemory`, `NtFreeVirtualMemory`, `NtProtectVirtualMemory`, `NtQueryVirtualMemory`, `NTSTATUS` values);
+- Microsoft Learn: the Windows driver documentation (IRQLs, spin locks, DPCs, dispatcher objects, `KeWaitFor*`, timers, work items, object manager, handles, object names and directories, `OBJECT_ATTRIBUTES`) and the documented native API semantics (`NtAllocateVirtualMemory`, `NtFreeVirtualMemory`, `NtProtectVirtualMemory`, `NtQueryVirtualMemory`, `ZwCreateSection`, `ZwOpenSection`, `ZwMapViewOfSection`, `ZwUnmapViewOfSection`, `NtQueryInformationProcess`, `CreateFileMapping`/`MapViewOfFile` protection rules, `PROCESS_MEMORY_COUNTERS_EX`, `NTSTATUS` values);
+- the Microsoft *PE Format* specification (image layout, section characteristics, base relocations);
 - the book *Windows Internals* for the general NT design.
 
 No code from Windows, ReactOS, Wine or any other NT reimplementation was used or read. The structures are OnoOS's own; they follow NT names and semantics but are not binary compatible with Windows kernel structures, which matters to no one but kernel code.
@@ -45,7 +46,33 @@ No code from Windows, ReactOS, Wine or any other NT reimplementation was used or
 - The PAT is programmed so that `MmNonCached` maps uncached, `MmWriteCombined` write-combining.
 - User space is described by VADs: one per reservation (64 KiB aligned), with each page's commit state and protection. Committed pages get a zeroed physical page on first touch. Guard pages are one-shot; inside the thread's user stack reservation a guard-page fault grows the stack by one page, and the end of the reservation gives `STATUS_STACK_OVERFLOW`.
 - The kernel touches user memory only through `MmCopyFromUser`, `MmCopyToUser` and `MmZeroUser`. They check the range, set `RFLAGS.AC` for SMAP, and turn an unresolvable fault (including a non-canonical pointer) into `STATUS_ACCESS_VIOLATION` instead of a crash.
-- Not yet implemented: paging to disk, sections and mapped files, copy-on-write, large pages for user memory.
+- Physical pages have a reference count next to the allocation bitmap (`MiReferencePage`/`MiReleasePage`): 1 when allocated, one more for every extra user (a section that keeps the page, each process that maps it). A page is freed when the count reaches zero.
+- Not yet implemented: paging to disk (there is no page file or swap partition yet), large pages for user memory, ASLR.
+
+## Sections, mapped files and copy-on-write
+
+Code: `kernel/mm/section.c`, `kernel/mm/sectsvc.c`, the fault path in `kernel/mm/virtual.c`.
+
+- A **section** is an object of type `Section`. Its body points to a **segment**: one prototype physical page per page of the section, allocated on first touch and shared by every view. Three kinds:
+  - **memory-backed** (`NtCreateSection` with no file): shared memory, zero-filled, kept until the last section object and view are gone;
+  - **file** (data view of a file, kernel API `MmCreateSection` with a `FILE_OBJECT`): pages are read from the file on first touch. The file systems are read-only for now, so file sections can be mapped read-only, executable or write-copy, never written through (`STATUS_ACCESS_DENIED`);
+  - **image** (`SEC_IMAGE`, kernel API `MmCreateImageSection`): a PE32+ file laid out as in memory. Each page knows which file bytes it holds and its protection (headers read-only, code execute-read, writable sections **write-copy**, W^X enforced). Image segments are **cached by path**, so every process that maps `NTDLL.DLL` uses the same physical pages for it.
+- **Views** are VADs of type `MEM_MAPPED` or `MEM_IMAGE` that reference their section. View rules follow `CreateFileMapping`/`MapViewOfFile`: a read/write view needs a writable section, an executable view an executable section, read-only and write-copy views are always possible; the handle must grant the matching `SECTION_MAP_*` rights. The section offset is rounded down to 64 KiB and a view size of 0 maps to the end. An image goes to its preferred base when free; otherwise it is mapped elsewhere and `STATUS_IMAGE_NOT_AT_BASE` is returned.
+- **Copy-on-write:** a write-copy page is mapped read-only while it is still the section's page. The first write (from user mode, or from the kernel's user-copy routines) faults; the fault handler copies the page, maps the copy writable and marks the page private, and the protection then reads as `PAGE_READWRITE`. `NtProtectVirtualMemory` on a view without shared write access turns read/write into write-copy, as on Windows.
+- **Process creation uses image sections** (`ps/create.c`): the kernel opens the image section of each module (`PsOpenSystemImageSection`), reads its imports and exports through a read-only kernel view (`MmMapViewInSystemSpace`), and maps an image view in the new process. An image that cannot go to its preferred base is relocated in place (`MiRelocateImageView`): only the pages with fixups become private copies.
+- Reading a page from a file happens at `PASSIVE_LEVEL`/`APC_LEVEL`: the fault handler drops the address-space lock, reads the page into the segment (one reader per segment, `Segment.FillLock`), then retries the fault. A read error raises `STATUS_IN_PAGE_ERROR`.
+- User mode cannot open files yet, so `NtCreateSection` accepts memory-backed sections only (a file handle returns `STATUS_NOT_IMPLEMENTED`). `NtQuerySection` supports `SectionBasicInformation`.
+
+## Working sets without a page file
+
+Code: `kernel/mm/wsmgr.c`.
+
+- The working set of a process is its resident user pages. Without a page file a page can only be taken from a process if it can come back without loss: a page of a section that the process has not copied (the section keeps it), or a private page that holds only zeroes (it becomes demand-zero again). Written private data stays resident.
+- Pages are **aged** with the accessed bit of their PTE: one pass clears it, a later pass trims the pages that were not touched in between (a clock approximation of least recently used).
+- The **working-set manager** thread checks free memory every second. Below 2x the low-water mark (1/32 of memory, at least 2 MiB) it ages every process; below the mark it trims unused pages, reclaims all-zero pages and frees the **section cache** (clean file and image pages that no process maps), which are read again from the file on the next touch. A fault that finds no free page does the same once before failing.
+- All TLB invalidations of another process go through `MiFlushProcessTlb(Process, Va, Pages)`, which becomes a TLB shootdown on multiprocessor systems.
+- **Statistics:** `MmQuerySystemStatistics` (free, committed and shared pages, section and cache pages, faults by kind, copies, page reads, trimmed and reclaimed pages; printed at the end of the boot) and, per process, `NtQueryInformationProcess(ProcessVmCounters)` (`VM_COUNTERS_EX`: virtual size, working set and peaks, page faults, private usage).
+- **Later:** a page file or swap partition for modified private pages, writable file mappings once the file systems can write, commit charge limits.
 
 ## Object manager
 
@@ -57,4 +84,4 @@ No code from Windows, ReactOS, Wine or any other NT reimplementation was used or
 
 ## Tests
 
-Every boot runs self-tests for these components (about 60 checks, see `ke/init.c`, `ke/selftest.c`, `ob/obtest.c`). They include a ring 3 thread in a new process, preemption and round robin, waits with timeouts, mutex abandonment, timers, demand paging, protection changes, safe user copies, name lookup through symbolic links and handle inheritance. A failing check stops the system with `BOOT_SELF_TEST_FAILED`, so the CI boot test catches regressions.
+Every boot runs self-tests for these components (about 85 checks, see `ke/init.c`, `ke/selftest.c`, `ob/obtest.c`, `mm/mmtest.c`). They include a ring 3 thread in a new process, preemption and round robin, waits with timeouts, mutex abandonment, timers, demand paging, protection changes, safe user copies, name lookup through symbolic links and handle inheritance, shared memory between two processes, two processes running `NTDLL.DLL` from the same physical pages, copy-on-write after a write (image data, write-copy views, relocated images), file views read on demand, working-set trimming and refaults, zero-page reclaim, the section cache and the memory counters, with a check that no page leaks. `onoinit` repeats the section checks from user mode. A failing check stops the system with `BOOT_SELF_TEST_FAILED`, so the CI boot test catches regressions.

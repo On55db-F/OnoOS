@@ -31,6 +31,10 @@ add_executable(onokrnl
     mm/virtual.c
     mm/image.c
     mm/vmsvc.c
+    mm/section.c
+    mm/sectsvc.c
+    mm/wsmgr.c
+    mm/mmtest.c
     ex/pool.c
     ex/worker.c
     ex/exobj.c
@@ -43,6 +47,7 @@ add_executable(onokrnl
     ps/create.c
     ps/psmgr.c
     ps/sysfile.c
+    ps/psquery.c
     rtl/string.c
     rtl/print.c
     vid/fbcon.c

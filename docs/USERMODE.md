@@ -14,6 +14,7 @@ Services so far:
 
 - processes and threads: `NtTerminateProcess`, `NtTerminateThread` (the current process/thread only), `NtYieldExecution`, `NtDelayExecution`;
 - memory: `NtAllocateVirtualMemory`, `NtFreeVirtualMemory`, `NtProtectVirtualMemory`, `NtQueryVirtualMemory` (`MemoryBasicInformation`);
+- sections: `NtCreateSection` (memory-backed), `NtOpenSection`, `NtMapViewOfSection`, `NtUnmapViewOfSection`, `NtQuerySection` (`SectionBasicInformation`); `NtQueryInformationProcess` (`ProcessVmCounters`);
 - objects and waits: `NtClose`, `NtDuplicateObject`, `NtWaitForSingleObject`, `NtWaitForMultipleObjects`, `NtCreateEvent`, `NtOpenEvent`, `NtSetEvent`, `NtResetEvent`, `NtClearEvent`;
 - other: `NtDisplayString`, `NtQuerySystemTime`.
 
@@ -24,7 +25,7 @@ Handles are checked by the object manager with the caller's granted access; `OBJ
 `PsCreateUserProcess("ONOINIT.EXE")`:
 
 1. Creates the process and thread objects (`EPROCESS`/`ETHREAD`, with the kernel's `KPROCESS`/`KTHREAD` first), the address space and the handle table.
-2. Maps `NTDLL.DLL`, the executable, and every DLL they import, recursively (`kernel/mm/image.c`): headers validated, sections laid out, mapped at the preferred base if free or relocated otherwise (`IMAGE_REL_BASED_DIR64`), then each section gets its protection. **W^X:** a section that asks to be writable and executable is mapped without execute. **x86-64 only:** 32-bit images are refused with a clear message.
+2. Maps `NTDLL.DLL`, the executable, and every DLL they import, recursively, as **image sections** (`kernel/mm/section.c`, `kernel/mm/image.c`): headers validated, one cached segment per file so that all processes share the pages, an image view at the preferred base if free or elsewhere with the relocations applied in place (`IMAGE_REL_BASED_DIR64`; only the pages with fixups become private copies). Each page has its section's protection; writable sections are copy-on-write. **W^X:** a section that asks to be writable and executable is mapped without execute. **x86-64 only:** 32-bit images are refused with a clear message.
 3. Allocates the PEB, the TEB of the first thread (documented x64 offsets: `GS:[0x30]` = TEB, `GS:[0x60]` = PEB) and the user stack: `SizeOfStackReserve` reserved, `SizeOfStackCommit` committed at the top with a guard page below; the memory manager grows the stack on guard-page faults.
 4. Writes a read-only `ONOOS_START_INFO` page (`include/onoos/peb.h`) listing the mapped modules, dependencies first.
 5. Starts the first thread at `ntdll!LdrInitializeThunk` with `RCX` = the start information.
@@ -41,10 +42,10 @@ System files come from `\ONOOS\SYSTEM\` on the boot volume (`\SystemRoot\SYSTEM\
 
 ## The first process: onoinit
 
-`programs/onoinit` is a native program (subsystem `NATIVE`), the first user-mode process, in the spirit of a session manager. Today it prints through `NtDisplayString`, checks its PEB/TEB, allocates, uses, protects and frees virtual memory, recurses deep enough to make its stack grow, and exits with `STATUS_SUCCESS`. The kernel then prints `OnoOS: boot complete`. If it fails, the kernel stops with a bug check, as Windows does when its session manager fails.
+`programs/onoinit` is a native program (subsystem `NATIVE`), the first user-mode process, in the spirit of a session manager. Today it prints through `NtDisplayString`, checks its PEB/TEB, allocates, uses, protects and frees virtual memory, shares memory between views of a named section (`NtCreateSection`, `NtOpenSection`, `NtMapViewOfSection`, copy-on-write view, `NtQuerySection`, `NtUnmapViewOfSection`), reads its memory counters (`NtQueryInformationProcess`), recurses deep enough to make its stack grow, and exits with `STATUS_SUCCESS`. The kernel then prints `OnoOS: boot complete`. If it fails, the kernel stops with a bug check, as Windows does when its session manager fails.
 
 ## Not done yet
 
-- `NtCreateSection`/`NtMapViewOfSection` and loading DLLs at run time (`LdrLoadDll`), shared image pages, `PEB_LDR_DATA` module lists, TLS callbacks, ASLR.
+- Loading DLLs at run time (`LdrLoadDll`, which needs file handles in user mode to create image sections), `PEB_LDR_DATA` module lists, TLS callbacks, ASLR.
 - `NtCreateUserProcess`/`NtCreateThreadEx`, more than one thread per process, terminating another process.
 - User-mode exception dispatch (`KiUserExceptionDispatcher`), APCs.

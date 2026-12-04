@@ -8,6 +8,7 @@
 
 #include <onoos/ps.h>
 #include <onoos/io.h>
+#include <onoos/mm.h>
 
 static const LB_BOOT_FILE *PspBootFiles;
 static uint32_t PspBootFileCount;
@@ -64,6 +65,36 @@ NTSTATUS PspReadSystemFile(const char *Name, const void **Data, uint64_t *Size)
             *Data = MmPhysToVirt(PspBootFiles[i].PhysicalBase);
             *Size = PspBootFiles[i].Size;
             return STATUS_SUCCESS;
+        }
+    }
+    return Status;
+}
+
+// Returns a new image section for a system file. Image sections are cached
+// by path in the memory manager, so every process shares the pages of, for
+// example, NTDLL.DLL. The file is read from the boot volume, or from the
+// copy the loader preloaded when the volume cannot be read.
+NTSTATUS PsOpenSystemImageSection(const char *Name, SECTION **Section)
+{
+    char Path[96];
+    RtlFormatString(Path, sizeof(Path), "\\SystemRoot\\SYSTEM\\%s", Name);
+    if (NT_SUCCESS(MmLookupImageSection(Path, Section)))
+        return STATUS_SUCCESS;
+
+    IO_FILE *File;
+    NTSTATUS Status = IoOpenFile(Path, &File);
+    if (NT_SUCCESS(Status)) {
+        Status = MmCreateImageSection(Path, File, NULL, 0, Section);
+        if (!NT_SUCCESS(Status))
+            IoCloseFile(File);
+        return Status;
+    }
+    for (uint32_t i = 0; i < PspBootFileCount; i++) {
+        if (PspNamesEqual(PspBootFiles[i].Name, Name)) {
+            KdPrint("ps: %s: not readable from disk (0x%08x), using the copy preloaded at boot\n", Name,
+                    (unsigned)Status);
+            return MmCreateImageSection(Path, NULL, MmPhysToVirt(PspBootFiles[i].PhysicalBase),
+                                        PspBootFiles[i].Size, Section);
         }
     }
     return Status;

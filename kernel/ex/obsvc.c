@@ -16,10 +16,7 @@
 
 // --- Argument capture -------------------------------------------------------
 
-typedef struct {
-    OBJECT_ATTRIBUTES Attributes;
-    UNICODE_STRING Name;
-} CAPTURED_ATTRIBUTES;
+typedef EX_CAPTURED_ATTRIBUTES CAPTURED_ATTRIBUTES;   // see ex.h
 
 // Copies OBJECT_ATTRIBUTES and its name into kernel memory. Release with
 // ReleaseAttributes. A NULL user pointer gives NULL attributes.
@@ -289,3 +286,21 @@ static NTSTATUS ChangeEvent(HANDLE Handle, LONG *UserPreviousState, int Operatio
 NTSTATUS NtSetEvent(HANDLE Handle, LONG *PreviousState)   { return ChangeEvent(Handle, PreviousState, 0); }
 NTSTATUS NtResetEvent(HANDLE Handle, LONG *PreviousState) { return ChangeEvent(Handle, PreviousState, 1); }
 NTSTATUS NtClearEvent(HANDLE Handle)                      { return ChangeEvent(Handle, NULL, 2); }
+
+// --- Capture helpers for the services of other components (ex.h) ----------
+
+NTSTATUS ExCaptureObjectAttributes(const OBJECT_ATTRIBUTES *User, EX_CAPTURED_ATTRIBUTES *Captured,
+                                   const OBJECT_ATTRIBUTES **Attributes)
+{
+    return CaptureAttributes(User, Captured, Attributes);
+}
+
+void ExReleaseObjectAttributes(EX_CAPTURED_ATTRIBUTES *Captured)
+{
+    ReleaseAttributes(Captured);
+}
+
+NTSTATUS ExReturnHandle(HANDLE *UserHandle, HANDLE Handle, NTSTATUS Status)
+{
+    return ReturnHandle(UserHandle, Handle, Status);
+}
