@@ -68,6 +68,8 @@ Secure Boot must be off: OnoOS images are not signed before Phase 7.
 
 CI (`.github/workflows/build.yml`) checks licences (`reuse lint`, `tools/check-licences.sh`), builds the ISO, starts it in QEMU with OVMF and no display, reads the serial log, and fails if `OnoOS: boot complete` does not appear within the time limit. The ISO is published as the artefact `onoos-x86_64-vm-test-only-iso`. On every push to the `test` branch, once the build and the boot test pass, the ISO is also published as the GitHub pre-release **`test-latest`** (Releases page), replaced at each update. ISO files are never committed to the repository. Run it locally with `tools/smoke-test.sh`.
 
+A second test, `tools/io-test.sh ISO`, builds small test disks (MBR with FAT16 and FAT32, GPT with FAT32, a long file name) and boots twice: on a q35 machine with the CD and disks on the AHCI controller, typing keys through the QEMU monitor to check the PS/2 keyboard, and on a `pc` machine with the CD and a disk on the PIIX IDE controller (VirtualBox's default layout for the optical drive). It checks the kernel's serial log for the expected volumes, file contents and typed line. It needs `python3` in addition to the image tools.
+
 ## Licence headers
 
 Every new file needs an SPDX header matching its directory; see [LICENSING.md](LICENSING.md). Build files, `cmake/` and `tools/` are GPL-2.0-or-later.

@@ -10,12 +10,32 @@ add_executable(onokrnl
     ke/amd64/trap.c
     ke/init.c
     ke/debug.c
+    ke/irql.c
+    ke/interrupt.c
+    ke/clock.c
+    ke/sched.c
+    ke/wait.c
+    ke/selftest.c
+    ke/syscall.c
+    ke/amd64/syscall.S
     hal/serial.c
     hal/pic.c
+    hal/apic.c
+    hal/ioapic.c
     mm/mminit.c
     mm/pfn.c
     mm/paging.c
+    mm/sysva.c
+    mm/fault.c
+    mm/usercopy.S
+    mm/virtual.c
+    mm/image.c
+    mm/vmsvc.c
     ex/pool.c
+    ex/display.c
+    ps/create.c
+    ps/psmgr.c
+    ps/sysfile.c
     rtl/string.c
     rtl/print.c
     vid/fbcon.c
@@ -30,4 +50,16 @@ target_link_options(onokrnl PRIVATE
     -Wl,/entry:KiSystemStartup
     -Wl,/base:0xFFFFF80000000000
     -Wl,/dynamicbase:no
+)
+
+# I/O system: ACPI tables, PCI, I/O manager. Built-in drivers are added by
+# drivers/CMakeLists.txt.
+target_sources(onokrnl PRIVATE
+    hal/acpi.c
+    hal/pci.c
+    io/iomgr.c
+    io/partition.c
+    io/file.c
+    io/console.c
+    io/ioinit.c
 )

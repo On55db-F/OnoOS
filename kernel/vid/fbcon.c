@@ -132,6 +132,10 @@ void VidPutChar(char Ch)
     case '\t':
         do VidPutChar(' '); while (Vid.Col % 4);
         return;
+    case '\b':
+        if (Vid.Col)
+            Vid.Col--;
+        return;
     default:
         if (Vid.Col >= Vid.Columns)
             NewLine();

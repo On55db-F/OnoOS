@@ -87,6 +87,9 @@ jobs:
       - name: Boot test (QEMU + OVMF)
         run: tools/smoke-test.sh build/onoos-*-x86_64-vm-test-only.iso 180
 
+      - name: Storage and keyboard test (AHCI, IDE, FAT, PS/2)
+        run: tools/io-test.sh build/onoos-*-x86_64-vm-test-only.iso 180
+
       - name: Checksums
         if: always()
         run: |
@@ -113,6 +116,7 @@ jobs:
           path: |
             build/*-serial.log
             build/*-screen.ppm
+            build/io-test-*.log
           if-no-files-found: ignore
           retention-days: 14
 

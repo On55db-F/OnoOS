@@ -45,7 +45,7 @@ What this means for OnoOS:
 | --- | --- | --- | --- |
 | **0. Foundations** | Repository, rules, licence, toolchain, CI | CI builds and checks every pull request (licence headers included) | 🟡 |
 | **1. First boot** | OnoOS's own UEFI loader starts the OnoOS kernel from a bootable ISO in a VM | The ISO boots in QEMU (OVMF) and the kernel reports over the serial port, checked by CI | 🟡 |
-| **2. Kernel core** | Executive basics and the first user-mode process | A native user-mode program runs on top of `ntdll`, checked by CI | ⬜ |
+| **2. Kernel core** | Executive basics and the first user-mode process | A native user-mode program runs on top of `ntdll`, checked by CI | 🟡 |
 | **3. Win32 base** | Win32 subsystem, console and first graphics | A defined list of console and simple GUI apps runs in a VM | ⬜ |
 | **4. Modern NT** | NT 6+ APIs, storage, file systems, security model | A defined list of "modern" apps (milestone M4) installs and runs | ⬜ |
 | **5. Apps and games** | DirectX via Vulkan, GPU drivers, modern runtimes | A defined list of games and office apps runs, with published frame rates | ⬜ |
@@ -116,7 +116,7 @@ Goal: a clean repository with clear legal rules, a chosen toolchain, and CI that
 
 Goal: OnoOS's own code boots in a VM, and CI proves it on every change. Nothing is borrowed: the loader and the kernel are OnoOS code.
 
-Status (2026-12-04): ✅ loader, ✅ kernel entry (serial and framebuffer console, GDT/IDT, physical page allocator, pool), ✅ bootable ISO, ✅ automated boot test in CI; ⬜ timer interrupt, ⬜ APIC/IOAPIC and HAL timer, ⬜ ACPI table parsing (the RSDP is passed to the kernel but not parsed yet).
+Status (2026-12-04): ✅ loader, ✅ kernel entry (serial and framebuffer console, GDT/IDT, physical page allocator, pool), ✅ bootable ISO, ✅ automated boot test in CI; ⬜ timer interrupt, ⬜ APIC/IOAPIC and HAL timer, ⬜ ACPI table parsing (parsed by `hal/acpi.c` since the drivers work).
 
 - **UEFI boot loader** (x86-64, PE32+ EFI application): reads the kernel image from the EFI system partition, gets the memory map, sets up long-mode page tables with NX enabled (`EFER.NXE`), and passes a boot information block (memory map, GOP framebuffer, ACPI RSDP, kernel image base and size, command line) to the kernel. No legacy BIOS boot.
 - **Kernel entry**: the kernel is a PE32+ image; early console over the serial port (COM1) and the UEFI framebuffer, CPU setup (GDT, TSS, IDT, exceptions), physical memory allocator, kernel heap, timer interrupt, a debug log. All memory is mapped W^X (never writable and executable at once).
@@ -134,8 +134,8 @@ Goal: an NT-style executive that can run a first user-mode process.
 
 - **Executive:** object manager and namespace, handles, process and thread manager, scheduler (SMP-ready design from the start), synchronisation objects, virtual memory manager, I/O manager with IRPs.
 - **System calls:** the native system-call interface, designed for NT 6+ semantics, entered only through `SYSCALL`/`SYSRET` (no `int 2e` path, no 32-bit entry points).
-- **Minimal drivers:** storage for the VM (AHCI or virtio), a first read-only file system, keyboard, serial.
-- **User mode:** PE32+ loader (64-bit images only; 32-bit images are refused with a clear error until the WoW64-like layer exists), `ntdll` with the native API, a native "init" process (in the spirit of `smss`).
+- **Minimal drivers:** storage for the VM (AHCI or virtio), a first read-only file system, keyboard, serial. Status (2026-12-04): ✅ ACPI static tables (MADT, FADT, MCFG), ✅ PCI/PCIe enumeration, ✅ I/O manager skeleton (driver/device objects, synchronous IRPs, mounting), ✅ AHCI (SATA disks, ATAPI) and PCI IDE (PIO), ✅ MBR/GPT/El Torito partitions, ✅ read-only FAT12/16/32 with long names and the kernel file API, ✅ PS/2 keyboard (IRQ 1); ⬜ virtio, ⬜ asynchronous I/O, ⬜ object-manager namespace for devices.
+- **User mode:** PE32+ loader (64-bit images only; 32-bit images are refused with a clear error until the WoW64-like layer exists), `ntdll` with the native API, a native "init" process (in the spirit of `smss`). *Started (2026-12-04):* `SYSCALL` entry and generated service table, kernel image mapper (relocations, dependent DLLs, W^X), `ntdll` start-up loader (imports, forwarders), first process `onoinit` checked by the CI boot test. See [docs/USERMODE.md](docs/USERMODE.md).
 - **Tests:** kernel unit tests and a user-mode native test suite run in QEMU by CI.
 - **Design notes:** one short document in `docs/` per executive component, citing the public references used (clean-room provenance).
 

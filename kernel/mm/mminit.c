@@ -14,4 +14,5 @@ void MmInitialize(LOADER_BLOCK *Lb)
             (MmGetTotalPageCount() * PAGE_SIZE) >> 20, (MmGetFreePageCount() * PAGE_SIZE) >> 20);
 
     MiInitializePageTables(Lb);
+    MiInitializeSystemVa();
 }

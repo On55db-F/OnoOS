@@ -1,10 +1,13 @@
 // SPDX-FileCopyrightText: 2026 OnoOS contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// CPU exception entry stubs (vectors 0-31). Each stub pushes a dummy error
-// code when the CPU does not push one, then the vector number, and jumps to
-// the common path, which saves the general registers into a KTRAP_FRAME and
-// calls KiDispatchTrap(frame).
+// Trap and interrupt entry, context switch and the first entry to user mode.
+//
+// Exception stubs (vectors 0-31) push a dummy error code when the CPU does
+// not push one, then the vector number. Interrupt stubs (vectors 32-255) are
+// 16 bytes apart starting at KiInterruptStubs. All of them join
+// KiTrapCommon, which swaps GS when coming from user mode, saves the general
+// registers as a KTRAP_FRAME and calls KiDispatchTrap(frame).
 
     .text
 
@@ -56,7 +59,29 @@ TRAP_ERR   29
 TRAP_ERR   30
 TRAP_NOERR 31
 
+// Interrupt stubs for vectors 32-255, 16 bytes each.
+    .balign 16
+    .globl KiInterruptStubs
+KiInterruptStubs:
+    .set vec, 32
+    .rept 224
+    .balign 16
+    pushq   $0
+    pushq   $vec
+    jmp     KiTrapCommon
+    .set vec, vec + 1
+    .endr
+
+// Stack on entry: vector, error code, RIP, CS, RFLAGS, RSP, SS.
+    .globl KiTrapCommon
 KiTrapCommon:
+    testb   $3, 24(%rsp)              // CS.RPL: from user mode?
+    jz      1f
+    swapgs
+    pushfq                            // SMAP: never inherit RFLAGS.AC from user mode
+    andq    $~0x40000, (%rsp)
+    popfq
+1:
     pushq   %rax
     pushq   %rbx
     pushq   %rcx
@@ -74,9 +99,13 @@ KiTrapCommon:
     pushq   %r15
     cld
     movq    %rsp, %rcx                // KTRAP_FRAME *
-    subq    $40, %rsp                 // shadow space + keep RSP 16-byte aligned
+    subq    $32, %rsp                 // shadow space; RSP stays 16-byte aligned
     call    KiDispatchTrap
-    addq    $40, %rsp
+    addq    $32, %rsp
+
+    .globl KiTrapExit
+KiTrapExit:                           // RSP = KTRAP_FRAME
+    cli
     popq    %r15
     popq    %r14
     popq    %r13
@@ -93,6 +122,77 @@ KiTrapCommon:
     popq    %rbx
     popq    %rax
     addq    $16, %rsp                 // vector + error code
+    testb   $3, 8(%rsp)               // returning to user mode?
+    jz      2f
+    swapgs
+2:
+    iretq
+
+// void KiSwapContext(KTHREAD *Old, KTHREAD *New)
+// Saves the callee-saved registers and RFLAGS of Old on its stack, stores
+// its RSP in Old->KernelRsp (offset 0x18), and resumes New the same way.
+    .globl KiSwapContext
+KiSwapContext:
+    pushfq
+    pushq   %rbp
+    pushq   %rbx
+    pushq   %rsi
+    pushq   %rdi
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    movq    %rsp, 0x18(%rcx)
+    movq    0x18(%rdx), %rsp
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rdi
+    popq    %rsi
+    popq    %rbx
+    popq    %rbp
+    popfq
+    ret
+
+// First code run by a new thread: KiSwapContext "returns" here with
+// R12 = the KTHREAD. Calls KiThreadMain(Thread), which never returns.
+    .globl KiThreadStartup
+KiThreadStartup:
+    movq    %r12, %rcx
+    andq    $-16, %rsp
+    subq    $32, %rsp
+    call    KiThreadMain
+    ud2
+
+// NORETURN void KiEnterUserModeAsm(uint64_t Rip, uint64_t Rsp, uint64_t Arg1)
+// Called with interrupts disabled at PASSIVE_LEVEL.
+    .globl KiEnterUserModeAsm
+KiEnterUserModeAsm:
+    pushq   $0x2B                     // SS  = KGDT_R3_DATA | 3
+    pushq   %rdx                      // RSP
+    pushq   $0x202                    // RFLAGS: IF
+    pushq   $0x33                     // CS  = KGDT_R3_CODE | 3
+    pushq   %rcx                      // RIP
+    movq    %r8, %rcx
+    movl    $0x2B, %eax
+    movw    %ax, %ds
+    movw    %ax, %es
+    xorl    %eax, %eax
+    xorl    %ebx, %ebx
+    xorl    %edx, %edx
+    xorl    %esi, %esi
+    xorl    %edi, %edi
+    xorl    %ebp, %ebp
+    xorl    %r8d, %r8d
+    xorl    %r9d, %r9d
+    xorl    %r10d, %r10d
+    xorl    %r11d, %r11d
+    xorl    %r12d, %r12d
+    xorl    %r13d, %r13d
+    xorl    %r14d, %r14d
+    xorl    %r15d, %r15d
+    swapgs
     iretq
 
     .section .rdata,"dr"

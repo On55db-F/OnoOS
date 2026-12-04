@@ -1,0 +1,65 @@
+// SPDX-FileCopyrightText: 2026 OnoOS contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Process and thread manager (Ps): executive process and thread objects,
+// user-mode process creation and termination.
+
+#ifndef ONOOS_PS_H
+#define ONOOS_PS_H
+
+#include <onoos/ke.h>
+#include <onoos/peb.h>
+
+typedef struct EPROCESS {
+    KPROCESS Pcb;                   // must stay first
+    uint64_t UniqueProcessId;
+    void *SectionBaseAddress;       // the executable image
+    ONOOS_PEB *Peb;                 // user address
+    NTSTATUS ExitStatus;
+    volatile bool Exiting;
+    char ImageFileName[48];
+} EPROCESS;
+
+typedef struct ETHREAD {
+    KTHREAD Tcb;                    // must stay first
+    CLIENT_ID Cid;
+    EPROCESS *Process;
+    ONOOS_TEB *Teb;                 // user address
+    uint64_t UserStart;             // first user RIP (ntdll!LdrInitializeThunk)
+    uint64_t UserStack;             // first user RSP
+    uint64_t UserArgument;          // first user RCX
+    uint64_t UserStackBase;         // top of the user stack reservation
+    uint64_t UserStackReserveBase;  // bottom of the user stack reservation
+    KTRAP_FRAME *SystemCallFrame;   // frame of the system service in progress
+} ETHREAD;
+
+static inline ETHREAD *PsGetCurrentThread(void)
+{
+    return (ETHREAD *)KeGetCurrentThread();
+}
+
+static inline EPROCESS *PsGetCurrentProcess(void)
+{
+    return (EPROCESS *)KeGetCurrentThread()->Process;
+}
+
+void PsInitialize(LOADER_BLOCK *Lb);
+// Creates a user process from a system file (e.g. "ONOINIT.EXE") and starts
+// its first thread. The caller owns the returned objects: wait on
+// &Thread->Tcb, then PsDeleteProcess.
+NTSTATUS PsCreateUserProcess(const char *ImageName, EPROCESS **Process, ETHREAD **Thread);
+void PsDeleteProcess(EPROCESS *Process, ETHREAD *Thread);
+// Starts onoinit and waits for it. Returns its exit status.
+NTSTATUS PsRunInitialProcess(void);
+
+// System-call MSRs (ke/syscall.c), set once per processor before user mode.
+void KiInitializeSystemCalls(void);
+
+// Internal.
+void PspInitializeSystemFiles(LOADER_BLOCK *Lb);
+NTSTATUS PspReadSystemFile(const char *Name, const void **Data, uint64_t *Size);
+void PspReleaseSystemFile(const void *Data);
+bool PspNamesEqual(const char *A, const char *B);
+NORETURN void PspExitThread(NTSTATUS ExitStatus);
+
+#endif

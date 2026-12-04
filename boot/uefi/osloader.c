@@ -5,6 +5,9 @@
 //
 // 1. Reads \ONOOS\SYSTEM\ONOKRNL.EXE (a PE32+ image) from the volume the
 //    loader itself was started from, and places it in physical memory.
+//    It also preloads the user-mode system files listed in BootFileNames
+//    (from the same directory) for the kernel, until the kernel can read
+//    files itself.
 // 2. Collects the GOP framebuffer, the ACPI RSDP and the command line.
 // 3. Builds long-mode page tables: identity map + direct map of physical
 //    memory (2 MiB pages) and the kernel image at its preferred base.
@@ -30,6 +33,11 @@ void *memcpy(void *Dest, const void *Src, size_t Count);
 #define GIB (1ULL << 30)
 
 static const CHAR16 KernelPath[] = L"\\ONOOS\\SYSTEM\\ONOKRNL.EXE";
+
+// System files the kernel needs before it has storage drivers. Missing files
+// are skipped; the kernel reports what it cannot find.
+static const CHAR16 SystemDirectory[] = L"\\ONOOS\\SYSTEM\\";
+static const char *const BootFileNames[] = { "NTDLL.DLL", "ONOINIT.EXE" };
 
 static EFI_SYSTEM_TABLE  *gST;
 static EFI_BOOT_SERVICES *gBS;
@@ -138,7 +146,10 @@ static int MapPhysical(uint64_t *Pml4, uint64_t Top)
 
 // --- Kernel image -----------------------------------------------------------
 
-static EFI_STATUS ReadKernelFile(void **Buffer, UINTN *Size)
+// Reads a whole file of the boot volume. Pool memory (freed by the caller)
+// unless KeepPages, in which case whole loader-data pages are used, which the
+// kernel keeps reserved.
+static EFI_STATUS ReadFile(const CHAR16 *Path, int KeepPages, void **Buffer, UINTN *Size)
 {
     EFI_GUID LoadedImageGuid = EFI_LOADED_IMAGE_PROTOCOL_GUID;
     EFI_GUID FsGuid = EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID;
@@ -153,8 +164,11 @@ static EFI_STATUS ReadKernelFile(void **Buffer, UINTN *Size)
     if (EFI_ERROR(Status)) return Status;
     Status = Fs->OpenVolume(Fs, &Root);
     if (EFI_ERROR(Status)) return Status;
-    Status = Root->Open(Root, &File, KernelPath, EFI_FILE_MODE_READ, 0);
-    if (EFI_ERROR(Status)) return Status;
+    Status = Root->Open(Root, &File, (CHAR16 *)Path, EFI_FILE_MODE_READ, 0);
+    if (EFI_ERROR(Status)) {
+        Root->Close(Root);
+        return Status;
+    }
 
     // Seeking to the maximum position moves to the end of the file (UEFI spec,
     // EFI_FILE_PROTOCOL.SetPosition), which gives the file size.
@@ -163,8 +177,17 @@ static EFI_STATUS ReadKernelFile(void **Buffer, UINTN *Size)
     File->GetPosition(File, &End);
     File->SetPosition(File, 0);
 
-    Status = gBS->AllocatePool(EfiLoaderData, End, Buffer);
-    if (EFI_ERROR(Status)) return Status;
+    if (!KeepPages) {
+        Status = gBS->AllocatePool(EfiLoaderData, End ? End : 1, Buffer);
+    } else {
+        *Buffer = AllocPages(PAGES(End ? End : 1), EfiLoaderData);
+        Status = *Buffer ? EFI_SUCCESS : EFI_OUT_OF_RESOURCES;
+    }
+    if (EFI_ERROR(Status)) {
+        File->Close(File);
+        Root->Close(Root);
+        return Status;
+    }
     *Size = End;
     Status = File->Read(File, Size, *Buffer);
     File->Close(File);
@@ -226,6 +249,44 @@ static EFI_STATUS LoadKernelImage(const uint8_t *File, UINTN FileSize, KERNEL_IM
     Out->ImageSize = Size;
     Out->Entry = Base + Nt->OptionalHeader.AddressOfEntryPoint;
     return EFI_SUCCESS;
+}
+
+// --- Boot files ---------------------------------------------------------------
+
+static void LoadBootFiles(LOADER_BLOCK *Lb)
+{
+    LB_BOOT_FILE *Files = AllocPages(PAGES(sizeof(LB_BOOT_FILE) * LB_MAX_BOOT_FILES), EfiLoaderData);
+    if (!Files)
+        return;
+    Lb->BootFiles = (uint64_t)Files;
+
+    for (UINTN i = 0; i < sizeof(BootFileNames) / sizeof(BootFileNames[0]) && i < LB_MAX_BOOT_FILES; i++) {
+        CHAR16 Path[64];
+        UINTN n = 0;
+        for (const CHAR16 *p = SystemDirectory; *p; p++)
+            Path[n++] = *p;
+        for (const char *p = BootFileNames[i]; *p && n < 63; p++)
+            Path[n++] = (CHAR16)*p;
+        Path[n] = 0;
+
+        Print(L"Loading ");
+        Print(Path);
+        Print(L" ... ");
+        void *Data;
+        UINTN Size;
+        if (EFI_ERROR(ReadFile(Path, 1, &Data, &Size))) {
+            Print(L"not found\r\n");
+            continue;
+        }
+        LB_BOOT_FILE *F = &Files[Lb->BootFileCount++];
+        UINTN j = 0;
+        for (const char *p = BootFileNames[i]; *p && j < LB_BOOT_FILE_NAME_LENGTH - 1; p++)
+            F->Name[j++] = *p;
+        F->Name[j] = 0;
+        F->PhysicalBase = (uint64_t)Data;
+        F->Size = Size;
+        Print(L"ok\r\n");
+    }
 }
 
 // --- Platform information ---------------------------------------------------
@@ -342,7 +403,7 @@ EFI_STATUS EFIAPI OnoLoaderMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *System
     void *File;
     UINTN FileSize;
     Print(L"Loading \\ONOOS\\SYSTEM\\ONOKRNL.EXE ... ");
-    Status = ReadKernelFile(&File, &FileSize);
+    Status = ReadFile(KernelPath, 0, &File, &FileSize);
     if (EFI_ERROR(Status))
         return Fail(L"cannot read the kernel file", Status);
 
@@ -370,6 +431,7 @@ EFI_STATUS EFIAPI OnoLoaderMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *System
     GetFramebuffer(&Lb->Framebuffer);
     GetAcpiRsdp(Lb);
     GetCommandLine(Lb);
+    LoadBootFiles(Lb);
 
     // A first memory map, to size the page tables and the final map buffer.
     UINTN MapSize = 0, MapKey, DescSize;

@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 OnoOS contributors
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# User-mode system programs shipped with OnoOS.
+add_subdirectory(onoinit)

@@ -4,10 +4,14 @@
 // Kernel initialisation for the boot processor, called from KiSystemStartup.
 
 #include <onoos/ke.h>
+#include <onoos/hal.h>
+#include <onoos/acpi.h>
+#include <onoos/mm.h>
 #include <onoos/amd64.h>
 #include <onoos/version.h>
+#include <onoos/io.h>
+#include <onoos/ps.h>
 
-#define POOL_TAG(a, b, c, d) ((uint32_t)(a) | ((uint32_t)(b) << 8) | ((uint32_t)(c) << 16) | ((uint32_t)(d) << 24))
 
 static void PrintBanner(void)
 {
@@ -18,7 +22,10 @@ static void PrintBanner(void)
     VidSetColor(VID_COLOR_TEXT, VID_COLOR_BG);
 }
 
-static void Check(bool Ok, const char *What)
+void KiRunSchedulerSelfTests(void);
+static void KiPhase1Initialize(LOADER_BLOCK *Lb);
+
+void KiSelfTestCheck(bool Ok, const char *What)
 {
     VidSetColor(Ok ? VID_COLOR_OK : VID_COLOR_WARNING, VID_COLOR_BG);
     KdPrint("  [%s] ", Ok ? " OK " : "FAIL");
@@ -27,10 +34,70 @@ static void Check(bool Ok, const char *What)
     if (!Ok)
         KeBugCheck(KE_STOP_SELF_TEST_FAILED, 0, 0, 0, 0);
 }
+#define Check KiSelfTestCheck
+
+static volatile int DpcRuns;
+static volatile KIRQL DpcIrql;
+
+static void TestDpcRoutine(KDPC *Dpc, void *Context, void *A1, void *A2)
+{
+    DpcIrql = KeGetCurrentIrql();
+    DpcRuns += (int)(uintptr_t)Context;
+}
+
+static void TestInterrupts(void)
+{
+    KIRQL Old;
+    KeRaiseIrql(DISPATCH_LEVEL, &Old);
+    Check(KeGetCurrentIrql() == DISPATCH_LEVEL && Old == PASSIVE_LEVEL, "irql: raise to DISPATCH_LEVEL");
+
+    // A DPC queued at DISPATCH_LEVEL must wait until the IRQL drops.
+    KDPC Dpc;
+    KeInitializeDpc(&Dpc, TestDpcRoutine, (void *)1);
+    DpcRuns = 0;
+    KeInsertQueueDpc(&Dpc, NULL, NULL);
+    bool Deferred = DpcRuns == 0;
+    KeLowerIrql(Old);
+    Check(Deferred && DpcRuns == 1 && DpcIrql == DISPATCH_LEVEL,
+          "dpc: deferred while at DISPATCH_LEVEL, run at DISPATCH_LEVEL on lowering");
+
+    uint64_t T0 = KeTickCount;
+    uint64_t C0 = KeQueryPerformanceCounter(NULL);
+    KeStallExecutionProcessor(20000);
+    uint64_t Ticks = KeTickCount - T0;
+    uint64_t Us = (KeQueryPerformanceCounter(NULL) - C0) * 1000000 / HalTscFrequency();
+    KdPrint("  (20 ms stall: %llu clock ticks, %llu us by TSC)\n", Ticks, Us);
+    Check(Ticks >= 5 && Us >= 19000, "clock: APIC timer interrupts tick while interrupts are enabled");
+}
+
+static void TestSystemVa(void)
+{
+    uint64_t Limit;
+    uint64_t Top = MmCreateKernelStack(KE_KERNEL_STACK_SIZE, &Limit);
+    Check(Top && Top - Limit == KE_KERNEL_STACK_SIZE, "mm: kernel stack allocation");
+    memset((void *)Limit, 0x5A, KE_KERNEL_STACK_SIZE);
+    KiFaultProbe.Faulted = false;
+    KiFaultProbe.Armed = true;
+    ((void (*)(void))(Limit - 8))();     // the guard page must not be mapped
+    KiFaultProbe.Armed = false;
+    Check(KiFaultProbe.Faulted && !(KiFaultProbe.ErrorCode & 1), "mm: kernel stack guard page");
+    MmDeleteKernelStack(Top, KE_KERNEL_STACK_SIZE);
+
+    uint64_t Pa = MmAllocatePhysicalPages(1);
+    uint32_t *Direct = MmPhysToVirt(Pa);
+    Direct[3] = 0x0D15EA5E;
+    uint32_t *Io = MmMapIoSpace(Pa + 12, 4, MmNonCached);
+    Check(Io && *Io == 0x0D15EA5E && MmGetPhysicalAddress(Io) == Pa + 12,
+          "mm: MmMapIoSpace maps the right physical page, uncached");
+    MmUnmapIoSpace(Io, 4);
+    MmFreePhysicalPages(Pa, 1);
+}
 
 static void RunSelfTests(void)
 {
     KdPrint("Boot self-tests:\n");
+    uint64_t InUse0, Reserved0, Count0;
+    ExGetPoolStatistics(&InUse0, &Reserved0, &Count0);
 
     // Exceptions: a breakpoint must come back through the IDT.
     __asm__ volatile("int3");
@@ -74,7 +141,7 @@ static void RunSelfTests(void)
 
     uint64_t InUse, Reserved, Count;
     ExGetPoolStatistics(&InUse, &Reserved, &Count);
-    Check(InUse == 0 && Count == 0, "pool: no leaks after the tests");
+    Check(InUse == InUse0 && Count == Count0, "pool: no leaks after the tests");
 
     // Physical allocator round trip.
     uint64_t Before = MmGetFreePageCount();
@@ -86,6 +153,13 @@ static void RunSelfTests(void)
 
     Check((KeReadMsr(MSR_EFER) & EFER_NXE) && (KeReadCr0() & CR0_WP),
           "cpu: EFER.NXE and CR0.WP enabled");
+
+    Check(KeGetPcr()->Self == KeGetPcr() && KeReadMsr(MSR_GS_BASE) == (uint64_t)KeGetPcr(),
+          "cpu: KPCR reachable through GS");
+
+    TestInterrupts();
+    TestSystemVa();
+    KiRunSchedulerSelfTests();
 }
 
 void KiInitializeKernel(uint64_t LoaderBlockPa)
@@ -123,9 +197,46 @@ void KiInitializeKernel(uint64_t LoaderBlockPa)
 
     MmInitialize(Lb);
     ExInitializePool();
-    KdPrint("ex: pool ready\n\n");
+    KdPrint("ex: pool ready\n");
 
+    // Threads: the boot code becomes the first thread of the system process.
+    KiInitializeScheduler();
+    KdPrint("ke: scheduler ready (%u priorities, %u ms quantum, %u KiB kernel stacks)\n",
+            MAXIMUM_PRIORITY, KE_QUANTUM_TICKS * 1000 / KE_CLOCK_HZ, (unsigned)(KE_KERNEL_STACK_SIZE >> 10));
+
+    // Interrupts: local APIC, IOAPIC, clock. IRQL stays HIGH until all is set.
+    KiInitializeInterrupts();
+    HalAcpiInitialize(Lb);
+    HalInitializeLocalApic();
+    HalInitializeIoApics();
+    HalCalibrateTimers();
+    KiInitializeClock();
+    KeLowerIrql(PASSIVE_LEVEL);
+    KeEnableInterrupts();
+    KdPrint("ke: interrupts enabled, IRQL %u\n\n", KeGetCurrentIrql());
+
+    KiPhase1Initialize(Lb);
+}
+
+// Phase 1 runs in the initialisation thread at PASSIVE_LEVEL, with
+// interrupts, the scheduler, waits and timers available. Executive
+// components start here; the thread ends after the boot is complete and the
+// processor idles until other threads have work.
+static void KiPhase1Initialize(LOADER_BLOCK *Lb)
+{
     RunSelfTests();
+
+    // ACPI, PCI, storage, file systems, keyboard.
+    IoInitSystem(Lb);
+
+    // User mode: system calls, then the first process (onoinit). Like the
+    // session manager on Windows, it must succeed for the boot to complete.
+    KdPrint("\n");
+    KiInitializeSystemCalls();
+    PsInitialize(Lb);
+    NTSTATUS InitStatus = PsRunInitialProcess();
+    if (!NT_SUCCESS(InitStatus))
+        KeBugCheck(KE_STOP_SESSION_INIT_FAILED, (uint64_t)(uint32_t)InitStatus, 0, 0, 0);
 
     uint64_t InUse, Reserved, Count;
     ExGetPoolStatistics(&InUse, &Reserved, &Count);
@@ -136,6 +247,7 @@ void KiInitializeKernel(uint64_t LoaderBlockPa)
     VidSetColor(VID_COLOR_OK, VID_COLOR_BG);
     KdPrint("\nOnoOS: boot complete\n");
     VidSetColor(VID_COLOR_TEXT, VID_COLOR_BG);
-    KdPrint("Nothing more to run yet: the system is halted. You can turn off the VM.\n");
-    KeHaltSystem();
+    IoStartConsoleEcho();   // keyboard echo test in its own thread, if a keyboard exists
+    KdPrint("Nothing more to run yet: the system is idle. You can turn off the VM.\n");
+    KeTerminateThread(STATUS_SUCCESS);
 }

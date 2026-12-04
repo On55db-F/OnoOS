@@ -1,0 +1,204 @@
+// SPDX-FileCopyrightText: 2026 OnoOS contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Interrupt dispatch (vectors 32-255) and DPC queue.
+//
+// On entry the hardware has already masked lower and equal priority vectors
+// through the APIC in-service register. The handler sets CR8 to the vector's
+// IRQL (vector >> 4) so that KeGetCurrentIrql() is right inside service
+// routines, re-enables interrupts so that higher IRQLs can nest, runs the
+// connected routines, sends EOI and restores the interrupted IRQL.
+
+#include <onoos/ke.h>
+#include <onoos/hal.h>
+#include <onoos/amd64.h>
+
+static LIST_ENTRY KiInterruptLists[256];
+static KSPIN_LOCK KiInterruptLock;
+static bool KiInterruptsReady;
+
+void KiInitializeInterrupts(void)
+{
+    for (unsigned v = 0; v < 256; v++)
+        InitializeListHead(&KiInterruptLists[v]);
+    KiInterruptsReady = true;
+}
+
+// ---------------------------------------------------------------------------
+// DPCs
+// ---------------------------------------------------------------------------
+
+void KeInitializeDpc(KDPC *Dpc, KDEFERRED_ROUTINE Routine, void *Context)
+{
+    InitializeListHead(&Dpc->DpcListEntry);
+    Dpc->DeferredRoutine = Routine;
+    Dpc->DeferredContext = Context;
+    Dpc->SystemArgument1 = Dpc->SystemArgument2 = NULL;
+    Dpc->Inserted = false;
+}
+
+void KiRequestDispatchInterrupt(void)
+{
+    if (KiInterruptsReady)
+        HalApicSelfIpi(KI_DISPATCH_VECTOR);
+}
+
+bool KeInsertQueueDpc(KDPC *Dpc, void *Arg1, void *Arg2)
+{
+    KPCR *Pcr = KeGetPcr();
+    bool Enabled = KeDisableInterruptsSave();
+    KeAcquireSpinLockAtDpcLevel(&Pcr->DpcLock);
+    bool Queued = !Dpc->Inserted;
+    if (Queued) {
+        Dpc->Inserted = true;
+        Dpc->SystemArgument1 = Arg1;
+        Dpc->SystemArgument2 = Arg2;
+        InsertTailList(&Pcr->DpcListHead, &Dpc->DpcListEntry);
+    }
+    KeReleaseSpinLockFromDpcLevel(&Pcr->DpcLock);
+    KeRestoreInterrupts(Enabled);
+    if (Queued)
+        KiRequestDispatchInterrupt();
+    return Queued;
+}
+
+bool KeRemoveQueueDpc(KDPC *Dpc)
+{
+    KPCR *Pcr = KeGetPcr();
+    bool Enabled = KeDisableInterruptsSave();
+    KeAcquireSpinLockAtDpcLevel(&Pcr->DpcLock);
+    bool Was = Dpc->Inserted;
+    if (Was) {
+        RemoveEntryList(&Dpc->DpcListEntry);
+        Dpc->Inserted = false;
+    }
+    KeReleaseSpinLockFromDpcLevel(&Pcr->DpcLock);
+    KeRestoreInterrupts(Enabled);
+    return Was;
+}
+
+// Runs every queued DPC. Called at DISPATCH_LEVEL with interrupts enabled.
+void KiRetireDpcList(void)
+{
+    KPCR *Pcr = KeGetPcr();
+    for (;;) {
+        KeDisableInterrupts();
+        KeAcquireSpinLockAtDpcLevel(&Pcr->DpcLock);
+        if (IsListEmpty(&Pcr->DpcListHead)) {
+            KeReleaseSpinLockFromDpcLevel(&Pcr->DpcLock);
+            KeEnableInterrupts();
+            return;
+        }
+        KDPC *Dpc = CONTAINING_RECORD(RemoveHeadList(&Pcr->DpcListHead), KDPC, DpcListEntry);
+        KDEFERRED_ROUTINE Routine = Dpc->DeferredRoutine;
+        void *Context = Dpc->DeferredContext, *A1 = Dpc->SystemArgument1, *A2 = Dpc->SystemArgument2;
+        Dpc->Inserted = false;
+        KeReleaseSpinLockFromDpcLevel(&Pcr->DpcLock);
+        KeEnableInterrupts();
+
+        Pcr->InDpc = true;
+        Routine(Dpc, Context, A1, A2);
+        Pcr->InDpc = false;
+        Pcr->DpcCount++;
+        if (KeGetCurrentIrql() != DISPATCH_LEVEL)
+            KeBugCheck(KE_STOP_IRQL_NOT_LESS_OR_EQUAL, KeGetCurrentIrql(), (uint64_t)Routine, 3, 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Service routines
+// ---------------------------------------------------------------------------
+
+NTSTATUS KeConnectInterrupt(KINTERRUPT *Interrupt)
+{
+    if (Interrupt->Vector < KI_DEVICE_VECTOR_MIN || Interrupt->Vector > 0xFE || !Interrupt->ServiceRoutine)
+        return STATUS_INVALID_PARAMETER;
+    Interrupt->Irql = (KIRQL)(Interrupt->Vector >> 4);
+    KeInitializeSpinLock(&Interrupt->SpinLock);
+    KIRQL Old = KeAcquireSpinLockRaiseToIrql(&KiInterruptLock, HIGH_LEVEL);
+    InsertTailList(&KiInterruptLists[Interrupt->Vector], &Interrupt->InterruptListEntry);
+    Interrupt->Connected = true;
+    KeReleaseSpinLock(&KiInterruptLock, Old);
+    return STATUS_SUCCESS;
+}
+
+void KeDisconnectInterrupt(KINTERRUPT *Interrupt)
+{
+    KIRQL Old = KeAcquireSpinLockRaiseToIrql(&KiInterruptLock, HIGH_LEVEL);
+    if (Interrupt->Connected) {
+        RemoveEntryList(&Interrupt->InterruptListEntry);
+        Interrupt->Connected = false;
+    }
+    KeReleaseSpinLock(&KiInterruptLock, Old);
+}
+
+KIRQL KeAcquireInterruptSpinLock(KINTERRUPT *Interrupt)
+{
+    return KeAcquireSpinLockRaiseToIrql(&Interrupt->SpinLock, Interrupt->Irql);
+}
+
+void KeReleaseInterruptSpinLock(KINTERRUPT *Interrupt, KIRQL OldIrql)
+{
+    KeReleaseSpinLock(&Interrupt->SpinLock, OldIrql);
+}
+
+bool KeSynchronizeExecution(KINTERRUPT *Interrupt, bool (*Routine)(void *Context), void *Context)
+{
+    KIRQL Old = KeAcquireInterruptSpinLock(Interrupt);
+    bool Result = Routine(Context);
+    KeReleaseInterruptSpinLock(Interrupt, Old);
+    return Result;
+}
+
+static uint64_t KiUnexpectedInterrupts;
+
+void KiInterruptDispatch(KTRAP_FRAME *Frame)
+{
+    unsigned Vector = (unsigned)Frame->Vector;
+    KPCR *Pcr = KeGetPcr();
+    Pcr->InterruptCount++;
+
+    if (Vector == KI_SPURIOUS_VECTOR)
+        return;     // no EOI for the spurious vector
+
+    KIRQL OldIrql = KeGetCurrentIrql();
+    KIRQL Irql = (KIRQL)(Vector >> 4);
+    if (Irql > OldIrql)
+        KiSetIrql(Irql);
+
+    if (Vector == KI_DISPATCH_VECTOR) {
+        HalApicEoi();
+        KeEnableInterrupts();
+        KiDispatchInterrupt();        // may switch threads and come back later
+        KeDisableInterrupts();
+        KiSetIrql(OldIrql);
+        return;
+    }
+
+    if (Vector == KI_CLOCK_VECTOR) {
+        KiClockInterrupt(Frame);
+    } else if (Vector == KI_APIC_ERROR_VECTOR) {
+        KdPrint("hal: local APIC error interrupt\n");
+    } else {
+        KeEnableInterrupts();
+        bool Handled = false;
+        LIST_ENTRY *Head = &KiInterruptLists[Vector];
+        for (LIST_ENTRY *E = Head->Flink; E != Head; E = E->Flink) {
+            KINTERRUPT *Int = CONTAINING_RECORD(E, KINTERRUPT, InterruptListEntry);
+            KeAcquireSpinLockAtDpcLevel(&Int->SpinLock);
+            bool Mine = Int->ServiceRoutine(Int, Int->ServiceContext);
+            KeReleaseSpinLockFromDpcLevel(&Int->SpinLock);
+            if (Mine) {
+                Int->Count++;
+                Handled = true;
+                break;
+            }
+        }
+        KeDisableInterrupts();
+        if (!Handled && KiUnexpectedInterrupts++ < 8)
+            KdPrint("ke: unexpected interrupt on vector 0x%02X\n", Vector);
+    }
+
+    HalApicEoi();
+    KiSetIrql(OldIrql);
+}

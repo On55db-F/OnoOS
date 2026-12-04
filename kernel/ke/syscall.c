@@ -1,0 +1,88 @@
+// SPDX-FileCopyrightText: 2026 OnoOS contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// System service dispatch. The table is generated from the service list in
+// <onoos/syscall.h>, the same list ntdll builds its stubs from.
+
+#include <onoos/ke.h>
+#include <onoos/amd64.h>
+#include <onoos/mm.h>
+#include <onoos/ps.h>
+#include <onoos/syscall.h>
+
+#define MSR_STAR   0xC0000081u
+#define MSR_LSTAR  0xC0000082u
+#define MSR_FMASK  0xC0000084u
+
+#define RFLAGS_TF  (1ULL << 8)
+#define RFLAGS_IF  (1ULL << 9)
+#define RFLAGS_DF  (1ULL << 10)
+#define RFLAGS_NT  (1ULL << 14)
+#define RFLAGS_AC  (1ULL << 18)
+
+extern void KiSystemCall64(void);
+
+typedef NTSTATUS (*KI_SYSTEM_SERVICE)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                      uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                      uint64_t, uint64_t, uint64_t, uint64_t);
+
+typedef struct {
+    KI_SYSTEM_SERVICE Routine;
+    uint8_t ArgumentCount;
+    const char *Name;
+} KI_SERVICE_ENTRY;
+
+#define KI_DECLARE_SERVICE(Number, Name, Args) NTSTATUS Name();
+ONOOS_SYSTEM_SERVICES(KI_DECLARE_SERVICE)
+
+#define KI_SERVICE_ENTRY_OF(Number, Name, Args) [Number] = { (KI_SYSTEM_SERVICE)Name, Args, #Name },
+static const KI_SERVICE_ENTRY KiServiceTable[ONOOS_SYSTEM_SERVICE_COUNT] = {
+    ONOOS_SYSTEM_SERVICES(KI_SERVICE_ENTRY_OF)
+};
+
+#define KI_CHECK_ARGS(Number, Name, Args) \
+    _Static_assert((Args) <= ONOOS_MAX_SYSTEM_SERVICE_ARGUMENTS, #Name ": too many arguments"); \
+    _Static_assert((Number) < ONOOS_SYSTEM_SERVICE_COUNT, #Name ": number out of range");
+#define ONOOS_MAX_SYSTEM_SERVICE_ARGUMENTS ONOOS_MAX_SYSCALL_ARGUMENTS
+ONOOS_SYSTEM_SERVICES(KI_CHECK_ARGS)
+
+void KiInitializeSystemCalls(void)
+{
+    // SYSCALL loads CS = STAR[47:32] (0x10) and SS = CS + 8 (0x18).
+    // SYSRET (64-bit) loads CS = STAR[63:48] + 16 (0x33) and SS = STAR[63:48]
+    // + 8 (0x2B), both with RPL 3. 0x23 is the base Windows x64 uses too.
+    uint64_t Star = ((uint64_t)(KGDT_R3_CMCODE | 3) << 48) | ((uint64_t)KGDT_R0_CODE << 32);
+    KeWriteMsr(MSR_STAR, Star);
+    KeWriteMsr(MSR_LSTAR, (uint64_t)KiSystemCall64);
+    KeWriteMsr(MSR_FMASK, RFLAGS_TF | RFLAGS_IF | RFLAGS_DF | RFLAGS_NT | RFLAGS_AC);
+    KeWriteMsr(MSR_EFER, KeReadMsr(MSR_EFER) | EFER_SCE);
+}
+
+void KiSystemServiceDispatch(KTRAP_FRAME *Frame)
+{
+    uint32_t Number = (uint32_t)Frame->Rax;
+    if (Number >= ONOOS_SYSTEM_SERVICE_COUNT || !KiServiceTable[Number].Routine) {
+        Frame->Rax = (uint64_t)(int64_t)STATUS_INVALID_SYSTEM_SERVICE;
+        return;
+    }
+
+    const KI_SERVICE_ENTRY *Service = &KiServiceTable[Number];
+    uint64_t A[ONOOS_MAX_SYSCALL_ARGUMENTS] = { Frame->R10, Frame->Rdx, Frame->R8, Frame->R9 };
+    if (Service->ArgumentCount > 4) {
+        // Arguments 5+ follow the stub's return address and the home area.
+        NTSTATUS Status = MmCopyFromUser(&A[4], (const void *)(Frame->Rsp + 0x28),
+                                         (Service->ArgumentCount - 4) * sizeof(uint64_t));
+        if (!NT_SUCCESS(Status)) {
+            Frame->Rax = (uint64_t)(int64_t)Status;
+            return;
+        }
+    }
+
+    ETHREAD *Thread = PsGetCurrentThread();
+    Thread->SystemCallFrame = Frame;
+    Thread->Tcb.PreviousMode = UserMode;
+    NTSTATUS Status = Service->Routine(A[0], A[1], A[2], A[3], A[4], A[5], A[6], A[7],
+                                       A[8], A[9], A[10], A[11], A[12], A[13], A[14], A[15]);
+    Thread->SystemCallFrame = NULL;
+    Frame->Rax = (uint64_t)(int64_t)Status;
+}

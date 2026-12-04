@@ -19,6 +19,14 @@ elseif(NOT _onoos_llvm_major EQUAL ONOOS_PINNED_LLVM_MAJOR)
     message(WARNING "OnoOS is tested with LLVM ${ONOOS_PINNED_LLVM_MAJOR}; found Clang ${CMAKE_C_COMPILER_VERSION}")
 endif()
 
+# The Generic platform gives no dependency-file flags, so header changes did
+# not trigger rebuilds. Ask Clang for Makefile-style depfiles explicitly.
+foreach(_lang C ASM)
+    set(CMAKE_DEPFILE_FLAGS_${_lang} "-MD -MT <DEP_TARGET> -MF <DEP_FILE>")
+    set(CMAKE_${_lang}_DEPFILE_FORMAT gcc)
+    set(CMAKE_${_lang}_DEPENDS_USE_COMPILER TRUE)
+endforeach()
+
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS ON)
@@ -39,6 +47,22 @@ set(ONOOS_FREESTANDING_FLAGS
     -Wall -Wextra -Werror=implicit-function-declaration
     -Wno-unused-parameter
 )
+
+# Flags for user-mode images (ntdll, system DLLs, system programs). Unlike the
+# kernel they may use SSE (the x64 ABI requires it) and keep unwind data.
+set(ONOOS_USER_FLAGS
+    -ffreestanding
+    -nostdlibinc
+    -fno-builtin
+    -fno-stack-protector
+    -fno-strict-aliasing
+    -mno-stack-arg-probe
+    -Wall -Wextra -Werror=implicit-function-declaration
+    -Wno-unused-parameter
+)
+
+# Preferred base of ntdll.dll, in the top part of the user address space.
+set(ONOOS_NTDLL_BASE 0x7FFC00000000)
 
 # CMake does not forward CMAKE_<LANG>_COMPILER_TARGET for a Generic system; be explicit.
 add_compile_options(--target=x86_64-unknown-windows)
@@ -62,6 +86,9 @@ configure_file(include/onoos/version.h.in ${CMAKE_BINARY_DIR}/include/onoos/vers
 
 add_subdirectory(boot)
 add_subdirectory(kernel)
+add_subdirectory(drivers)
+add_subdirectory(dll)
+add_subdirectory(programs)
 
 # ---------------------------------------------------------------------------
 # Bootable ISO (VM / test only) and QEMU helpers.
@@ -74,11 +101,13 @@ add_custom_command(
             --loader $<TARGET_FILE:osloader>
             --ia32-notice $<TARGET_FILE:ia32notice>
             --kernel $<TARGET_FILE:onokrnl>
+            --system-file $<TARGET_FILE:ntdll>
+            --system-file $<TARGET_FILE:onoinit>
             --warning ${CMAKE_SOURCE_DIR}/tools/iso/WARNING.txt
             --version ${PROJECT_VERSION}
             --work ${CMAKE_BINARY_DIR}/iso
             --output ${ONOOS_ISO}
-    DEPENDS osloader onokrnl ia32notice
+    DEPENDS osloader onokrnl ia32notice ntdll onoinit
             ${CMAKE_SOURCE_DIR}/tools/mkiso.sh
             ${CMAKE_SOURCE_DIR}/tools/iso/WARNING.txt
     COMMENT "Building ${ONOOS_ISO_NAME}"
