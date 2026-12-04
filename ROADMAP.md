@@ -18,7 +18,7 @@ For scale: [ReactOS](https://reactos.org), started in 1998 and with a long list 
 
 What this means for OnoOS:
 
-- **Full control and a clean licence**, at the cost of a **much longer road to the first bootable image**. This is accepted.
+- **Full control and a clean licence model**, at the cost of a **much longer road to the first bootable image**. This is accepted.
 - **No legacy.** We start directly with x86-64, UEFI, and NT 6+ / Windows 10-11 interfaces as the target, instead of carrying 32-bit and NT 5.x code.
 - **Each phase must end with something that boots and that we can measure.** No phase is "done" on paper.
 - **Small team, narrow focus.** One CPU architecture (x86-64), one firmware type (UEFI), and a short list of virtual and then real hardware.
@@ -73,8 +73,9 @@ Goal: a clean repository with clear legal rules, a chosen toolchain, and CI that
 | Decision: write everything from scratch, no ReactOS import | ✅ |
 | Clean-room and provenance policy in `CONTRIBUTING.md`; *Provenance* section in the PR template | 🟡 |
 | No Microsoft proprietary or leaked code, no trade secrets; same rule for ReactOS/Wine source code | 🟡 |
-| `docs/LICENSING.md`: licence scope, third-party policy, SPDX headers | 🟡 |
-| Choose the OnoOS licence (keep AGPL-3.0 or switch) before the first outside contribution | ❓ |
+| Licence model: kernel side GPL-2.0-or-later, user-mode DLLs and shared headers LGPL-2.1-or-later, docs CC-BY-SA-4.0 | ✅ |
+| `LICENSES/` (REUSE layout), `REUSE.toml`, `docs/LICENSING.md` with per-directory rules and SPDX templates | 🟡 |
+| Decide on a kernel licence exception for third-party drivers, before the first outside contribution to `kernel/` or `drivers/` | ❓ |
 | Decide whether any third-party code (for example Wine DLLs, MinGW-w64 headers) may be reused, and under which conditions | ❓ |
 | Clear OnoOS identity: name, logo, boot artwork; no third-party trademarks or look-alike artwork | ⬜ |
 
@@ -96,10 +97,11 @@ Goal: a clean repository with clear legal rules, a chosen toolchain, and CI that
 | Shallow checkouts: `actions/checkout` with `fetch-depth: 1` by default; full history only for jobs that need tags or `git describe` | ⬜ |
 | Cache the toolchain (keyed by its pinned version) and compiler outputs (ccache or equivalent) with `actions/cache` | ⬜ |
 | Licence checks on every pull request: `reuse lint` and a ScanCode scan (see `docs/LICENSING.md`) | ⬜ |
+| Directory licence check: fail if a file's SPDX licence does not match its directory (GPL-2.0-or-later vs LGPL-2.1-or-later), or if `dll/` includes a header from `kernel/` | ⬜ |
 | Publish build outputs as CI artefacts, named and labelled **"VM / test only"**, with a `WARNING.txt` (experimental, may lose data, no warranty) | ⬜ |
 | Build promotion: `dev` → `test` for testing, then `test` → `main` once tested and stable; releases tagged from `main` | ⬜ |
 
-**Phase 0 is done when:** every pull request to `dev` is built and licence-checked by CI, the toolchain is pinned and cached, and the licence decision is made.
+**Phase 0 is done when:** every pull request to `dev` is built and licence-checked by CI, the toolchain is pinned and cached, and the per-directory licence check is in place.
 
 ---
 
@@ -215,7 +217,7 @@ Writing everything from scratch only works if each piece stays small, tested, an
 | | OnoOS focus |
 | --- | --- |
 | **Privacy** | Privacy as a release blocker, with a published audit of every network-facing component. |
-| **Codebase** | Written from scratch: one licence, known provenance for every line, no legacy NT 5.x or 32-bit code. |
+| **Codebase** | Written from scratch: a clear per-directory licence model, known provenance for every line, no legacy NT 5.x or 32-bit code. |
 | **Performance** | Published benchmarks against Windows 11 from Phase 3 onwards. |
 | **Modest hardware** | Reference low-end machine tested at every release; no TPM or online account requirement. |
 | **x86-64 and modern APIs first** | Older targets are kept only while they cost little. |
@@ -239,9 +241,9 @@ Proposal (not set up yet, pending the maintainer's approval):
 In order:
 
 1. Merge this update (from-scratch decision, licensing and provenance rules) from `dev` into `main`, then bring `test` up to date with `main`.
-2. Decide the OnoOS licence (keep AGPL-3.0 or switch), see `docs/LICENSING.md`.
+2. Decide on the kernel licence exception for third-party drivers, see `docs/LICENSING.md`.
 3. Choose the toolchain, build system and API headers (0.3), and document the local build.
-4. Add the GitHub Actions workflow: shallow checkout, cached toolchain, `reuse lint` and ScanCode checks.
+4. Add the GitHub Actions workflow: shallow checkout, cached toolchain, `reuse lint`, the directory licence check and ScanCode.
 5. Write the UEFI loader and a kernel that prints to the serial port (Phase 1).
 6. Add the automated QEMU boot test and publish nightly images labelled "VM / test only".
 7. Set up Milestones, labels, Issues and the Project board.
@@ -250,8 +252,8 @@ In order:
 
 | Decision | Options | Status |
 | --- | --- | --- |
-| OnoOS licence | Keep AGPL-3.0 / GPL-3.0-or-later / GPL-2.0-or-later / permissive (see `docs/LICENSING.md`) | ❓ |
-| Reuse of any third-party code | None / case-by-case (for example Wine DLLs under LGPL, MinGW-w64 headers) | ❓ |
+| Kernel licence exception for third-party drivers | None / exception for drivers using only documented interfaces (see `docs/LICENSING.md`) | ❓ |
+| Reuse of any third-party code | None / case-by-case (for example Wine DLLs under LGPL-2.1-or-later, an exception to the clean-room rule) | ❓ |
 | Toolchain | LLVM/Clang + `lld-link` / MinGW-w64 GCC / MSVC as an extra | ❓ |
 | Windows API headers | OnoOS-written / third-party with a compatible licence | ❓ |
 | GPU driver strategy | Vendor Windows drivers via WDDM / ported open-source drivers | ❓ (Phase 5) |
@@ -261,6 +263,7 @@ In order:
 - **Scope and time to first boot:** writing everything from scratch is a very large effort, and the first useful image is far away. Mitigation: narrow targets (x86-64, UEFI, VMs), small milestones that each boot and are tested.
 - **Contributors:** few people know NT internals. Mitigation: good docs and design notes, small well-defined issues.
 - **Legal (contamination):** a single file copied from Microsoft, leaked, or ReactOS code would taint the repository. Mitigation: clean-room policy, provenance in every pull request, REUSE and ScanCode checks in CI.
+- **Licence boundary:** GPL code leaking into the LGPL DLLs would change their licence. Mitigation: per-directory rules in `docs/LICENSING.md`, a CI check on SPDX headers and include paths.
 - **Trademarks:** confusion with Windows or ReactOS. Mitigation: clear OnoOS name and identity, third-party names used only to describe compatibility.
 - **User safety:** early images are unstable and insecure. Mitigation: images labelled "VM / test only", no-warranty notice, no real-hardware support claimed before Phase 6.
 - **Hardware and GPU drivers:** the biggest technical unknown for games and real hardware. Mitigation: VMs first, a short list of reference hardware, early research during Phase 4.

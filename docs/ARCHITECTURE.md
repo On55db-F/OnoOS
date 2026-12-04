@@ -19,7 +19,7 @@ The trade-off is a much larger amount of kernel work.
 OnoOS does not import ReactOS or any other NT reimplementation. Every component is written for OnoOS. This was decided on 2026-12-04, replacing the earlier plan to start from the ReactOS codebase, for three reasons:
 
 - **Full control** over design, code style, and priorities, with no legacy to carry.
-- **A clean, single licence**, with no per-file licence triage (ReactOS mixes GPL-2.0-or-later, GPL-2.0-only, LGPL, MIT/BSD and other licences, some incompatible with AGPL-3.0/GPL-3.0).
+- **A clean licence model we choose ourselves**, with no per-file licence triage (ReactOS mixes GPL-2.0-or-later, GPL-2.0-only, LGPL, MIT/BSD and other licences).
 - **Simple provenance**: every line has a known author and origin.
 
 The cost is a longer road to the first bootable image. It is accepted.
@@ -45,9 +45,13 @@ Reading ReactOS source code and transcribing it, even with renamed variables or 
 
 ### Open points
 
-- **Licence.** The repository is under AGPL-3.0. Since nothing is imported, the project is free to keep it or choose another licence (for example GPL-3.0-or-later, GPL-2.0-or-later, or a permissive licence) before outside contributions arrive. See [LICENSING.md](LICENSING.md).
+- **Drivers and the GPL kernel.** Whether the kernel licence gets an exception for third-party drivers that use only the documented driver interfaces. See [LICENSING.md](LICENSING.md#5-applications-and-drivers).
 - **Toolchain.** Which compiler produces PE/COFF images for the kernel, drivers and DLLs (for example LLVM/Clang with `lld-link`, MinGW-w64 GCC, or MSVC as an optional extra).
 - **Headers.** Which Windows API headers to use. Microsoft's SDK/WDK headers cannot be redistributed; options are OnoOS-written headers or third-party headers with a compatible licence (for example MinGW-w64's).
+
+## Licence boundary
+
+The kernel side (boot loader, kernel, HAL, drivers, system programs) is GPL-2.0-or-later. The user-mode system DLLs that applications link against (`ntdll`, `kernelbase`, `kernel32`, `user32`, `gdi32`, …) are LGPL-2.1-or-later. The two sides share definitions (system-call numbers, structures, status codes) only through `include/`, which is LGPL-2.1-or-later. This boundary is part of the architecture: a DLL must never depend on kernel-internal headers or code. See [LICENSING.md](LICENSING.md).
 
 ## Target layers
 
