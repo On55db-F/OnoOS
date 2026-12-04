@@ -8,7 +8,7 @@ OnoOS builds on a **Linux** or **Windows** host and produces a **UEFI-bootable I
 
 | Tool | Use | Notes |
 | --- | --- | --- |
-| LLVM: `clang`, `lld-link`, `llvm-lib`, `llvm-rc` | Compiler and PE/COFF linker for the loader, kernel, drivers and DLLs | One pinned version, recorded in `cmake/` and in CI. MSVC and MinGW-w64 GCC are not supported. |
+| LLVM 18: `clang`, `lld-link` | Compiler and PE/COFF linker for the loader, kernel, drivers and DLLs | LLVM 18 is pinned: CMake warns on another version; with versioned binaries pass `-DONOOS_LLVM_SUFFIX=-18` (as CI does). MSVC and MinGW-w64 GCC are not supported. |
 | CMake ≥ 3.20 and Ninja | Build system | |
 | `xorriso`, `mtools`, `dosfstools` | Build the ISO and its FAT EFI system partition image | Linux host, or WSL on Windows. A containerised build is provided in `tools/docker/Dockerfile`. |
 | QEMU (`qemu-system-x86_64`) and OVMF | Run and test the image | OVMF is the UEFI firmware for QEMU (package `ovmf` on Debian/Ubuntu, `edk2-ovmf` on Fedora) |
@@ -45,7 +45,7 @@ QEMU, the simple way:
 cmake --build build --target run
 ```
 
-This wraps `tools/run-qemu.sh`. By hand:
+This wraps `tools/run-qemu.sh`, which reads `ONOOS_QEMU_MEMORY`, `ONOOS_QEMU_CPU`, `ONOOS_QEMU_HEADLESS=1`, `OVMF_CODE` and `OVMF_VARS`. By hand:
 
 ```sh
 qemu-system-x86_64 -machine q35 -m 512M -cpu qemu64,+nx \
@@ -66,7 +66,7 @@ Secure Boot must be off: OnoOS images are not signed before Phase 7.
 
 ## Boot test (CI)
 
-CI builds the ISO, starts it in QEMU with OVMF and no display, reads the serial log, and fails if `OnoOS: boot complete` does not appear within the time limit. Run it locally with `tools/smoke-test.sh`.
+CI (`.github/workflows/build.yml`) checks licences (`reuse lint`, `tools/check-licences.sh`), builds the ISO, starts it in QEMU with OVMF and no display, reads the serial log, and fails if `OnoOS: boot complete` does not appear within the time limit. The ISO is published as the artefact `onoos-x86_64-vm-test-only-iso`. Run it locally with `tools/smoke-test.sh`.
 
 ## Licence headers
 

@@ -92,19 +92,20 @@ Goal: a clean repository with clear legal rules, a chosen toolchain, and CI that
 | Build system: **CMake (≥ 3.20) + Ninja**, with a toolchain file in `cmake/` | ✅ |
 | Windows API headers: **OnoOS-written**, from public documentation, in `include/` (LGPL-2.1-or-later). Never Microsoft SDK/WDK headers; no MinGW-w64 headers in the repository | ✅ |
 | Bootable image: **UEFI-bootable ISO** (El Torito with an embedded FAT EFI system partition, `EFI/BOOT/BOOTX64.EFI`), built with `xorriso` and `mtools`; tested with QEMU + OVMF | ✅ |
-| Document a local build on Linux and Windows (`docs/BUILDING.md`) | 🟡 |
-| Pinned, reproducible toolchain version (container image or script) | ⬜ |
+| Document a local build (`docs/BUILDING.md`; Linux and WSL, plus a Docker build) | ✅ |
+| Pinned toolchain: LLVM 18 | ✅ |
+| Pinned, reproducible toolchain version (container image or script): `tools/docker/Dockerfile` | ✅ |
 
 ### 0.4 CI (GitHub Actions)
 
 | Task | Status |
 | --- | --- |
-| Build workflow on every pull request to `dev` | ⬜ |
-| Shallow checkouts: `actions/checkout` with `fetch-depth: 1` by default; full history only for jobs that need tags or `git describe` | ⬜ |
-| Cache the toolchain (keyed by its pinned version) and compiler outputs (ccache or equivalent) with `actions/cache` | ⬜ |
-| Licence checks on every pull request: `reuse lint` and a ScanCode scan (see `docs/LICENSING.md`) | ⬜ |
-| Directory licence check: fail if a file's SPDX licence does not match its directory (GPL-2.0-or-later vs LGPL-2.1-or-later), or if `dll/` includes a header from `kernel/` | ⬜ |
-| Publish build outputs as CI artefacts, named and labelled **"VM / test only"**, with a `WARNING.txt` (experimental, may lose data, no warranty) | ⬜ |
+| Build workflow on every push and pull request (`.github/workflows/build.yml`) | ✅ |
+| Shallow checkouts: `actions/checkout` with `fetch-depth: 1` by default; full history only for jobs that need tags or `git describe` | ✅ |
+| Cache the toolchain (keyed by its pinned version) and compiler outputs (ccache or equivalent) with `actions/cache` (LLVM 18 comes from the runner's packages for now) | ⬜ |
+| Licence checks on every pull request: `reuse lint` (done) and a ScanCode scan (not yet) (see `docs/LICENSING.md`) | 🟡 |
+| Directory licence check: fail if a file's SPDX licence does not match its directory (GPL-2.0-or-later vs LGPL-2.1-or-later), or if `dll/` includes a header from `kernel/` (`tools/check-licences.sh`) | ✅ |
+| Publish build outputs as CI artefacts, named and labelled **"VM / test only"**, with a `WARNING.txt` (experimental, may lose data, no warranty): artefact `onoos-x86_64-vm-test-only-iso` | ✅ |
 | Build promotion: `dev` → `test` for testing, then `test` → `main` once tested and stable; releases tagged from `main` | ⬜ |
 
 **Phase 0 is done when:** every pull request to `dev` is built and licence-checked by CI, the toolchain is pinned and cached, and the per-directory licence check is in place.
@@ -114,6 +115,8 @@ Goal: a clean repository with clear legal rules, a chosen toolchain, and CI that
 ## 5. Phase 1 — First boot
 
 Goal: OnoOS's own code boots in a VM, and CI proves it on every change. Nothing is borrowed: the loader and the kernel are OnoOS code.
+
+Status (2026-12-04): ✅ loader, ✅ kernel entry (serial and framebuffer console, GDT/IDT, physical page allocator, pool), ✅ bootable ISO, ✅ automated boot test in CI; ⬜ timer interrupt, ⬜ APIC/IOAPIC and HAL timer, ⬜ ACPI table parsing (the RSDP is passed to the kernel but not parsed yet).
 
 - **UEFI boot loader** (x86-64, PE32+ EFI application): reads the kernel image from the EFI system partition, gets the memory map, sets up long-mode page tables with NX enabled (`EFER.NXE`), and passes a boot information block (memory map, GOP framebuffer, ACPI RSDP, kernel image base and size, command line) to the kernel. No legacy BIOS boot.
 - **Kernel entry**: the kernel is a PE32+ image; early console over the serial port (COM1) and the UEFI framebuffer, CPU setup (GDT, TSS, IDT, exceptions), physical memory allocator, kernel heap, timer interrupt, a debug log. All memory is mapped W^X (never writable and executable at once).
