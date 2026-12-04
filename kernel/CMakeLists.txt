@@ -32,6 +32,12 @@ add_executable(onokrnl
     mm/image.c
     mm/vmsvc.c
     ex/pool.c
+    ex/worker.c
+    ex/exobj.c
+    ob/obinit.c
+    ob/obhandle.c
+    ob/obtest.c
+    rtl/unicode.c
     ex/display.c
     ps/create.c
     ps/psmgr.c
