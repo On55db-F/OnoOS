@@ -14,7 +14,8 @@
 
 ## Non-goals
 
-- OnoOS does not contain, redistribute, or derive from Microsoft source code or leaked code. Contributors who have seen Microsoft Windows source code must not contribute to the kernel or system components (clean-room policy, see [CONTRIBUTING.md](CONTRIBUTING.md)).
+- OnoOS does not contain, redistribute, or derive from Microsoft proprietary code, leaked source code, or trade secrets. Contributors who have seen Microsoft Windows source code must not contribute to the kernel or system components (clean-room policy, see [CONTRIBUTING.md](CONTRIBUTING.md)).
+- OnoOS is not a fork of ReactOS and does not import ReactOS code. It is written from scratch (see below).
 - OnoOS is not a Linux distribution with a Windows theme.
 
 ## Architecture direction
@@ -25,13 +26,25 @@ The intended direction (to be refined in [docs/ARCHITECTURE.md](docs/ARCHITECTUR
 
 | Layer | Direction |
 | --- | --- |
-| Kernel & executive | NT-compatible kernel (object manager, I/O manager, memory manager, NT system calls), so that Windows drivers and low-level software can work. OnoOS starts from the [ReactOS](https://reactos.org) codebase as a foundation, and plans to progressively rewrite most components. |
+| Kernel & executive | NT-compatible kernel (object manager, I/O manager, memory manager, NT system calls), so that Windows drivers and low-level software can work. Written from scratch for OnoOS. |
 | Driver model | WDM / KMDF compatible, to reuse existing Windows drivers. |
-| User mode (Win32) | `ntdll`, `kernel32`, `user32`, etc., sharing work with [Wine](https://www.winehq.org) where licences allow. |
+| User mode (Win32) | `ntdll`, `kernel32`, `user32`, etc. Whether any third-party code (for example from [Wine](https://www.winehq.org)) may be reused is an open decision, see [docs/LICENSING.md](docs/LICENSING.md). |
 | Graphics & games | Modern GPU stack with DirectX support through Vulkan translation (e.g. DXVK / VKD3D-Proton). |
 | Shell | Lightweight desktop, familiar to Windows users, with no ads or suggested content. |
 
+## Written from scratch
+
+OnoOS does **not** import code from ReactOS or any other NT reimplementation. Every component is written for OnoOS, so that the project keeps full control over its design and a clean, single licence. This makes the road to a first bootable image longer, and that is an accepted trade-off.
+
+ReactOS and others are used only as **references**, in a clean-room style: public specifications and documentation, books, published design notes, and the observed behaviour of software. Reading another project's source code and translating it line by line would still produce a derivative work of that code, under its licence, so it is not allowed. See [CONTRIBUTING.md](CONTRIBUTING.md#clean-room-and-provenance-policy) for the exact rules.
+
+## Safety notice
+
+OnoOS is experimental software at a very early stage. Any image built by CI is meant **for virtual machines and testing only**. Do not install it on a machine that holds data you care about. OnoOS is provided **without any warranty**, as stated in sections 15 and 16 of the [licence](LICENSE).
+
 ## Related projects
+
+These projects are used as references for behaviour and documentation only. No code is imported from them.
 
 - [ReactOS](https://reactos.org): the long-running open-source NT-compatible OS (Windows Server 2003 era, moving towards NT 6).
 - [LiberNT](https://libernt.com): a ReactOS fork targeting Windows 11 compatibility.
@@ -45,6 +58,10 @@ See [ROADMAP.md](ROADMAP.md) for phases, milestones and current status.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the branch workflow and rules.
 
+## Name and trademarks
+
+"OnoOS" is the only name used for this project, with its own visual identity. Windows is a trademark of Microsoft Corporation, and ReactOS is a trademark of the ReactOS Foundation. These and other third-party names are used here only to describe compatibility or to refer to other projects. OnoOS is not affiliated with, endorsed by, or sponsored by Microsoft, the ReactOS project, or any other project mentioned here.
+
 ## Licence
 
-OnoOS is licensed under the [GNU Affero General Public License v3.0](LICENSE).
+OnoOS is licensed under the [GNU Affero General Public License v3.0](LICENSE). The final licence choice is still open, see [docs/LICENSING.md](docs/LICENSING.md).

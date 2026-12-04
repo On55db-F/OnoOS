@@ -14,22 +14,25 @@ OnoOS aims at something very large: an NT-compatible OS that runs Windows 10/11 
 
 For scale: [ReactOS](https://reactos.org), started in 1998 and with a long list of contributors, is still alpha software (0.4.16 is the current release line), mostly targets the Windows Server 2003 (NT 5.2) API level, and is only now moving towards NT 6 and solid x86-64 support. [LiberNT](https://libernt.com) is a fork of it aiming at Windows 11 compatibility.
 
+**Decision (2026-12-04): OnoOS is written from scratch.** It does not import ReactOS or any other NT reimplementation (this replaces the earlier plan to start from the ReactOS codebase). ReactOS, Wine and Windows are used only as references, in a clean-room style. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/LICENSING.md](docs/LICENSING.md).
+
 What this means for OnoOS:
 
-- **We do not start from zero.** Starting from ReactOS gives us a kernel, a boot path, a Win32 subsystem, drivers and test suites on day one.
-- **"Rewrite most of it" is a multi-year goal**, done one component at a time, only when a rewrite clearly brings something (64-bit, NT 6+ APIs, performance, maintainability).
+- **Full control and a clean licence**, at the cost of a **much longer road to the first bootable image**. This is accepted.
+- **No legacy.** We start directly with x86-64, UEFI, and NT 6+ / Windows 10-11 interfaces as the target, instead of carrying 32-bit and NT 5.x code.
 - **Each phase must end with something that boots and that we can measure.** No phase is "done" on paper.
-- **Small team, narrow focus.** Early on, we support one CPU architecture (x86-64), one firmware type (UEFI, BIOS kept only while it costs nothing), and a short list of virtual and real hardware.
+- **Small team, narrow focus.** One CPU architecture (x86-64), one firmware type (UEFI), and a short list of virtual and then real hardware.
 
 ---
 
 ## 2. Principles that drive priorities
 
-1. **Always bootable.** `dev` must build and boot in a VM at all times. CI enforces it.
+1. **Always bootable.** As soon as Phase 1 delivers a first boot, `dev` must build and boot in a VM at all times. CI enforces it.
 2. **Measure before claiming.** Performance and compatibility claims come from published, reproducible benchmarks and test results.
 3. **Privacy is a release blocker.** No telemetry, no hidden network traffic, no mandatory online account. A privacy regression blocks a release like a crash does.
-4. **Legally clean.** Clean-room policy (see [CONTRIBUTING.md](CONTRIBUTING.md)) and licence compatibility are checked before code is merged, not after.
-5. **Upstream-friendly while it is useful.** As long as most of the code comes from ReactOS, we keep the ability to pull fixes from it, and we send generic fixes back.
+4. **Legally clean.** Clean-room rules, provenance of every contribution, and licence headers (see [CONTRIBUTING.md](CONTRIBUTING.md)) are checked before code is merged, not after.
+5. **Test against real behaviour.** Behaviour is specified by documentation and by tests run on Windows, then the same tests run on OnoOS.
+6. **Safe by default for users.** Every image built before 1.0 is labelled for virtual machines and testing only, with no warranty.
 
 ---
 
@@ -37,127 +40,141 @@ What this means for OnoOS:
 
 | Phase | Goal | Exit criterion | Status |
 | --- | --- | --- | --- |
-| **0. Foundations** | Repository, licence, ReactOS import, build, CI | CI builds an ISO from `dev` on every push | 🟡 |
-| **1. First boot** | OnoOS boots and installs in a VM, automatically tested | Unattended install + boot to desktop in QEMU, checked by CI | ⬜ |
-| **2. Own the base** | OnoOS identity, x86-64 first, test and benchmark infrastructure | x86-64 build is the default; test and benchmark results published per build | ⬜ |
-| **3. Modern NT foundations** | UEFI, NT 6+ kernel and user-mode APIs, SMP, modern storage | A defined list of "modern" apps (see milestone M3) starts and runs | ⬜ |
-| **4. Apps and games** | DirectX via Vulkan, GPU drivers, modern runtimes | A defined list of games and office apps runs, with published frame rates | ⬜ |
-| **5. Real hardware** | Drivers (WDM/KMDF), power management, Wi-Fi, USB 3 | OnoOS runs as a daily driver on 3 reference machines | ⬜ |
-| **6. Product 1.0** | Shell, installer, updates, docs | Public 1.0 release | ⬜ |
+| **0. Foundations** | Repository, rules, licence, toolchain, CI | CI builds and checks every pull request (licence headers included) | 🟡 |
+| **1. First boot** | OnoOS's own UEFI loader starts the OnoOS kernel in a VM | Kernel boots in QEMU and reports over the serial port, checked by CI | ⬜ |
+| **2. Kernel core** | Executive basics and the first user-mode process | A native user-mode program runs on top of `ntdll`, checked by CI | ⬜ |
+| **3. Win32 base** | Win32 subsystem, console and first graphics | A defined list of console and simple GUI apps runs in a VM | ⬜ |
+| **4. Modern NT** | NT 6+ APIs, storage, file systems, security model | A defined list of "modern" apps (milestone M4) installs and runs | ⬜ |
+| **5. Apps and games** | DirectX via Vulkan, GPU drivers, modern runtimes | A defined list of games and office apps runs, with published frame rates | ⬜ |
+| **6. Real hardware** | Drivers (WDM/KMDF), power management, Wi-Fi, USB 3 | OnoOS runs as a daily driver on 3 reference machines | ⬜ |
+| **7. Product 1.0** | Shell, installer, updates, docs | Public 1.0 release | ⬜ |
 
-Phases overlap: work on Phase 3 can start before Phase 2 is closed, but a phase is only marked ✅ when its exit criterion is met.
+Phases overlap: work on a later phase can start early, but a phase is only marked ✅ when its exit criterion is met.
 
 ---
 
 ## 4. Phase 0 — Foundations (now)
 
-Goal: a clean repository that builds an OnoOS ISO automatically.
+Goal: a clean repository with clear legal rules, a chosen toolchain, and CI that builds and checks every change.
 
 ### 0.1 Repository hygiene
 
 | Task | Status |
 | --- | --- |
 | README, architecture draft, `.editorconfig`, `.gitignore`, PR template on `main` | ✅ |
-| `CONTRIBUTING.md` on `main`, stating that documentation goes from `dev` to `main` and code goes through `dev` → `test` → `main` | 🟡 |
-| Bring `dev` and `test` up to date with `main` | 🟡 (`dev` done, `test` pending) |
-| This roadmap merged | 🟡 |
+| `CONTRIBUTING.md` and this roadmap on `main` | ✅ |
+| Bring `test` up to date with `main` | 🟡 |
 | Branch protection on `main`, `test`, `dev` (pull requests only, CI must pass) | ⬜ |
 
-### 0.2 Licence decision ❓
-
-The repository is under **AGPL-3.0**. ReactOS is mostly **GPL-2.0-or-later** and **LGPL-2.1-or-later** (Wine-derived DLLs), which can be used in an AGPL-3.0 work. Some files may be **GPL-2.0-only** or carry other licences that are not compatible.
+### 0.2 Legal foundations
 
 | Task | Status |
 | --- | --- |
-| Run a licence scan on the ReactOS tree (e.g. [ScanCode](https://github.com/aboutcode-org/scancode-toolkit) or [REUSE](https://reuse.software)) and list every file that is not compatible with AGPL-3.0 | ⬜ |
-| Decide: keep AGPL-3.0 for the whole tree, or use GPL-2.0-or-later / GPL-3.0-or-later for the imported tree and AGPL-3.0 for new OnoOS code only | ❓ |
-| For each incompatible file: remove, replace, or keep under its own licence if it is a separate work | ⬜ |
-| Document the result in `docs/LICENSING.md` and add a licence check to CI | ⬜ |
+| Decision: write everything from scratch, no ReactOS import | ✅ |
+| Clean-room and provenance policy in `CONTRIBUTING.md`; *Provenance* section in the PR template | 🟡 |
+| No Microsoft proprietary or leaked code, no trade secrets; same rule for ReactOS/Wine source code | 🟡 |
+| `docs/LICENSING.md`: licence scope, third-party policy, SPDX headers | 🟡 |
+| Choose the OnoOS licence (keep AGPL-3.0 or switch) before the first outside contribution | ❓ |
+| Decide whether any third-party code (for example Wine DLLs, MinGW-w64 headers) may be reused, and under which conditions | ❓ |
+| Clear OnoOS identity: name, logo, boot artwork; no third-party trademarks or look-alike artwork | ⬜ |
 
-Things to weigh in the decision: the AGPL network clause brings little to an OS; a licence identical to ReactOS makes exchanging code with them easier; third-party drivers and applications are not affected either way.
-
-### 0.3 Import ReactOS
-
-| Task | Status |
-| --- | --- |
-| Pick the import point: the latest ReactOS release tag (0.4.16) or a recent `master` commit | ❓ |
-| Import **with full git history** (keeps attribution, `git blame`, and makes upstream merges possible), merged into the OnoOS history | ⬜ |
-| Add ReactOS as an `upstream` remote and document how to pull upstream fixes (`docs/UPSTREAM.md`) | ⬜ |
-| Keep the ReactOS tree at the repository root (easier upstream merges than a subdirectory) | ⬜ |
-
-Recommendation: import from the latest release tag for a stable first boot, then follow upstream `master` regularly until our changes diverge too much.
-
-### 0.4 Build pipeline and CI
+### 0.3 Toolchain and build
 
 | Task | Status |
 | --- | --- |
-| Document a local build: [RosBE](https://github.com/reactos/RosBE) (GCC) on Linux and Windows, and MSVC on Windows | ⬜ |
-| GitHub Actions workflow: build x86 and x86-64 ISOs on every pull request to `dev` (start from ReactOS's own workflow) | ⬜ |
-| Cache the toolchain and build outputs to keep CI times reasonable | ⬜ |
-| Publish the ISO as a CI artefact on every `dev` build | ⬜ |
+| Choose the toolchain that produces PE/COFF images (proposal: LLVM/Clang + `lld-link`; MinGW-w64 GCC or MSVC as alternatives) | ❓ |
+| Choose the build system (proposal: CMake + Ninja) | ❓ |
+| Choose the Windows API headers (OnoOS-written, or third-party with a compatible licence; never Microsoft SDK/WDK headers) | ❓ |
+| Document a local build on Linux and Windows (`docs/BUILDING.md`) | ⬜ |
+| Pinned, reproducible toolchain version (container image or script) | ⬜ |
+
+### 0.4 CI (GitHub Actions)
+
+| Task | Status |
+| --- | --- |
+| Build workflow on every pull request to `dev` | ⬜ |
+| Shallow checkouts: `actions/checkout` with `fetch-depth: 1` by default; full history only for jobs that need tags or `git describe` | ⬜ |
+| Cache the toolchain (keyed by its pinned version) and compiler outputs (ccache or equivalent) with `actions/cache` | ⬜ |
+| Licence checks on every pull request: `reuse lint` and a ScanCode scan (see `docs/LICENSING.md`) | ⬜ |
+| Publish build outputs as CI artefacts, named and labelled **"VM / test only"**, with a `WARNING.txt` (experimental, may lose data, no warranty) | ⬜ |
 | Build promotion: `dev` → `test` for testing, then `test` → `main` once tested and stable; releases tagged from `main` | ⬜ |
 
-**Phase 0 is done when:** every push to `dev` produces a downloadable ISO, and the licence status of every file is known.
+**Phase 0 is done when:** every pull request to `dev` is built and licence-checked by CI, the toolchain is pinned and cached, and the licence decision is made.
 
 ---
 
 ## 5. Phase 1 — First boot
 
-Goal: OnoOS boots, installs and reaches the desktop in a VM, and CI proves it on every change.
+Goal: OnoOS's own code boots in a VM, and CI proves it on every change. Nothing is borrowed: the loader and the kernel are OnoOS code.
 
-- Boot and install in QEMU/KVM, VirtualBox and VMware (x86 and x86-64).
-- Unattended install mode used by CI.
-- Automated boot test in CI: start the ISO in QEMU, read the serial debug log, fail the build if the desktop is not reached within a time limit.
-- Run the existing ReactOS and Wine test suites (`rostests`, `winetests`) and store results per build, to have a compatibility baseline.
-- Known-issues list for the first image.
+- **UEFI boot loader** (x86-64): reads the kernel image from the EFI system partition, gets the memory map, sets up long-mode page tables, and passes a boot information block to the kernel.
+- **Kernel entry**: early console over the serial port and the UEFI framebuffer, CPU setup (GDT, IDT, exceptions), physical memory allocator, kernel heap, timer interrupt, a debug log.
+- **HAL skeleton**: APIC and timer, ACPI table parsing for the basics.
+- **Bootable image**: a script that builds a disk/ISO image with the loader and kernel.
+- **Automated boot test**: start the image in QEMU with OVMF, read the serial log, fail the build if the kernel does not reach its "boot complete" marker in time.
 
-**Milestone M1 — "It boots":** first public nightly ISO that installs and boots in QEMU, with a green automated boot test.
-
----
-
-## 6. Phase 2 — Own the base
-
-Goal: OnoOS stops being "ReactOS with another name" and gets the tools to measure progress.
-
-- **Identity:** OnoOS branding in boot screens, installer and shell; version scheme (proposal: `0.x` until 1.0, date-based nightlies).
-- **x86-64 first:** make the 64-bit build the default and the CI priority; fix the blockers that keep it behind the 32-bit build. 32-bit stays as long as it costs little.
-- **Privacy audit:** list every component that opens a network connection, check that each one is visible and can be turned off; write a short privacy policy for the system (`docs/PRIVACY.md`).
-- **Compatibility dashboard:** a list of target applications with their status (installs / starts / usable), updated by CI where it can be automated.
-- **Benchmark harness:** boot time, idle RAM, disk footprint, plus a few CPU and I/O benchmarks, run on the same VM and hardware as Windows 11 to compare. Results published per release.
-- **Upstream process:** regular merges from ReactOS, and generic fixes sent back.
-
-**Milestone M2 — "Measured":** x86-64 is the default build, and every release has published test and benchmark results.
+**Milestone M1 — "It boots":** first nightly image (VM / test only) that boots the OnoOS kernel in QEMU, with a green automated boot test.
 
 ---
 
-## 7. Phase 3 — Modern NT foundations
+## 6. Phase 2 — Kernel core
 
-Goal: the kernel and user mode expose enough of NT 6+ (Vista to Windows 11) for modern applications to start. This is where most of the rewriting begins.
+Goal: an NT-style executive that can run a first user-mode process.
 
-- **Boot:** UEFI boot loader as the default path, GPT disks.
-- **Kernel/executive:** SMP stability, memory manager improvements, NT 6+ system calls and kernel objects that modern software relies on; rewrite components where this is the cleaner path.
+- **Executive:** object manager and namespace, handles, process and thread manager, scheduler (SMP-ready design from the start), synchronisation objects, virtual memory manager, I/O manager with IRPs.
+- **System calls:** the native system-call interface, designed for NT 6+ semantics.
+- **Minimal drivers:** storage for the VM (AHCI or virtio), a first read-only file system, keyboard, serial.
+- **User mode:** PE loader, `ntdll` with the native API, a native "init" process (in the spirit of `smss`).
+- **Tests:** kernel unit tests and a user-mode native test suite run in QEMU by CI.
+- **Design notes:** one short document in `docs/` per executive component, citing the public references used (clean-room provenance).
+
+**Milestone M2 — "First process":** a native user-mode program starts on `ntdll`, makes system calls, and its output is checked by CI.
+
+---
+
+## 7. Phase 3 — Win32 base
+
+Goal: real Windows programs start, first in a console, then with a simple GUI.
+
+- **Win32 base:** `kernelbase`/`kernel32`, API sets, CSR-style subsystem server, console host.
+- **First graphics:** framebuffer driver, window manager and `win32k`-style kernel part, `user32`/`gdi32` basics.
+- **Compatibility tests:** API behaviour tests written against public documentation, run on Windows to record the expected results, then on OnoOS. Results stored per build.
+- **Identity:** OnoOS branding in boot screens and the first shell; version scheme (proposal: `0.x` until 1.0, date-based nightlies).
+- **Benchmark harness:** boot time, idle RAM, disk footprint, plus a few CPU and I/O benchmarks, run on the same VM as Windows 11 to compare.
+- **Privacy audit:** list every component that opens a network connection (none yet), and keep that list as a release check (`docs/PRIVACY.md`).
+
+**Milestone M3 — "Win32 runs":** a fixed list of console tools and simple GUI programs runs in a VM, and every build has published test and benchmark results.
+
+---
+
+## 8. Phase 4 — Modern NT
+
+Goal: the kernel and user mode expose enough of NT 6+ (Vista to Windows 11) for modern applications to install and run.
+
+- **Boot and disks:** GPT, installer-friendly disk layout.
+- **Kernel/executive:** SMP stability, memory manager features, the NT 6+ system calls and kernel objects that modern software relies on.
 - **User mode:** `kernelbase` / API sets, NT 6+ Win32 APIs, modern loader features, Unicode and locale updates.
-- **Storage and file systems:** NVMe/AHCI, NTFS read-write as a first-class file system.
+- **Storage and file systems:** NVMe/AHCI, NTFS read-write as a first-class file system (written from the public on-disk format documentation).
 - **Security model:** enough of tokens, ACLs and integrity levels for installers and modern apps.
 
-**Milestone M3 — "Modern apps start":** a fixed list of applications installs and runs on x86-64: for example a current web browser, 7-Zip, Notepad++, LibreOffice, VLC, a .NET (Framework and modern .NET) application. The list is agreed at the start of the phase and tracked in the compatibility dashboard.
+**Milestone M4 — "Modern apps run":** a fixed list of applications installs and runs on x86-64: for example a current web browser, 7-Zip, Notepad++, LibreOffice, VLC, a .NET (Framework and modern .NET) application. The list is agreed at the start of the phase and tracked with the compatibility tests started in Phase 3.
 
 ---
 
-## 8. Phase 4 — Apps and games
+## 9. Phase 5 — Apps and games
 
 Goal: the "faster than Windows 11 for apps and games" promise becomes testable.
 
-- **Graphics stack:** a working Vulkan path, then DirectX 9–11 via [DXVK](https://github.com/doitsujin/dxvk) and DirectX 12 via [VKD3D-Proton](https://github.com/HansKristian-Work/vkd3d-proton).
+- **Graphics stack:** a working Vulkan path, then DirectX 9–11 via [DXVK](https://github.com/doitsujin/dxvk) and DirectX 12 via [VKD3D-Proton](https://github.com/HansKristian-Work/vkd3d-proton). These are third-party projects: reusing them requires approval under the third-party policy in `docs/LICENSING.md`; otherwise OnoOS writes its own translation layer.
 - **GPU drivers:** the hardest open question. Options to evaluate: running the vendors' own Windows drivers (needs a strong WDDM implementation), or open-source drivers ported to OnoOS. ❓
 - **Runtimes:** Visual C++ redistributables, .NET, DirectX redistributables, common game launchers.
 - **Audio and input:** modern audio stack, game controllers.
 
-**Milestone M4 — "Games run":** a fixed list of games runs with published frame-rate comparisons against Windows 11 on the same hardware.
+**Milestone M5 — "Games run":** a fixed list of games runs with published frame-rate comparisons against Windows 11 on the same hardware.
 
 ---
 
-## 9. Phase 5 — Real hardware
+## 10. Phase 6 — Real hardware
 
 Goal: OnoOS is usable as a daily system on real, modest machines.
 
@@ -165,85 +182,85 @@ Goal: OnoOS is usable as a daily system on real, modest machines.
 - **Hardware support:** ACPI and power management (sleep, battery), USB 3, Wi-Fi, Bluetooth, laptop touchpads.
 - **Reference machines:** pick 3 real machines (for example one older laptop with 4 GB RAM and an HDD, one mid-range desktop, one recent laptop) and test every release on them.
 
-**Milestone M5 — "Daily driver":** the team uses OnoOS daily on the 3 reference machines.
+**Milestone M6 — "Daily driver":** the team uses OnoOS daily on the 3 reference machines.
 
 ---
 
-## 10. Phase 6 — Product 1.0
+## 11. Phase 7 — Product 1.0
 
 - Lightweight shell familiar to Windows users, with no ads or suggested content.
 - Graphical installer with no online account and privacy-respecting defaults.
 - Update system that the user controls (no forced restarts), with signed updates.
 - User and developer documentation, release notes, security disclosure process.
+- Images may drop the "VM / test only" label only from this phase, after a security review; the no-warranty clauses of the licence always apply.
 
-**Milestone M6 — 1.0:** public release from `main`.
-
----
-
-## 11. Rewrite strategy
-
-"Rewrite most of ReactOS" is done component by component, never as a big-bang rewrite.
-
-A component is rewritten when at least one of these is true:
-
-- it blocks x86-64 or NT 6+ support and is cheaper to rewrite than to fix;
-- it is a measured performance bottleneck;
-- it has a licence problem (Phase 0.2);
-- it is too hard to maintain or test as it is.
-
-Each rewrite: a short design note in `docs/`, the same tests passing before and after, benchmarks before and after, and clean-room rules respected.
+**Milestone M7 — 1.0:** public release from `main`.
 
 ---
 
-## 12. How OnoOS differs from LiberNT and ReactOS
+## 12. From-scratch strategy
+
+Writing everything from scratch only works if each piece stays small, tested, and legally clean.
+
+- **One component at a time**, in the order of the phases above; no component is started before what it depends on boots and is tested.
+- **Design note first:** a short document in `docs/` for each component, listing the public references used (this is also the provenance record).
+- **Tests first where possible:** behaviour tests written from documentation and checked on Windows, then implemented on OnoOS.
+- **Clean room:** ReactOS, Wine and Windows are references for behaviour only, never for code (see [CONTRIBUTING.md](CONTRIBUTING.md#clean-room-and-provenance-policy)).
+- **Benchmarks from the start** for anything on a hot path (scheduler, memory manager, I/O, graphics).
+
+---
+
+## 13. How OnoOS differs from LiberNT and ReactOS
 
 | | OnoOS focus |
 | --- | --- |
 | **Privacy** | Privacy as a release blocker, with a published audit of every network-facing component. |
-| **Performance** | Published benchmarks against Windows 11 from Phase 2 onwards. |
+| **Codebase** | Written from scratch: one licence, known provenance for every line, no legacy NT 5.x or 32-bit code. |
+| **Performance** | Published benchmarks against Windows 11 from Phase 3 onwards. |
 | **Modest hardware** | Reference low-end machine tested at every release; no TPM or online account requirement. |
 | **x86-64 and modern APIs first** | Older targets are kept only while they cost little. |
 | **Process** | Always-bootable `dev`, automated boot tests, public tracking. |
 
 ---
 
-## 13. Tracking
+## 14. Tracking
 
 Proposal (not set up yet, pending the maintainer's approval):
 
-- **GitHub Milestones** for M0 to M6, matching the phases above.
-- **GitHub Issues** for each task in this document, with labels per area (`area:kernel`, `area:build`, `area:licence`, `area:graphics`, …) and per type (`type:task`, `type:bug`, `type:decision`).
+- **GitHub Milestones** for M1 to M7, matching the phases above.
+- **GitHub Issues** for each task in this document, with labels per area (`area:boot`, `area:kernel`, `area:build`, `area:licence`, `area:graphics`, …) and per type (`type:task`, `type:bug`, `type:decision`).
 - **A GitHub Project board** with columns *Backlog / Next / In progress / Review / Done*.
 - This file stays the summary: each task row links to its issue once issues exist, and the status column is updated when a milestone moves.
 
 ---
 
-## 14. Next actions
+## 15. Next actions
 
 In order:
 
-1. Merge `CONTRIBUTING.md` and this roadmap from `dev` into `main`, then bring `test` up to date with `main`.
-2. Decide the ReactOS import point (release tag or `master`).
-3. Import ReactOS with full history into a feature branch; run the licence scan on it.
-4. Make the licence decision (0.2) based on the scan results.
-5. Get a local build working (RosBE) and document it.
-6. Add the GitHub Actions build workflow, producing an ISO on each pull request.
-7. Add the automated QEMU boot test.
-8. Set up Milestones, labels, Issues and the Project board.
+1. Merge this update (from-scratch decision, licensing and provenance rules) from `dev` into `main`, then bring `test` up to date with `main`.
+2. Decide the OnoOS licence (keep AGPL-3.0 or switch), see `docs/LICENSING.md`.
+3. Choose the toolchain, build system and API headers (0.3), and document the local build.
+4. Add the GitHub Actions workflow: shallow checkout, cached toolchain, `reuse lint` and ScanCode checks.
+5. Write the UEFI loader and a kernel that prints to the serial port (Phase 1).
+6. Add the automated QEMU boot test and publish nightly images labelled "VM / test only".
+7. Set up Milestones, labels, Issues and the Project board.
 
-## 15. Open decisions
+## 16. Open decisions
 
 | Decision | Options | Status |
 | --- | --- | --- |
-| Licence of the imported tree and of new code | AGPL-3.0 everywhere / GPL for the imported tree + AGPL for new code / GPL-2.0-or-later everywhere | ❓ |
-| ReactOS import point | 0.4.16 release tag / recent `master` | ❓ |
-| Keep 32-bit x86 builds | Until Phase 3 / drop earlier | ❓ |
-| GPU driver strategy | Vendor Windows drivers via WDDM / ported open-source drivers | ❓ (Phase 4) |
-| Relationship with ReactOS upstream | Follow `master` / follow releases only / diverge | ❓ |
+| OnoOS licence | Keep AGPL-3.0 / GPL-3.0-or-later / GPL-2.0-or-later / permissive (see `docs/LICENSING.md`) | ❓ |
+| Reuse of any third-party code | None / case-by-case (for example Wine DLLs under LGPL, MinGW-w64 headers) | ❓ |
+| Toolchain | LLVM/Clang + `lld-link` / MinGW-w64 GCC / MSVC as an extra | ❓ |
+| Windows API headers | OnoOS-written / third-party with a compatible licence | ❓ |
+| GPU driver strategy | Vendor Windows drivers via WDDM / ported open-source drivers | ❓ (Phase 5) |
 
-## 16. Main risks
+## 17. Main risks
 
-- **Scope:** the goal is huge. Mitigation: narrow targets, always-bootable builds, measurable milestones.
-- **Contributors:** few people know NT internals. Mitigation: good docs, small well-defined issues, collaboration with ReactOS.
-- **Legal:** clean-room breaches or licence mix-ups. Mitigation: clean-room policy, licence scan in CI.
-- **Hardware and GPU drivers:** the biggest technical unknown for games and real hardware. Mitigation: VMs first, a short list of reference hardware, early research in Phase 2.
+- **Scope and time to first boot:** writing everything from scratch is a very large effort, and the first useful image is far away. Mitigation: narrow targets (x86-64, UEFI, VMs), small milestones that each boot and are tested.
+- **Contributors:** few people know NT internals. Mitigation: good docs and design notes, small well-defined issues.
+- **Legal (contamination):** a single file copied from Microsoft, leaked, or ReactOS code would taint the repository. Mitigation: clean-room policy, provenance in every pull request, REUSE and ScanCode checks in CI.
+- **Trademarks:** confusion with Windows or ReactOS. Mitigation: clear OnoOS name and identity, third-party names used only to describe compatibility.
+- **User safety:** early images are unstable and insecure. Mitigation: images labelled "VM / test only", no-warranty notice, no real-hardware support claimed before Phase 6.
+- **Hardware and GPU drivers:** the biggest technical unknown for games and real hardware. Mitigation: VMs first, a short list of reference hardware, early research during Phase 4.
