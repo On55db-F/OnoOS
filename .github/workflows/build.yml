@@ -115,3 +115,51 @@ jobs:
             build/*-screen.ppm
           if-no-files-found: ignore
           retention-days: 14
+
+  # Every push to `test` (that builds and passes the boot test) refreshes the
+  # rolling pre-release "test-latest" with the new ISO. Binaries are published
+  # as release assets, never committed to the repository.
+  release-test:
+    name: Publish test ISO (pre-release test-latest)
+    needs: [licences, build]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/test'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: release-test-latest
+      cancel-in-progress: false
+    steps:
+      - name: Download ISO
+        uses: actions/download-artifact@v4
+        with:
+          name: onoos-x86_64-vm-test-only-iso
+          path: dist
+
+      - name: Publish pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd dist
+          iso="$(ls build/onoos-*-x86_64-vm-test-only.iso)"
+          short="${GITHUB_SHA:0:12}"
+          when="$(date -u +'%Y-%m-%d %H:%M UTC')"
+          cat > notes.md <<NOTES
+          **OnoOS test build, ${when}, commit \`${short}\` on \`test\`.**
+
+          > **For virtual machines and testing only. NO WARRANTY.** Experimental software: do not install it on, or boot it from, real hardware. See WARNING.txt.
+
+          This pre-release is replaced automatically on every update of the \`test\` branch, after the build and the QEMU boot test pass.
+
+          **Run it:** create a 64-bit VM with UEFI firmware and Secure Boot off (VirtualBox: "Other / Unknown (64-bit)" + Enable EFI; Hyper-V: Generation 2), attach the ISO as a CD/DVD drive and start it. A good boot ends with "OnoOS: boot complete". Details: docs/BUILDING.md.
+          NOTES
+
+          gh release delete test-latest --cleanup-tag --yes 2>/dev/null || true
+          gh release create test-latest \
+            --target "$GITHUB_SHA" \
+            --title "OnoOS test build (${short}) - VM / test only" \
+            --notes-file notes.md \
+            --prerelease --latest=false \
+            "$iso" build/SHA256SUMS tools/iso/WARNING.txt

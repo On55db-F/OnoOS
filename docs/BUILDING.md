@@ -66,7 +66,7 @@ Secure Boot must be off: OnoOS images are not signed before Phase 7.
 
 ## Boot test (CI)
 
-CI (`.github/workflows/build.yml`) checks licences (`reuse lint`, `tools/check-licences.sh`), builds the ISO, starts it in QEMU with OVMF and no display, reads the serial log, and fails if `OnoOS: boot complete` does not appear within the time limit. The ISO is published as the artefact `onoos-x86_64-vm-test-only-iso`. Run it locally with `tools/smoke-test.sh`.
+CI (`.github/workflows/build.yml`) checks licences (`reuse lint`, `tools/check-licences.sh`), builds the ISO, starts it in QEMU with OVMF and no display, reads the serial log, and fails if `OnoOS: boot complete` does not appear within the time limit. The ISO is published as the artefact `onoos-x86_64-vm-test-only-iso`. On every push to the `test` branch, once the build and the boot test pass, the ISO is also published as the GitHub pre-release **`test-latest`** (Releases page), replaced at each update. ISO files are never committed to the repository. Run it locally with `tools/smoke-test.sh`.
 
 ## Licence headers
 
