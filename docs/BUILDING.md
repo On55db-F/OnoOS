@@ -58,7 +58,7 @@ The kernel log appears on the serial port (here, the terminal). A successful boo
 
 Other hypervisors (create a 64-bit VM, attach the ISO as a CD/DVD drive):
 
-- **VirtualBox:** type "Other / Unknown (64-bit)", enable *EFI* in System settings.
+- **VirtualBox:** type "Other", version **"Other/Unknown (64-bit)"**, enable *EFI* in System settings. The plain "Other/Unknown" version is a 32-bit VM with 32-bit UEFI firmware, which cannot run OnoOS: the ISO then shows a notice (`EFI/BOOT/BOOTIA32.EFI`) explaining how to switch the VM to 64-bit.
 - **VMware Workstation / Player:** firmware type *UEFI*, Secure Boot off.
 - **Hyper-V:** *Generation 2* VM, Secure Boot off.
 

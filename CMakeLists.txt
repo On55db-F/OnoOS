@@ -72,12 +72,13 @@ add_custom_command(
     OUTPUT ${ONOOS_ISO}
     COMMAND ${CMAKE_SOURCE_DIR}/tools/mkiso.sh
             --loader $<TARGET_FILE:osloader>
+            --ia32-notice $<TARGET_FILE:ia32notice>
             --kernel $<TARGET_FILE:onokrnl>
             --warning ${CMAKE_SOURCE_DIR}/tools/iso/WARNING.txt
             --version ${PROJECT_VERSION}
             --work ${CMAKE_BINARY_DIR}/iso
             --output ${ONOOS_ISO}
-    DEPENDS osloader onokrnl
+    DEPENDS osloader onokrnl ia32notice
             ${CMAKE_SOURCE_DIR}/tools/mkiso.sh
             ${CMAKE_SOURCE_DIR}/tools/iso/WARNING.txt
     COMMENT "Building ${ONOOS_ISO_NAME}"
