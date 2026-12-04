@@ -78,6 +78,80 @@ static __attribute__((noinline)) uint32_t UseStack(uint32_t Depth)
     return Depth ? Frame[0] + UseStack(Depth - 1) : 0;
 }
 
+static bool CheckObjects(void)
+{
+    // Unnamed synchronisation event: not signalled, then signalled.
+    HANDLE Event;
+    NTSTATUS Status = NtCreateEvent(&Event, EVENT_ALL_ACCESS, NULL, SynchronizationEvent, false);
+    if (!NT_SUCCESS(Status)) {
+        Print("onoinit: NtCreateEvent failed (0x%08X)\n", (unsigned)Status);
+        return false;
+    }
+    LARGE_INTEGER Zero = { .QuadPart = 0 };
+    if (NtWaitForSingleObject(Event, false, &Zero) != STATUS_TIMEOUT)
+        return false;
+    LONG Previous = -1;
+    if (!NT_SUCCESS(NtSetEvent(Event, &Previous)) || Previous != 0)
+        return false;
+    if (NtWaitForSingleObject(Event, false, &Zero) != STATUS_WAIT_0)
+        return false;
+    // A synchronisation event resets itself when a wait is satisfied.
+    if (NtWaitForSingleObject(Event, false, &Zero) != STATUS_TIMEOUT)
+        return false;
+
+    // A named notification event in the object namespace, opened by name.
+    static const WCHAR NameText[] = u"\\BaseNamedObjects\\OnoInitReady";
+    UNICODE_STRING Name;
+    RtlInitUnicodeString(&Name, NameText);
+    OBJECT_ATTRIBUTES Attributes;
+    InitializeObjectAttributes(&Attributes, &Name, 0, NULL, NULL);
+    HANDLE Named, Opened;
+    Status = NtCreateEvent(&Named, EVENT_ALL_ACCESS, &Attributes, NotificationEvent, true);
+    if (NT_SUCCESS(Status)) {
+        if (!NT_SUCCESS(NtOpenEvent(&Opened, SYNCHRONIZE, &Attributes)))
+            return false;
+        HANDLE Both[2] = { Opened, Named };
+        if (NtWaitForMultipleObjects(2, Both, WaitAll, false, &Zero) != STATUS_WAIT_0)
+            return false;
+        // Opened with SYNCHRONIZE only: changing the state must be refused.
+        if (NtSetEvent(Opened, NULL) != STATUS_ACCESS_DENIED)
+            return false;
+        NtClose(Opened);
+        NtClose(Named);
+    } else {
+        Print("onoinit: named event not available (0x%08X), skipped\n", (unsigned)Status);
+    }
+
+    // A real handle to this process, then a 10 ms sleep.
+    HANDLE Self;
+    if (!NT_SUCCESS(NtDuplicateObject(NtCurrentProcess(), NtCurrentProcess(), NtCurrentProcess(), &Self, 0, 0,
+                                      DUPLICATE_SAME_ACCESS)))
+        return false;
+    if (NtWaitForSingleObject(Self, false, &Zero) != STATUS_TIMEOUT)   // the process is still running
+        return false;
+    LARGE_INTEGER Before, After;
+    LARGE_INTEGER Delay = { .QuadPart = -10 * 10000 };   // 10 ms, relative
+    NtQuerySystemTime(&Before);
+    if (!NT_SUCCESS(NtDelayExecution(false, &Delay)))
+        return false;
+    NtQuerySystemTime(&After);
+    if (After.QuadPart - Before.QuadPart < 9 * 10000)
+        return false;
+    if (!NT_SUCCESS(NtClose(Self)) || NtClose(Self) != STATUS_INVALID_HANDLE)
+        return false;
+    NtClose(Event);
+
+    // The image is visible through NtQueryVirtualMemory.
+    MEMORY_BASIC_INFORMATION Info;
+    if (!NT_SUCCESS(NtQueryVirtualMemory(NtCurrentProcess(), (void *)CheckObjects, MemoryBasicInformation,
+                                         &Info, sizeof(Info), NULL)) ||
+        Info.State != MEM_COMMIT || Info.Protect != PAGE_EXECUTE_READ)
+        return false;
+
+    Print("onoinit: objects: events, waits, handles, sleep and memory queries work\n");
+    return true;
+}
+
 // A table of pointers: the image needs base relocations if it is moved.
 static const char *const Words[] = { "hello", "from", "user", "mode!" };
 
@@ -96,6 +170,11 @@ NTSTATUS NtProcessStartup(ONOOS_PEB *Peb)
     }
     if (!CheckVirtualMemory())
         return STATUS_UNSUCCESSFUL;
+
+    if (!CheckObjects()) {
+        Print("onoinit: object services check failed\n");
+        return STATUS_UNSUCCESSFUL;
+    }
 
     uint32_t Sum = UseStack(200);
     uint32_t Expected = 0;

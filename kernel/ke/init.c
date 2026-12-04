@@ -7,6 +7,7 @@
 #include <onoos/hal.h>
 #include <onoos/acpi.h>
 #include <onoos/mm.h>
+#include <onoos/ex.h>
 #include <onoos/amd64.h>
 #include <onoos/version.h>
 #include <onoos/io.h>
@@ -23,6 +24,7 @@ static void PrintBanner(void)
 }
 
 void KiRunSchedulerSelfTests(void);
+void ObRunSelfTests(void);
 static void KiPhase1Initialize(LOADER_BLOCK *Lb);
 
 void KiSelfTestCheck(bool Ok, const char *What)
@@ -160,6 +162,7 @@ static void RunSelfTests(void)
     TestInterrupts();
     TestSystemVa();
     KiRunSchedulerSelfTests();
+    ObRunSelfTests();
 }
 
 void KiInitializeKernel(uint64_t LoaderBlockPa)
@@ -224,6 +227,10 @@ void KiInitializeKernel(uint64_t LoaderBlockPa)
 // processor idles until other threads have work.
 static void KiPhase1Initialize(LOADER_BLOCK *Lb)
 {
+    ExInitializeWorkerThreads();
+    ObInitSystem();
+    ExInitializeExecutiveObjects();
+
     RunSelfTests();
 
     // ACPI, PCI, storage, file systems, keyboard.

@@ -6,20 +6,42 @@ LIBRARY ntdll.dll
 EXPORTS
     ; System services
     NtAllocateVirtualMemory
+    NtClearEvent
+    NtClose
+    NtCreateEvent
+    NtDelayExecution
     NtDisplayString
+    NtDuplicateObject
     NtFreeVirtualMemory
+    NtOpenEvent
     NtProtectVirtualMemory
     NtQuerySystemTime
+    NtQueryVirtualMemory
+    NtResetEvent
+    NtSetEvent
     NtTerminateProcess
     NtTerminateThread
+    NtWaitForMultipleObjects
+    NtWaitForSingleObject
     NtYieldExecution
     ZwAllocateVirtualMemory=NtAllocateVirtualMemory
+    ZwClearEvent=NtClearEvent
+    ZwClose=NtClose
+    ZwCreateEvent=NtCreateEvent
+    ZwDelayExecution=NtDelayExecution
     ZwDisplayString=NtDisplayString
+    ZwDuplicateObject=NtDuplicateObject
     ZwFreeVirtualMemory=NtFreeVirtualMemory
+    ZwOpenEvent=NtOpenEvent
     ZwProtectVirtualMemory=NtProtectVirtualMemory
     ZwQuerySystemTime=NtQuerySystemTime
+    ZwQueryVirtualMemory=NtQueryVirtualMemory
+    ZwResetEvent=NtResetEvent
+    ZwSetEvent=NtSetEvent
     ZwTerminateProcess=NtTerminateProcess
     ZwTerminateThread=NtTerminateThread
+    ZwWaitForMultipleObjects=NtWaitForMultipleObjects
+    ZwWaitForSingleObject=NtWaitForSingleObject
     ZwYieldExecution=NtYieldExecution
     ; Loader
     LdrGetProcedureAddress
