@@ -144,30 +144,56 @@ bool MiRangeIsFree(MM_ADDRESS_SPACE *As, uint64_t Start, uint64_t End)
     return true;
 }
 
-// Finds a free, 64 KiB aligned range of Size bytes.
-uint64_t MiFindFreeRange(MM_ADDRESS_SPACE *As, uint64_t Size, bool TopDown)
+// Finds a free, 64 KiB aligned range of Size bytes in [Lowest, Highest).
+static uint64_t FindFreeRangeIn(MM_ADDRESS_SPACE *As, uint64_t Size, bool TopDown, uint64_t Lowest,
+                                uint64_t Highest)
 {
-    uint64_t Lowest = MM_LOWEST_USER_ADDRESS, Highest = MM_HIGHEST_USER_ADDRESS + 1;
     if (TopDown) {
         uint64_t Limit = Highest;
         for (LIST_ENTRY *E = As->VadList.Blink; ; E = E->Blink) {
-            uint64_t GapStart = E == &As->VadList ? Lowest
-                              : ALIGN_UP(CONTAINING_RECORD(E, MMVAD, Link)->End, MM_ALLOCATION_GRANULARITY);
+            MMVAD *V = E == &As->VadList ? NULL : CONTAINING_RECORD(E, MMVAD, Link);
+            if (V && V->Start >= Limit)
+                continue;                   // above the window
+            uint64_t GapStart = V ? MAX(ALIGN_UP(V->End, MM_ALLOCATION_GRANULARITY), Lowest) : Lowest;
             if (Limit >= Size && ALIGN_DOWN(Limit - Size, MM_ALLOCATION_GRANULARITY) >= GapStart)
                 return ALIGN_DOWN(Limit - Size, MM_ALLOCATION_GRANULARITY);
-            if (E == &As->VadList)
+            if (!V)
                 return 0;
-            Limit = CONTAINING_RECORD(E, MMVAD, Link)->Start;
+            Limit = MIN(Limit, V->Start);
         }
     }
     uint64_t Candidate = Lowest;
     for (LIST_ENTRY *E = As->VadList.Flink; E != &As->VadList; E = E->Flink) {
         MMVAD *V = CONTAINING_RECORD(E, MMVAD, Link);
+        if (V->End <= Candidate)
+            continue;                       // below the window
         if (Candidate + Size <= V->Start)
-            return Candidate;
+            return Candidate + Size <= Highest ? Candidate : 0;
         Candidate = ALIGN_UP(V->End, MM_ALLOCATION_GRANULARITY);
     }
     return Candidate + Size <= Highest ? Candidate : 0;
+}
+
+// Finds a free, 64 KiB aligned range of Size bytes. The search starts at a
+// random place chosen when the process was created (ASLR), so stacks, heaps,
+// the PEB/TEB and views land at different addresses in every process; the
+// rest of the address space is used only when that window is full.
+uint64_t MiFindFreeRange(MM_ADDRESS_SPACE *As, uint64_t Size, bool TopDown)
+{
+    uint64_t Lowest = MM_LOWEST_USER_ADDRESS, Highest = MM_HIGHEST_USER_ADDRESS + 1;
+    uint64_t Base;
+    if (TopDown) {
+        uint64_t Limit = As->TopDownLimit ? As->TopDownLimit : Highest;
+        Base = FindFreeRangeIn(As, Size, true, Lowest, Limit);
+        if (!Base && Limit != Highest)
+            Base = FindFreeRangeIn(As, Size, true, Lowest, Highest);
+    } else {
+        uint64_t Start = As->BottomUpStart ? As->BottomUpStart : Lowest;
+        Base = FindFreeRangeIn(As, Size, false, Start, Highest);
+        if (!Base && Start != Lowest)
+            Base = FindFreeRangeIn(As, Size, false, Lowest, Highest);
+    }
+    return Base;
 }
 
 void MiInsertVad(MM_ADDRESS_SPACE *As, MMVAD *New)
@@ -241,6 +267,12 @@ NTSTATUS MmCreateProcessAddressSpace(KPROCESS *Process)
 
     InitializeListHead(&As->VadList);
     As->Process = Process;
+    // ASLR: bottom-up allocations start up to 1 GiB above the lowest address
+    // (14 bits of entropy, still below 4 GiB for programs that truncate
+    // pointers), top-down ones up to 4 GiB below the highest (16 bits).
+    uint64_t Random = KeGetRandom64();
+    As->BottomUpStart = MM_LOWEST_USER_ADDRESS + (Random & 0x3FFF) * MM_ALLOCATION_GRANULARITY;
+    As->TopDownLimit = MM_HIGHEST_USER_ADDRESS + 1 - ((Random >> 16) & 0xFFFF) * MM_ALLOCATION_GRANULARITY;
     Process->AddressSpace = As;
     Process->DirectoryTableBase = Pml4Pa;
 

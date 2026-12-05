@@ -20,6 +20,9 @@
 #ifndef MIN
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #endif
+#ifndef MAX
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#endif
 
 static inline bool MiStringsEqual(const char *A, const char *B)
 {
@@ -86,6 +89,10 @@ struct MM_ADDRESS_SPACE {
     uint64_t PagedOutPages;         // pages of this process in the page file
     bool Deleting;                  // set under MiAddressSpaceListLock
     volatile int64_t PageOutRefs;   // page-out passes using the address space
+    // Address space layout randomisation: where MiFindFreeRange starts
+    // looking, fixed for the life of the process.
+    uint64_t BottomUpStart;         // MM_LOWEST_USER_ADDRESS + random granules
+    uint64_t TopDownLimit;          // MM_HIGHEST_USER_ADDRESS + 1 - random granules
 };
 
 static inline uint64_t MiVadPages(const MMVAD *V) { return (V->End - V->Start) / PAGE_SIZE; }
@@ -150,6 +157,13 @@ struct MI_SEGMENT {
     const uint8_t *Memory;          // ... or a copy in memory (boot files)
     uint64_t FileSize;
     MM_IMAGE_INFORMATION Image;
+    // Images moved by ASLR: the segment's pages are relocated to
+    // Image.ImageBase as they are read, so they stay shared by every process.
+    int64_t RelocationDelta;        // Image.ImageBase - the file's preferred base
+    uint32_t *FixupStart;           // PageCount + 1 entries: first fixup of each page
+    uint16_t *Fixups;               // DIR64 fixups, as offsets in their page
+    uint64_t FixupCount;
+    uint32_t ImageBaseFieldRva;     // OptionalHeader.ImageBase in the headers
     char Name[96];                  // file key (IoGetFileKey): image cache and shared file segments
 };
 

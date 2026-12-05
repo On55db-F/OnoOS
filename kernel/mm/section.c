@@ -129,6 +129,8 @@ static void DereferenceSegment(MI_SEGMENT *Seg)
     FreeArray(Seg->Pages, Seg->PageCount * sizeof(uint64_t));
     FreeArray(Seg->ImagePages, Seg->PageCount * sizeof(MI_IMAGE_PAGE));
     FreeArray(Seg->Dirty, Seg->PageCount);
+    FreeArray(Seg->FixupStart, (Seg->PageCount + 1) * sizeof(uint32_t));
+    FreeArray(Seg->Fixups, Seg->FixupCount * sizeof(uint16_t));
     ExFreePoolWithTag(Seg, SEGMENT_TAG);
 }
 
@@ -156,6 +158,21 @@ static NTSTATUS ReadSource(MI_SEGMENT *Seg, uint64_t Offset, void *Buffer, uint3
     if (NT_SUCCESS(Status) && Read != Length)
         Status = STATUS_END_OF_FILE;
     return Status;
+}
+
+// Moves a freshly read image page to the segment's randomised base.
+static void ApplyFixups(MI_SEGMENT *Seg, uint64_t Index, uint8_t *Data)
+{
+    if (!Seg->RelocationDelta)
+        return;
+    for (uint32_t k = Seg->FixupStart[Index]; k < Seg->FixupStart[Index + 1]; k++) {
+        uint64_t Value;
+        __builtin_memcpy(&Value, Data + Seg->Fixups[k], 8);
+        Value += (uint64_t)Seg->RelocationDelta;
+        __builtin_memcpy(Data + Seg->Fixups[k], &Value, 8);
+    }
+    if (Index == Seg->ImageBaseFieldRva / PAGE_SIZE)
+        __builtin_memcpy(Data + Seg->ImageBaseFieldRva % PAGE_SIZE, &Seg->Image.ImageBase, 8);
 }
 
 // Where the bytes of page Index come from.
@@ -203,6 +220,8 @@ NTSTATUS MiAcquireSegmentPage(MI_SEGMENT *Seg, uint64_t Index, bool Wait, uint64
                 MmFreePhysicalPages(New, 1);
                 return STATUS_IN_PAGE_ERROR;
             }
+            if (Seg->Kind == MiSegmentImage)
+                ApplyFixups(Seg, Index, Data);
             MI_COUNT(PageReads, 1);
         }
         Seg->Pages[Index] = New;
@@ -247,6 +266,8 @@ NTSTATUS MiAcquireSegmentPage(MI_SEGMENT *Seg, uint64_t Index, bool Wait, uint64
         Status = STATUS_IN_PAGE_ERROR;
         goto Out;
     }
+    if (Seg->Kind == MiSegmentImage)
+        ApplyFixups(Seg, Index, Data);
     MI_COUNT(PageReads, 1);
     KeAcquireSpinLock(&Seg->Lock, &Old);
     Seg->Pages[Index] = New;
@@ -707,6 +728,179 @@ static void DescribeImagePages(MI_SEGMENT *Seg, const PE_NT_HEADERS64 *Nt, const
     }
 }
 
+// ---------------------------------------------------------------------------
+// Image ASLR
+//
+// An image that allows it (DYNAMIC_BASE, relocations kept) gets a base chosen
+// at random once per boot, the first time it is loaded, and its segment pages
+// are relocated as they are read from the file. Every process then maps the
+// image at that base and shares its pages: the cost is a few additions per
+// page read, nothing per process. A process where that range is taken
+// relocates a private copy, as before. Images that cannot move keep their
+// preferred base.
+//
+// 64-bit images that accept high addresses (HIGH_ENTROPY_VA) go below
+// 0x7FF800000000, starting up to 4 GiB lower (16 bits of entropy); the others
+// stay below 2 GiB, starting up to 512 MiB lower (13 bits). Images are packed
+// downwards from there, like the DLL region of other NT systems.
+// ---------------------------------------------------------------------------
+
+#define MI_HIGH_IMAGE_TOP   0x00007FF800000000ULL
+#define MI_HIGH_IMAGE_FLOOR 0x00007F0000000000ULL
+#define MI_LOW_IMAGE_TOP    0x000000007FFE0000ULL
+#define MI_LOW_IMAGE_FLOOR  0x0000000030000000ULL
+#define MI_MAX_FIXUPS       (1u << 22)
+
+static KSPIN_LOCK MiImageBaseLock;
+static uint64_t MiHighImageStart, MiLowImageStart, MiNextHighImage, MiNextLowImage;
+
+static uint64_t ChooseImageBase(uint64_t Size, bool HighEntropy)
+{
+    Size = ALIGN_UP(Size, MM_ALLOCATION_GRANULARITY);
+    KIRQL Old;
+    KeAcquireSpinLock(&MiImageBaseLock, &Old);
+    if (!MiHighImageStart) {
+        uint64_t Random = KeGetRandom64();
+        MiHighImageStart = MiNextHighImage = MI_HIGH_IMAGE_TOP - (Random & 0xFFFF) * MM_ALLOCATION_GRANULARITY;
+        MiLowImageStart = MiNextLowImage = MI_LOW_IMAGE_TOP - ((Random >> 16) & 0x1FFF) * MM_ALLOCATION_GRANULARITY;
+    }
+    uint64_t *Next = HighEntropy ? &MiNextHighImage : &MiNextLowImage;
+    uint64_t Floor = HighEntropy ? MI_HIGH_IMAGE_FLOOR : MI_LOW_IMAGE_FLOOR;
+    uint64_t Base = 0;
+    if (Size < (HighEntropy ? MI_HIGH_IMAGE_TOP - Floor : MI_LOW_IMAGE_TOP - Floor)) {
+        if (*Next - Floor < Size)           // region used up: start again from the top
+            *Next = HighEntropy ? MiHighImageStart : MiLowImageStart;
+        if (*Next - Floor >= Size) {
+            *Next -= Size;
+            Base = *Next;
+        }
+    }
+    KeReleaseSpinLock(&MiImageBaseLock, Old);
+    return Base;
+}
+
+// Reads Length bytes of the image as laid out in memory, at Rva.
+static NTSTATUS ReadImageRva(MI_SEGMENT *Seg, uint64_t Rva, uint8_t *Buffer, uint32_t Length)
+{
+    while (Length) {
+        uint64_t Index = Rva / PAGE_SIZE, Offset = Rva % PAGE_SIZE;
+        if (Index >= Seg->PageCount)
+            return STATUS_INVALID_IMAGE_FORMAT;
+        uint32_t Chunk = (uint32_t)MIN((uint64_t)Length, PAGE_SIZE - Offset);
+        const MI_IMAGE_PAGE *Page = &Seg->ImagePages[Index];
+        uint32_t Raw = Offset < Page->RawBytes ? (uint32_t)MIN((uint64_t)Chunk, Page->RawBytes - Offset) : 0;
+        NTSTATUS Status = ReadSource(Seg, Page->FileOffset + Offset, Buffer, Raw);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        memset(Buffer + Raw, 0, Chunk - Raw);
+        Buffer += Chunk;
+        Rva += Chunk;
+        Length -= Chunk;
+    }
+    return STATUS_SUCCESS;
+}
+
+// Walks the relocation directory: counts the DIR64 fixups of each page
+// (Fill false) or records them (Fill true). Returns false when the image
+// cannot be moved this way: another fixup type, one that crosses a page or
+// leaves the image.
+static bool ScanFixups(MI_SEGMENT *Seg, const uint8_t *Dir, uint32_t DirSize, bool Fill, uint32_t *Cursor)
+{
+    uint64_t SizeOfImage = Seg->PageCount * PAGE_SIZE;
+    const uint8_t *Block = Dir, *End = Dir + DirSize;
+    uint64_t Total = 0;
+    while (Block + sizeof(PE_BASE_RELOCATION_BLOCK) <= End) {
+        const PE_BASE_RELOCATION_BLOCK *Header = (const PE_BASE_RELOCATION_BLOCK *)Block;
+        if (Header->BlockSize < sizeof(*Header) || Header->BlockSize > (uint64_t)(End - Block) ||
+            (Header->BlockSize & 1))
+            return false;
+        const uint16_t *Entry = (const uint16_t *)(Header + 1);
+        uint32_t Count = (Header->BlockSize - sizeof(*Header)) / 2;
+        for (uint32_t i = 0; i < Count; i++) {
+            unsigned Type = Entry[i] >> 12;
+            uint64_t Rva = (uint64_t)Header->PageRva + (Entry[i] & 0xFFF);
+            if (Type == PE_REL_BASED_ABSOLUTE)
+                continue;
+            if (Type != PE_REL_BASED_DIR64 || Rva + 8 > SizeOfImage || (Rva % PAGE_SIZE) > PAGE_SIZE - 8 ||
+                ++Total > MI_MAX_FIXUPS)
+                return false;
+            if (Fill)
+                Seg->Fixups[Cursor[Rva / PAGE_SIZE]++] = (uint16_t)(Rva % PAGE_SIZE);
+            else
+                Seg->FixupStart[Rva / PAGE_SIZE + 1]++;
+        }
+        Block += Header->BlockSize;
+    }
+    if (!Fill)
+        Seg->FixupCount = Total;
+    return true;
+}
+
+// Prepares Seg to be relocated as its pages are read, and picks its base.
+static void RandomiseImage(MI_SEGMENT *Seg, const uint8_t *Headers, const PE_NT_HEADERS64 *Nt)
+{
+    const PE_OPTIONAL_HEADER64 *Opt = &Nt->OptionalHeader;
+    if (!(Opt->DllCharacteristics & PE_DLLCHAR_DYNAMIC_BASE) ||
+        (Nt->FileHeader.Characteristics & PE_FILE_RELOCS_STRIPPED))
+        return;
+    uint64_t Field = ((const PE_DOS_HEADER *)Headers)->PeHeaderOffset +
+                     __builtin_offsetof(PE_NT_HEADERS64, OptionalHeader.ImageBase);
+    if (Field % PAGE_SIZE > PAGE_SIZE - 8)
+        return;
+
+    uint32_t DirRva = 0, DirSize = 0;
+    if (Opt->NumberOfRvaAndSizes > PE_DIR_BASERELOC) {
+        DirRva = Opt->DataDirectory[PE_DIR_BASERELOC].VirtualAddress;
+        DirSize = Opt->DataDirectory[PE_DIR_BASERELOC].Size;
+    }
+    if (!DirRva || !DirSize)
+        DirSize = 0;                        // nothing to fix up: the image moves freely
+    if (DirSize > (4u << 20) || (uint64_t)DirRva + DirSize > Seg->PageCount * PAGE_SIZE)
+        return;
+
+    uint8_t *Dir = NULL;
+    uint32_t *Cursor = NULL;
+    Seg->FixupStart = AllocateArray((Seg->PageCount + 1) * sizeof(uint32_t));
+    if (!Seg->FixupStart)
+        goto Fail;
+    if (DirSize) {
+        Dir = AllocateArray(DirSize);
+        if (!Dir || !NT_SUCCESS(ReadImageRva(Seg, DirRva, Dir, DirSize)) ||
+            !ScanFixups(Seg, Dir, DirSize, false, NULL))
+            goto Fail;
+        for (uint64_t i = 0; i < Seg->PageCount; i++)
+            Seg->FixupStart[i + 1] += Seg->FixupStart[i];
+        if (Seg->FixupCount) {
+            Seg->Fixups = AllocateArray(Seg->FixupCount * sizeof(uint16_t));
+            Cursor = AllocateArray(Seg->PageCount * sizeof(uint32_t));
+            if (!Seg->Fixups || !Cursor)
+                goto Fail;
+            memcpy(Cursor, Seg->FixupStart, Seg->PageCount * sizeof(uint32_t));
+            if (!ScanFixups(Seg, Dir, DirSize, true, Cursor))
+                goto Fail;
+        }
+    }
+    uint64_t Base = ChooseImageBase(Seg->PageCount * PAGE_SIZE,
+                                    Opt->DllCharacteristics & PE_DLLCHAR_HIGH_ENTROPY_VA);
+    if (!Base)
+        goto Fail;
+    Seg->ImageBaseFieldRva = (uint32_t)Field;
+    Seg->Image.ImageBase = Base;
+    Seg->RelocationDelta = (int64_t)(Base - Opt->ImageBase);
+    FreeArray(Dir, DirSize);
+    FreeArray(Cursor, Seg->PageCount * sizeof(uint32_t));
+    return;
+
+Fail:
+    FreeArray(Dir, DirSize);
+    FreeArray(Cursor, Seg->PageCount * sizeof(uint32_t));
+    FreeArray(Seg->Fixups, Seg->FixupCount * sizeof(uint16_t));
+    FreeArray(Seg->FixupStart, (Seg->PageCount + 1) * sizeof(uint32_t));
+    Seg->Fixups = NULL;
+    Seg->FixupStart = NULL;
+    Seg->FixupCount = 0;
+}
+
 NTSTATUS MmCreateImageSection(const char *Path, FILE_OBJECT *File, const void *Memory, uint64_t MemorySize,
                               SECTION **Section)
 {
@@ -755,6 +949,9 @@ NTSTATUS MmCreateImageSection(const char *Path, FILE_OBJECT *File, const void *M
         if (*p == '\\')
             Short = p + 1;
     DescribeImagePages(Seg, Nt, Short);
+    Seg->File = File;                       // read through it, but owned by the caller until cached
+    RandomiseImage(Seg, Headers, Nt);
+    Seg->File = NULL;
     ExFreePoolWithTag(Headers, SEGMENT_TAG);
 
     // Into the cache, unless another thread was faster.
