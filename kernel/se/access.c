@@ -357,8 +357,13 @@ static void EvaluatePass(SEP_CHECK *C, ACCESS_MASK Wanted, bool Restricted, uint
             Match = SidInToken(Token, Sid, Deny, Restricted);
         if (!Match)
             continue;
+        // MAXIMUM_ALLOWED and ACCESS_SYSTEM_SECURITY are never granted by
+        // an ACE (the latter needs SeSecurityPrivilege, checked earlier).
+        // Found by tests/fuzz/fuzz_security: a DACL ACE listing them gave
+        // both to MAXIMUM_ALLOWED requests.
         ACCESS_MASK Mask = ((ACCESS_ALLOWED_ACE *)H)->Mask;
         RtlMapGenericMask(&Mask, C->Mapping);
+        Mask &= ~(MAXIMUM_ALLOWED | ACCESS_SYSTEM_SECURITY);
 
         uint32_t First = Node < 0 ? 0 : (uint32_t)Node;
         uint32_t End = Node < 0 ? C->Count : SubtreeEnd(C, (uint32_t)Node);

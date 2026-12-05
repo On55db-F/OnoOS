@@ -51,6 +51,44 @@ jobs:
       - name: No private keys in the repository
         run: tools/check-no-secrets.sh
 
+  # Host-side fuzzing of the security reference monitor and the Rtl security
+  # routines (tests/fuzz, libFuzzer + AddressSanitizer + UBSan). A crash
+  # input is uploaded as an artifact; replay it with build-fuzz/<target> FILE.
+  fuzz-host:
+    name: Fuzz SeAccessCheck and Rtl security (host, libFuzzer)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      # The repository uses SHA-256 object IDs, which actions/checkout does
+      # not support yet, so the shallow checkout is done with plain git.
+      - name: Checkout (shallow, SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          git -c http.extraheader="$auth" fetch -q --no-tags --depth=1 origin "+${GITHUB_REF}:refs/remotes/origin/ci"
+          git checkout -q --detach refs/remotes/origin/ci
+          git log -1 --format='Checked out %H (%s)'
+      - name: Install clang 18 and libFuzzer
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends clang-18 libclang-rt-18-dev
+      - name: Fuzz (2 minutes per target)
+        run: tools/fuzz-host.sh 120 build-fuzz
+      - name: Upload crash inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-host-crashes
+          path: |
+            build-fuzz/crash-*
+            build-fuzz/leak-*
+            build-fuzz/timeout-*
+          if-no-files-found: ignore
+          retention-days: 30
+
   build:
     name: Build ISO and boot test
     runs-on: ubuntu-24.04
@@ -148,7 +186,7 @@ jobs:
   # as release assets, never committed to the repository.
   release-test:
     name: Publish test ISO (pre-release test-latest)
-    needs: [licences, build]
+    needs: [licences, build, fuzz-host]
     if: github.event_name == 'push' && github.ref == 'refs/heads/test'
     runs-on: ubuntu-24.04
     permissions:

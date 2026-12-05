@@ -495,6 +495,10 @@ static NTSTATUS GetAcl(SECURITY_DESCRIPTOR *Sd, bool Dacl, BOOLEAN *Present, ACL
     SECURITY_DESCRIPTOR_CONTROL PresentBit = Dacl ? SE_DACL_PRESENT : SE_SACL_PRESENT;
     SECURITY_DESCRIPTOR_CONTROL DefaultedBit = Dacl ? SE_DACL_DEFAULTED : SE_SACL_DEFAULTED;
     *Present = (Sd->Control & PresentBit) != 0;
+    // Not present: the documented outputs are undefined; give defined ones
+    // so that no caller can act on stale stack contents.
+    *Acl = NULL;
+    *Defaulted = false;
     if (*Present) {
         *Acl = Component(Sd, Dacl ? SD_DACL : SD_SACL);
         *Defaulted = (Sd->Control & DefaultedBit) != 0;
