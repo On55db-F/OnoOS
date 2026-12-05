@@ -9,12 +9,20 @@
 //   - memory-backed segments (shared memory): a zeroed page, kept until the
 //     segment goes away (there is no page file to write it to);
 //   - file segments (data views of a file) and image segments (PE32+ images
-//     laid out as in memory): the page is read from the file. Such pages are
-//     clean copies of the file, so they can be dropped when no view maps
-//     them and memory runs low (MmTrimSectionCache), then read again.
-// Image segments are cached by path: every process mapping NTDLL.DLL gets
-// the same physical pages for it. Writable pages of images and files are
-// copy-on-write in views (see virtual.c).
+//     laid out as in memory): the page is read from the file. Clean pages
+//     can be dropped when no view maps them and memory runs low
+//     (MmTrimSectionCache), then read again.
+// Image segments are cached by file key (IoGetFileKey): every process
+// mapping NTDLL.DLL gets the same physical pages for it. There is one file
+// segment per file too, shared by all its data sections, so every view of a
+// file sees the same pages. Writable pages of images are copy-on-write in
+// views (see virtual.c); file views are copy-on-write unless the section
+// was created writable from a file opened for writing. Pages written through
+// such views are marked dirty when their PTE goes away (unmap, trim, flush)
+// and written back to the file in place by the working-set manager, by
+// NtFlushVirtualMemory and when the segment is deleted. NtReadFile and
+// NtWriteFile go through the resident pages of a file's segment, so file
+// I/O and mapped views stay coherent (MmSyncFileSegment).
 //
 // The model follows the documented native API (ZwCreateSection,
 // ZwOpenSection, ZwMapViewOfSection, ZwUnmapViewOfSection on Microsoft Learn,
@@ -30,7 +38,6 @@ MI_COUNTERS MiCounters;
 
 static KSPIN_LOCK MiSegmentListLock;
 static LIST_ENTRY MiSegmentList = { &MiSegmentList, &MiSegmentList };   // file and image segments
-static KMUTANT MiFileReadLock;   // the I/O manager's file reads are not reentrant yet
 
 #define MI_MAX_HEADER_BYTES (64ULL << 10)
 
@@ -66,9 +73,12 @@ static MI_SEGMENT *CreateSegment(MI_SEGMENT_KIND Kind, uint64_t PageCount)
     Seg->Pages = AllocateArray(PageCount * sizeof(uint64_t));   // MmAllocateNonPagedMemory zeroes too
     if (Kind == MiSegmentImage)
         Seg->ImagePages = AllocateArray(PageCount * sizeof(MI_IMAGE_PAGE));
-    if (!Seg->Pages || (Kind == MiSegmentImage && !Seg->ImagePages)) {
+    if (Kind == MiSegmentFile)
+        Seg->Dirty = AllocateArray(PageCount);
+    if (!Seg->Pages || (Kind == MiSegmentImage && !Seg->ImagePages) || (Kind == MiSegmentFile && !Seg->Dirty)) {
         FreeArray(Seg->Pages, PageCount * sizeof(uint64_t));
         FreeArray(Seg->ImagePages, PageCount * sizeof(MI_IMAGE_PAGE));
+        FreeArray(Seg->Dirty, PageCount);
         ExFreePoolWithTag(Seg, SEGMENT_TAG);
         return NULL;
     }
@@ -80,6 +90,20 @@ static void ReferenceSegment(MI_SEGMENT *Seg)
     __atomic_add_fetch(&Seg->RefCount, 1, __ATOMIC_RELAXED);
 }
 
+// For list walkers: a segment whose count already reached zero is being
+// deleted and must not be used.
+static bool ReferenceSegmentIfLive(MI_SEGMENT *Seg)
+{
+    int64_t Count = __atomic_load_n(&Seg->RefCount, __ATOMIC_ACQUIRE);
+    while (Count > 0)
+        if (__atomic_compare_exchange_n(&Seg->RefCount, &Count, Count + 1, false, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE))
+            return true;
+    return false;
+}
+
+static uint64_t WriteBackSegment(MI_SEGMENT *Seg, bool Force);
+
 static void DereferenceSegment(MI_SEGMENT *Seg)
 {
     if (__atomic_sub_fetch(&Seg->RefCount, 1, __ATOMIC_ACQ_REL) != 0)
@@ -90,6 +114,12 @@ static void DereferenceSegment(MI_SEGMENT *Seg)
         RemoveEntryList(&Seg->Link);
         KeReleaseSpinLock(&MiSegmentListLock, Old);
     }
+    if (Seg->DirtyPages) {
+        if (KeGetCurrentIrql() == PASSIVE_LEVEL)
+            WriteBackSegment(Seg, true);
+        if (Seg->DirtyPages)
+            KdPrint("mm: %s: %llu modified pages lost\n", Seg->Name, Seg->DirtyPages);
+    }
     for (uint64_t i = 0; i < Seg->PageCount; i++)
         if (Seg->Pages[i])
             MiReleasePage(Seg->Pages[i]);
@@ -98,6 +128,7 @@ static void DereferenceSegment(MI_SEGMENT *Seg)
         IoCloseFile(Seg->File);
     FreeArray(Seg->Pages, Seg->PageCount * sizeof(uint64_t));
     FreeArray(Seg->ImagePages, Seg->PageCount * sizeof(MI_IMAGE_PAGE));
+    FreeArray(Seg->Dirty, Seg->PageCount);
     ExFreePoolWithTag(Seg, SEGMENT_TAG);
 }
 
@@ -120,10 +151,8 @@ static NTSTATUS ReadSource(MI_SEGMENT *Seg, uint64_t Offset, void *Buffer, uint3
         memcpy(Buffer, Seg->Memory + Offset, Length);
         return STATUS_SUCCESS;
     }
-    KeWaitForSingleObject(&MiFileReadLock, Executive, KernelMode, false, NULL);
     uint32_t Read = 0;
     NTSTATUS Status = IoReadFile(Seg->File, Offset, Buffer, Length, &Read);
-    KeReleaseMutant(&MiFileReadLock, 0, false, false);
     if (NT_SUCCESS(Status) && Read != Length)
         Status = STATUS_END_OF_FILE;
     return Status;
@@ -275,9 +304,26 @@ static bool IsSectionProtection(uint32_t P)
     }
 }
 
-NTSTATUS MmCreateSection(KPROCESSOR_MODE Mode, const OBJECT_ATTRIBUTES *Attributes, uint64_t MaximumSize,
-                         uint32_t PageProtection, uint32_t AllocationAttributes, FILE_OBJECT *File,
-                         SECTION **Section)
+// The file segment of Key, referenced, or NULL.
+static MI_SEGMENT *LookupFileSegment(const char *Key)
+{
+    MI_SEGMENT *Found = NULL;
+    KIRQL Old;
+    KeAcquireSpinLock(&MiSegmentListLock, &Old);
+    for (LIST_ENTRY *E = MiSegmentList.Flink; E != &MiSegmentList; E = E->Flink) {
+        MI_SEGMENT *Seg = CONTAINING_RECORD(E, MI_SEGMENT, Link);
+        if (Seg->Kind == MiSegmentFile && MiStringsEqual(Seg->Name, Key) && ReferenceSegmentIfLive(Seg)) {
+            Found = Seg;
+            break;
+        }
+    }
+    KeReleaseSpinLock(&MiSegmentListLock, Old);
+    return Found;
+}
+
+NTSTATUS MmCreateFileSection(KPROCESSOR_MODE Mode, const OBJECT_ATTRIBUTES *Attributes, uint64_t MaximumSize,
+                             uint32_t PageProtection, uint32_t AllocationAttributes, FILE_OBJECT *File,
+                             bool FileWritable, SECTION **Section)
 {
     // SEC_COMMIT is the default; SEC_RESERVE views are committed as a whole
     // too (pages are zero-filled on first touch either way).
@@ -292,19 +338,21 @@ NTSTATUS MmCreateSection(KPROCESSOR_MODE Mode, const OBJECT_ATTRIBUTES *Attribut
         AllocationAttributes |= SEC_COMMIT;
 
     MI_SEGMENT *Seg;
+    bool Shared = false;
     if (!File) {
         if (!MaximumSize)
             return STATUS_INVALID_PARAMETER;
-        // No page file: shared memory can never exceed physical memory.
+        // Shared memory stays resident (only private pages go to the page
+        // file), so it can never exceed physical memory.
         if (MaximumSize / PAGE_SIZE > MmGetTotalPageCount())
             return STATUS_COMMITMENT_LIMIT;
         Seg = CreateSegment(MiSegmentMemory, ALIGN_UP(MaximumSize, PAGE_SIZE) / PAGE_SIZE);
         if (!Seg)
             return STATUS_INSUFFICIENT_RESOURCES;
     } else {
-        // Files are read-only for now (the file systems cannot write yet):
-        // views may read, execute and write by copy, never write the file.
-        if (PageProtection == PAGE_READWRITE || PageProtection == PAGE_EXECUTE_READWRITE)
+        // Writing through views needs a file opened for writing; otherwise
+        // views may read, execute and write by copy.
+        if (!FileWritable && (PageProtection == PAGE_READWRITE || PageProtection == PAGE_EXECUTE_READWRITE))
             return STATUS_ACCESS_DENIED;
         uint64_t FileSize = IoGetFileSize(File);
         if (!MaximumSize)
@@ -313,24 +361,269 @@ NTSTATUS MmCreateSection(KPROCESSOR_MODE Mode, const OBJECT_ATTRIBUTES *Attribut
             return STATUS_INVALID_FILE_FOR_SECTION;   // an empty file cannot be mapped
         if (MaximumSize > FileSize)
             return STATUS_SECTION_TOO_BIG;           // would grow the file
-        Seg = CreateSegment(MiSegmentFile, ALIGN_UP(MaximumSize, PAGE_SIZE) / PAGE_SIZE);
-        if (!Seg)
-            return STATUS_INSUFFICIENT_RESOURCES;
-        Seg->FileSize = FileSize;
+        char Key[sizeof(((MI_SEGMENT *)0)->Name)];
+        IoGetFileKey(File, Key, sizeof(Key));
+        Seg = LookupFileSegment(Key);
+        if (Seg && Seg->FileSize != FileSize) {
+            DereferenceSegment(Seg);            // cannot happen while files do not change size
+            return STATUS_SHARING_VIOLATION;
+        }
+        Shared = Seg != NULL;
+        if (!Seg) {
+            // The whole file, whatever the section's size: later sections
+            // of the same file share this segment.
+            Seg = CreateSegment(MiSegmentFile, ALIGN_UP(FileSize, PAGE_SIZE) / PAGE_SIZE);
+            if (!Seg)
+                return STATUS_INSUFFICIENT_RESOURCES;
+            Seg->FileSize = FileSize;
+            memcpy(Seg->Name, Key, sizeof(Seg->Name));
+        }
         AllocationAttributes |= SEC_FILE;
     }
 
     NTSTATUS Status = NewSectionObject(Mode, Attributes, Seg, MaximumSize, PageProtection, AllocationAttributes,
                                        Section);
     if (!NT_SUCCESS(Status)) {
+        if (!Shared)
+            Seg->File = NULL;
         DereferenceSegment(Seg);            // File stays the caller's
         return Status;
     }
     if (File) {
-        Seg->File = File;
-        InsertSegment(Seg);
+        if (Shared) {
+            IoCloseFile(File);              // the segment has its own
+        } else {
+            Seg->File = File;
+            InsertSegment(Seg);
+        }
     }
     return STATUS_SUCCESS;
+}
+
+NTSTATUS MmCreateSection(KPROCESSOR_MODE Mode, const OBJECT_ATTRIBUTES *Attributes, uint64_t MaximumSize,
+                         uint32_t PageProtection, uint32_t AllocationAttributes, FILE_OBJECT *File,
+                         SECTION **Section)
+{
+    return MmCreateFileSection(Mode, Attributes, MaximumSize, PageProtection, AllocationAttributes, File, false,
+                               Section);
+}
+
+// ---------------------------------------------------------------------------
+// Modified file pages
+// ---------------------------------------------------------------------------
+
+void MiNoteViewPteDirty(const MMVAD *V, uint64_t Va, uint64_t Entry)
+{
+    MI_SEGMENT *Seg = V->Segment;
+    if (!(Entry & PTE_DIRTY) || !V->SharedWrite || !Seg || Seg->Kind != MiSegmentFile)
+        return;
+    uint64_t Index = V->FirstPage + (Va - V->Start) / PAGE_SIZE;
+    KIRQL Old;
+    KeAcquireSpinLock(&Seg->Lock, &Old);
+    if (Index < Seg->PageCount && Seg->Pages[Index] && !Seg->Dirty[Index]) {
+        Seg->Dirty[Index] = 1;
+        Seg->DirtyPages++;
+    }
+    KeReleaseSpinLock(&Seg->Lock, Old);
+}
+
+// Writes the dirty pages of Seg to its file. PASSIVE_LEVEL. Without Force,
+// a segment whose last write failed is skipped (background passes).
+static uint64_t WriteBackSegment(MI_SEGMENT *Seg, bool Force)
+{
+    if (Seg->Kind != MiSegmentFile || !Seg->File || !Seg->DirtyPages || (Seg->WriteFailed && !Force))
+        return 0;
+    uint64_t Written = 0;
+    KeWaitForSingleObject(&Seg->FillLock, Executive, KernelMode, false, NULL);
+    for (uint64_t i = 0; i < Seg->PageCount && Seg->DirtyPages; i++) {
+        KIRQL Old;
+        KeAcquireSpinLock(&Seg->Lock, &Old);
+        uint64_t Pa = Seg->Pages[i];
+        bool Dirty = Seg->Dirty[i] && Pa;
+        if (Dirty) {
+            MiReferencePage(Pa);
+            Seg->Dirty[i] = 0;
+            Seg->DirtyPages--;
+        }
+        KeReleaseSpinLock(&Seg->Lock, Old);
+        if (!Dirty)
+            continue;
+        // A page written again during the write is caught by the next
+        // harvest of its PTE's dirty bit.
+        uint64_t Offset = i * PAGE_SIZE;
+        uint32_t Length = (uint32_t)MIN((uint64_t)PAGE_SIZE, Seg->FileSize - Offset);
+        uint32_t Done = 0;
+        NTSTATUS Status = IoWriteFile(Seg->File, Offset, MmPhysToVirt(Pa), Length, &Done);
+        MiReleasePage(Pa);
+        if (!NT_SUCCESS(Status) || Done != Length) {
+            KeAcquireSpinLock(&Seg->Lock, &Old);
+            if (!Seg->Dirty[i]) {
+                Seg->Dirty[i] = 1;
+                Seg->DirtyPages++;
+            }
+            KeReleaseSpinLock(&Seg->Lock, Old);
+            if (!Seg->WriteFailed)
+                KdPrint("mm: %s: cannot write back page %llu (0x%08x)\n", Seg->Name, i, (unsigned)Status);
+            Seg->WriteFailed = true;
+            break;
+        }
+        Seg->WriteFailed = false;
+        Written++;
+        MI_COUNT(MappedPagesWritten, 1);
+    }
+    KeReleaseMutant(&Seg->FillLock, 0, false, false);
+    return Written;
+}
+
+uint64_t MiWriteBackDirtyPages(void)
+{
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return 0;
+    uint64_t Written = 0;
+    // One segment at a time (I/O happens without the list lock); each pass
+    // clears the dirty pages it finds, so a bounded number of rounds is
+    // enough.
+    for (unsigned Round = 0; Round < 256; Round++) {
+        MI_SEGMENT *Found = NULL;
+        KIRQL Old;
+        KeAcquireSpinLock(&MiSegmentListLock, &Old);
+        for (LIST_ENTRY *E = MiSegmentList.Flink; E != &MiSegmentList; E = E->Flink) {
+            MI_SEGMENT *Seg = CONTAINING_RECORD(E, MI_SEGMENT, Link);
+            if (Seg->Kind == MiSegmentFile && Seg->DirtyPages && !Seg->WriteFailed && ReferenceSegmentIfLive(Seg)) {
+                Found = Seg;
+                break;
+            }
+        }
+        KeReleaseSpinLock(&MiSegmentListLock, Old);
+        if (!Found)
+            break;
+        Written += WriteBackSegment(Found, false);
+        bool Stuck = Found->DirtyPages && Found->WriteFailed;
+        DereferenceSegment(Found);
+        if (Stuck)
+            continue;                       // skipped from now on (WriteFailed)
+    }
+    return Written;
+}
+
+NTSTATUS MmFlushVirtualMemory(KPROCESS *Process, void **BaseAddress, size_t *RegionSize)
+{
+    KPROCESS *P = Process ? Process : KeGetCurrentThread()->ActiveProcess;
+    MM_ADDRESS_SPACE *As = P->AddressSpace;
+    if (!As)
+        return STATUS_INVALID_PARAMETER;
+    uint64_t Start = ALIGN_DOWN((uint64_t)*BaseAddress, PAGE_SIZE);
+    KIRQL Old;
+    KeAcquireSpinLock(&As->Lock, &Old);
+    MMVAD *V = MiFindVad(As, Start);
+    if (!V || V->Type != MEM_MAPPED) {
+        KeReleaseSpinLock(&As->Lock, Old);
+        return STATUS_NOT_MAPPED_DATA;
+    }
+    uint64_t End = *RegionSize ? ALIGN_UP((uint64_t)*BaseAddress + *RegionSize, PAGE_SIZE) : V->End;
+    if (End > V->End || End <= Start) {
+        KeReleaseSpinLock(&As->Lock, Old);
+        return STATUS_INVALID_PARAMETER;
+    }
+    // Harvest the dirty bits (clearing them so that later writes set them
+    // again: the TLB entries go too).
+    for (uint64_t Va = Start; Va < End; Va += PAGE_SIZE) {
+        uint64_t *Pte = MiGetPte(P->DirectoryTableBase, Va, false);
+        if (!Pte || !(*Pte & PTE_PRESENT) || !(*Pte & PTE_DIRTY))
+            continue;
+        if (V->PageState[(Va - V->Start) / PAGE_SIZE] & MI_PAGE_PRIVATE)
+            continue;
+        uint64_t Was = __atomic_fetch_and(Pte, ~PTE_DIRTY, __ATOMIC_ACQ_REL);
+        MiFlushProcessTlb(P, Va, 1);
+        MiNoteViewPteDirty(V, Va, Was);
+    }
+    SECTION *Section = V->Section;
+    ObReferenceObject(Section);
+    KeReleaseSpinLock(&As->Lock, Old);
+
+    MI_SEGMENT *Seg = Section->Segment;
+    WriteBackSegment(Seg, true);
+    NTSTATUS Status = Seg->DirtyPages && Seg->WriteFailed ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
+    ObDereferenceObject(Section);
+    *BaseAddress = (void *)Start;
+    *RegionSize = End - Start;
+    return Status;
+}
+
+// File I/O coherence: copies between Buffer (file bytes [Offset, Offset +
+// Length)) and the resident pages of the file's segment, if it has one.
+// Reads overlay the resident pages (newer than the disk when modified
+// through a view); writes update them after the disk.
+void MmSyncFileSegment(const char *Key, uint64_t Offset, void *Buffer, uint32_t Length, bool Write)
+{
+    MI_SEGMENT *Seg = LookupFileSegment(Key);
+    if (!Seg)
+        return;
+    uint8_t *Data = Buffer;
+    uint64_t End = MIN(Offset + Length, Seg->FileSize);
+    for (uint64_t Pos = Offset; Pos < End;) {
+        uint64_t Index = Pos / PAGE_SIZE;
+        uint32_t Within = (uint32_t)(Pos % PAGE_SIZE);
+        uint32_t Take = (uint32_t)MIN((uint64_t)(PAGE_SIZE - Within), End - Pos);
+        KIRQL Old;
+        KeAcquireSpinLock(&Seg->Lock, &Old);
+        uint64_t Pa = Seg->Pages[Index];
+        if (Pa) {
+            uint8_t *Page = (uint8_t *)MmPhysToVirt(Pa) + Within;
+            if (Write)
+                memcpy(Page, Data + (Pos - Offset), Take);
+            else
+                memcpy(Data + (Pos - Offset), Page, Take);
+        }
+        KeReleaseSpinLock(&Seg->Lock, Old);
+        Pos += Take;
+    }
+    DereferenceSegment(Seg);
+}
+
+// Writes file bytes so that mapped views see them: under the segment's
+// fill lock (no page of the file is read or written back meanwhile), the
+// disk first, then the resident pages.
+NTSTATUS MmWriteFileCoherent(FILE_OBJECT *File, const char *Key, uint64_t Offset, const void *Buffer,
+                             uint32_t Length, uint32_t *Written)
+{
+    MI_SEGMENT *Seg = LookupFileSegment(Key);
+    if (!Seg)
+        return IoWriteFile(File, Offset, Buffer, Length, Written);
+    KeWaitForSingleObject(&Seg->FillLock, Executive, KernelMode, false, NULL);
+    NTSTATUS Status = IoWriteFile(File, Offset, Buffer, Length, Written);
+    if (NT_SUCCESS(Status))
+        MmSyncFileSegment(Key, Offset, (void *)Buffer, *Written, true);
+    KeReleaseMutant(&Seg->FillLock, 0, false, false);
+    DereferenceSegment(Seg);
+    return Status;
+}
+
+// Before a file is opened for writing: drops its cached image section if no
+// section or view uses it. false: the image is in use (the caller fails the
+// open with a sharing violation, as when writing a running program).
+bool MmFlushImageSection(const char *Key)
+{
+    MI_SEGMENT *Drop = NULL;
+    bool InUse = false;
+    KIRQL Old;
+    KeAcquireSpinLock(&MiSegmentListLock, &Old);
+    for (LIST_ENTRY *E = MiSegmentList.Flink; E != &MiSegmentList; E = E->Flink) {
+        MI_SEGMENT *Seg = CONTAINING_RECORD(E, MI_SEGMENT, Link);
+        if (Seg->Kind != MiSegmentImage || !Seg->Cached || !MiStringsEqual(Seg->Name, Key))
+            continue;
+        if (__atomic_load_n(&Seg->RefCount, __ATOMIC_ACQUIRE) == 1) {
+            Seg->Cached = false;            // the cache's reference is dropped below
+            Drop = Seg;
+        } else {
+            InUse = true;
+        }
+        break;
+    }
+    KeReleaseSpinLock(&MiSegmentListLock, Old);
+    if (Drop)
+        DereferenceSegment(Drop);
+    return !InUse;
 }
 
 // ---------------------------------------------------------------------------
@@ -748,8 +1041,8 @@ uint64_t MmTrimSectionCache(void)
         for (uint64_t i = 0; i < Seg->PageCount; i++) {
             uint64_t Pa = Seg->Pages[i];
             // Only the segment holds it: no view maps it, so no PTE can
-            // point to it; it is a clean copy of the file.
-            if (Pa && MiGetPageReferenceCount(Pa) == 1) {
+            // point to it. Modified pages wait for their write-back.
+            if (Pa && MiGetPageReferenceCount(Pa) == 1 && !(Seg->Dirty && Seg->Dirty[i])) {
                 Seg->Pages[i] = 0;
                 Seg->ResidentPages--;
                 MiReleasePage(Pa);
@@ -770,7 +1063,6 @@ uint64_t MmTrimSectionCache(void)
 
 void MiInitializeSections(void)
 {
-    KeInitializeMutant(&MiFileReadLock, false);
     OBJECT_TYPE_INITIALIZER Init = { 0 };
     // Generic mapping documented for section objects.
     Init.GenericMapping = (GENERIC_MAPPING){

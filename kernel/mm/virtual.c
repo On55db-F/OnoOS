@@ -194,18 +194,27 @@ void MiReleaseRange(KPROCESS *P, MMVAD *V, uint64_t Start, uint64_t End)
     MM_ADDRESS_SPACE *As = P->AddressSpace;
     for (uint64_t Va = Start; Va < End; Va += PAGE_SIZE) {
         uint16_t *State = &V->PageState[(Va - V->Start) / PAGE_SIZE];
-        if (V->Type == MEM_PRIVATE && (*State & MI_PAGE_COMMITTED))
+        uint16_t Was = *State;
+        if (V->Type == MEM_PRIVATE && (Was & MI_PAGE_COMMITTED))
             AddCommitted(As, -1);
-        if (*State & MI_PAGE_PRIVATE)
+        if (Was & MI_PAGE_PRIVATE)
             As->CopiedPages--;
         *State = 0;
         uint64_t *Pte = MiGetPte(P->DirectoryTableBase, Va, false);
         if (!Pte || !(*Pte & PTE_ADDR_MASK))
             continue;
-        // A page kept by a NOACCESS or guard protection is not present but
-        // still owned.
+        if (MiIsPageFilePte(*Pte)) {
+            MiFreePageFileSlot(MiPageFilePteSlot(*Pte));
+            As->PagedOutPages--;
+            *Pte = 0;
+            continue;
+        }
+        // A page kept by a NOACCESS or guard protection, or being written to
+        // the page file (transition), is not present but still owned.
         uint64_t Old = __atomic_exchange_n(Pte, 0, __ATOMIC_ACQ_REL);
         MiFlushProcessTlb(P, Va, 1);
+        if (V->Type != MEM_PRIVATE && !(Was & MI_PAGE_PRIVATE))
+            MiNoteViewPteDirty(V, Va, Old);
         MiReleasePage(Old & PTE_ADDR_MASK);
         As->ResidentPages--;
     }
@@ -267,11 +276,17 @@ void MmDeleteProcessAddressSpace(KPROCESS *Process)
     if ((KeReadCr3() & PTE_ADDR_MASK) == Process->DirectoryTableBase)
         KeBugCheck(KE_STOP_MEMORY_MANAGEMENT, 0x2000, (uint64_t)Process, 0, 0);
 
-    // Out of the trimmer's reach first.
+    // Out of the trimmer's reach first, then wait for a page-out pass that
+    // may still be using it (it holds no lock while writing pages).
     KIRQL Old;
     KeAcquireSpinLock(&MiAddressSpaceListLock, &Old);
     RemoveEntryList(&As->Link);
+    As->Deleting = true;
     KeReleaseSpinLock(&MiAddressSpaceListLock, Old);
+    while (__atomic_load_n(&As->PageOutRefs, __ATOMIC_ACQUIRE)) {
+        LARGE_INTEGER Delay = { .QuadPart = -10000LL };     // 1 ms
+        KeDelayExecutionThread(KernelMode, false, &Delay);
+    }
 
     while (!IsListEmpty(&As->VadList)) {
         MMVAD *V = CONTAINING_RECORD(As->VadList.Flink, MMVAD, Link);
@@ -522,12 +537,12 @@ NTSTATUS MmProtectVirtualMemory(KPROCESS *Process, void **BaseAddress, size_t *R
         }
         *State = (uint16_t)((*State & (MI_PAGE_COMMITTED | MI_PAGE_PRIVATE)) | Protect);
         uint64_t *Pte = MiGetPte(P->DirectoryTableBase, Va, false);
-        if (!Pte || !(*Pte & PTE_ADDR_MASK))
-            continue;
+        if (!Pte || !(*Pte & PTE_ADDR_MASK) || MiIsPageFilePte(*Pte))
+            continue;                       // a paged-out page gets the new protection when read in
         if (!ProtCanRead(Protect) || (Protect & PAGE_GUARD))
             *Pte &= ~PTE_PRESENT;           // keep the page, fault on access
         else
-            *Pte = (*Pte & PTE_ADDR_MASK) | MiPteFlags(V, *State) | PTE_PRESENT;
+            *Pte = (*Pte & (PTE_ADDR_MASK | PTE_DIRTY)) | MiPteFlags(V, *State) | PTE_PRESENT;
         MiFlushProcessTlb(P, Va, 1);
     }
     *BaseAddress = (void *)Start;
@@ -635,6 +650,7 @@ static NTSTATUS UserFault(uint64_t ErrorCode, uint64_t Address, KPROCESSOR_MODE 
     uint64_t Va = ALIGN_DOWN(Address, PAGE_SIZE);
     bool Write = ErrorCode & PF_WRITE;
     bool TrimmedOnce = false;
+    uint64_t PagedIn = 0, PagedInEntry = 0;     // a page read from the page file, for its PTE entry
 Retry:;
     KIRQL Old;
     KeAcquireSpinLock(&As->Lock, &Old);
@@ -692,16 +708,52 @@ Retry:;
             goto Out;
         }
         // Present and allowed by the VAD: another thread resolved it, or the
-        // protection was relaxed. Refresh the PTE and retry.
-        *Pte = (*Pte & PTE_ADDR_MASK) | MiPteFlags(V, *State) | PTE_PRESENT;
+        // protection was relaxed. Refresh the PTE (keeping its dirty bit)
+        // and retry.
+        *Pte = (*Pte & (PTE_ADDR_MASK | PTE_DIRTY)) | MiPteFlags(V, *State) | PTE_PRESENT;
         MiFlushProcessTlb(P, Va, 1);
         Status = STATUS_SUCCESS;
         goto Out;
     }
 
-    uint64_t Pa = *Pte & PTE_ADDR_MASK;     // kept by a NOACCESS/guard protect
+    if (MiIsPageFilePte(*Pte)) {
+        uint64_t Entry = *Pte;
+        if (PagedIn && PagedInEntry == Entry) {
+            // Read on the previous pass and still wanted: install it.
+            MiFreePageFileSlot(MiPageFilePteSlot(Entry));
+            As->PagedOutPages--;
+            *Pte = PagedIn | MiPteFlags(V, *State) | PTE_PRESENT;
+            PagedIn = 0;
+            MiNoteResident(As);
+            MiFlushProcessTlb(P, Va, 1);
+            Status = STATUS_SUCCESS;
+            goto Out;
+        }
+        // Read the slot without locks, then retry the fault. The slot
+        // cannot be reused before this PTE changes; if it changed, the
+        // page read is dropped.
+        KeReleaseSpinLock(&As->Lock, Old);
+        if (PagedIn)
+            MmFreePhysicalPages(PagedIn, 1);
+        PagedIn = MmAllocatePhysicalPages(1);
+        if (!PagedIn) {
+            Status = STATUS_NO_MEMORY;
+            KeAcquireSpinLock(&As->Lock, &Old);
+            goto Out;
+        }
+        Status = MiReadPageFile(MiPageFilePteSlot(Entry), PagedIn);
+        if (!NT_SUCCESS(Status)) {
+            KdPrint("mm: page file read failed (0x%08x) at %p\n", (unsigned)Status, (void *)Va);
+            MmFreePhysicalPages(PagedIn, 1);
+            return STATUS_IN_PAGE_ERROR;
+        }
+        PagedInEntry = Entry;
+        goto Retry;
+    }
+
+    uint64_t Pa = *Pte & PTE_ADDR_MASK;     // kept by a NOACCESS/guard protect, or in transition
     if (Pa) {
-        *Pte = Pa | MiPteFlags(V, *State) | PTE_PRESENT;
+        *Pte = Pa | (*Pte & PTE_DIRTY) | MiPteFlags(V, *State) | PTE_PRESENT;
         MiFlushProcessTlb(P, Va, 1);
         Status = STATUS_SUCCESS;            // a write to a copy-on-write page faults again
         goto Out;
@@ -730,6 +782,8 @@ Retry:;
             ObDereferenceObject(Section);
             if (NT_SUCCESS(Status))
                 goto Retry;
+            if (PagedIn)
+                MmFreePhysicalPages(PagedIn, 1);
             return Status;
         }
         if (!NT_SUCCESS(Status))
@@ -747,12 +801,16 @@ Out:
     KeReleaseSpinLock(&As->Lock, Old);
     if (Status == STATUS_NO_MEMORY && !TrimmedOnce) {
         // Out of pages: take back what can be taken from working sets and
-        // the file cache, then try once more.
+        // the file cache, write pages to the page file, then try once more.
         TrimmedOnce = true;
         MmTrimWorkingSets(NULL, MM_TRIM_ALL | MM_TRIM_ZERO_PAGES);
+        MiWriteBackDirtyPages();
         MmTrimSectionCache();
+        MiPageOutWorkingSets(MM_TRIM_ALL, 256);
         goto Retry;
     }
+    if (PagedIn)
+        MmFreePhysicalPages(PagedIn, 1);   // not needed after all
     return Status;
 }
 

@@ -20,6 +20,7 @@
 #define ONOOS_IO_H
 
 #include <onoos/kernel.h>
+#include <onoos/ntdef.h>
 
 #define IO_POOL_TAG(a, b, c, d) \
     ((uint32_t)(a) | ((uint32_t)(b) << 8) | ((uint32_t)(c) << 16) | ((uint32_t)(d) << 24))
@@ -75,24 +76,7 @@ typedef struct {
     int64_t Length;              // bytes
 } GET_LENGTH_INFORMATION;
 
-// File information classes (IRP_MJ_QUERY_INFORMATION).
-#define FileBasicInformation    4
-#define FileStandardInformation 5
-
-typedef struct {
-    int64_t  AllocationSize;
-    int64_t  EndOfFile;
-    uint32_t NumberOfLinks;
-    bool     DeletePending;
-    bool     Directory;
-} FILE_STANDARD_INFORMATION;
-
-// File attributes (FAT/NTFS values).
-#define FILE_ATTRIBUTE_READONLY  0x01
-#define FILE_ATTRIBUTE_HIDDEN    0x02
-#define FILE_ATTRIBUTE_SYSTEM    0x04
-#define FILE_ATTRIBUTE_DIRECTORY 0x10
-#define FILE_ATTRIBUTE_ARCHIVE   0x20
+// File information classes and structures: include/onoos/ntdef.h.
 
 typedef struct _DRIVER_OBJECT DRIVER_OBJECT;
 typedef struct _DEVICE_OBJECT DEVICE_OBJECT;
@@ -149,11 +133,6 @@ struct _FILE_OBJECT {
 };
 
 typedef FILE_OBJECT IO_FILE;
-
-typedef struct {
-    NTSTATUS Status;
-    uint64_t Information;                // bytes transferred, etc.
-} IO_STATUS_BLOCK;
 
 typedef struct {
     uint8_t MajorFunction;
@@ -239,6 +218,10 @@ NTSTATUS IoSynchronousDeviceControl(DEVICE_OBJECT *Device, uint32_t Code, const 
                                     uint32_t *BytesReturned);
 // Reads any byte range from a storage device, handling sector alignment.
 NTSTATUS IoReadDeviceBytes(DEVICE_OBJECT *Device, uint64_t Offset, void *Buffer, uint32_t Length);
+NTSTATUS IoSynchronousWrite(DEVICE_OBJECT *Device, const void *Buffer, uint32_t Length, uint64_t Offset,
+                            uint32_t *BytesWritten);
+// Writes any byte range to a storage device (read-modify-write of partial sectors).
+NTSTATUS IoWriteDeviceBytes(DEVICE_OBJECT *Device, uint64_t Offset, const void *Buffer, uint32_t Length);
 // Total size of a storage device in bytes (0 on error).
 uint64_t IoGetDeviceLength(DEVICE_OBJECT *Device);
 
@@ -254,7 +237,22 @@ uint64_t IoGetDeviceLength(DEVICE_OBJECT *Device);
 
 NTSTATUS IoOpenFile(const char *Path, IO_FILE **File);
 NTSTATUS IoReadFile(IO_FILE *File, uint64_t Offset, void *Buffer, uint32_t Length, uint32_t *BytesRead);
+// Writes inside the file's current size (file systems do not grow files yet:
+// STATUS_END_OF_FILE past the end, STATUS_MEDIA_WRITE_PROTECTED on read-only
+// media).
+NTSTATUS IoWriteFile(IO_FILE *File, uint64_t Offset, const void *Buffer, uint32_t Length, uint32_t *BytesWritten);
+// Name that identifies the file whatever path opened it, upper case: the
+// "\SystemRoot\..." form for files under \ONOOS on the boot volume,
+// "<volume device>\<path>" otherwise. Used as the image section cache key.
+void IoGetFileKey(IO_FILE *File, char *Key, size_t Size);
 uint64_t IoGetFileSize(IO_FILE *File);
+// For NtCreateSection: checks the handle's access (read, plus execute and
+// write as asked) and opens a new kernel file on the same file (the section
+// keeps it). *Writable: the handle may write the file.
+NTSTATUS IoReferenceFileForSection(HANDLE FileHandle, bool Execute, bool WriteThrough, IO_FILE **File,
+                                   bool *Writable);
+// FileBasicInformation or FileStandardInformation into a kernel buffer.
+NTSTATUS IoQueryFileInformation(IO_FILE *File, uint32_t Class, void *Buffer, uint32_t Length);
 void IoCloseFile(IO_FILE *File);
 // Reads a whole file into non-paged pool. Free with ExFreePoolWithTag(Buffer, IO_FILE_TAG).
 NTSTATUS IoLoadFile(const char *Path, void **Buffer, uint64_t *Size);

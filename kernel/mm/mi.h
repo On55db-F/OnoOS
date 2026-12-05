@@ -6,9 +6,9 @@
 // and the global counters.
 //
 // Lock order (outermost first): MiSegmentListLock / MiAddressSpaceListLock,
-// MM_ADDRESS_SPACE.Lock, MI_SEGMENT.Lock, the PFN lock. Segment.FillLock
-// (a mutex, for reading pages from files) is never taken while holding a
-// spin lock.
+// MM_ADDRESS_SPACE.Lock, MI_SEGMENT.Lock, the page file slot lock, the PFN
+// lock. Segment.FillLock and the I/O manager's file lock (mutexes, for
+// reading and writing files) are never taken while holding a spin lock.
 
 #ifndef ONOOS_MI_H
 #define ONOOS_MI_H
@@ -34,6 +34,24 @@ static inline bool MiStringsEqual(const char *A, const char *B)
 #define MI_PROTECT_MASK    0x07FFu   // PAGE_* protection
 #define MI_PAGE_PRIVATE    0x4000u   // view page: copy-on-write done, the process has its own copy
 #define MI_PAGE_COMMITTED  0x8000u
+
+// Software bits of non-present user PTEs (ignored by the processor when
+// P = 0, Intel SDM vol. 3, 4.5 "4-Level Paging"):
+//   - 0: no page;
+//   - physical address, no flag: page kept by a NOACCESS or guard protection;
+//   - physical address | MI_PTE_TRANSITION: page being written to the page
+//     file; an access makes it present again and cancels the write;
+//   - (slot + 1) << 12 | MI_PTE_PAGEFILE: the page's contents are in the page
+//     file (never a zero address field, like the other non-empty entries).
+#define MI_PTE_PAGEFILE    (1ULL << 10)
+#define MI_PTE_TRANSITION  (1ULL << 11)
+
+static inline bool MiIsPageFilePte(uint64_t Entry)
+{
+    return !(Entry & PTE_PRESENT) && (Entry & MI_PTE_PAGEFILE);
+}
+static inline uint64_t MiPageFilePteSlot(uint64_t Entry) { return ((Entry & PTE_ADDR_MASK) >> 12) - 1; }
+static inline uint64_t MiMakePageFilePte(uint64_t Slot) { return ((Slot + 1) << 12) | MI_PTE_PAGEFILE; }
 
 typedef struct MI_SEGMENT MI_SEGMENT;
 
@@ -65,6 +83,9 @@ struct MM_ADDRESS_SPACE {
     uint64_t VirtualSize;           // bytes reserved by all VADs
     uint64_t PeakVirtualSize;
     uint64_t PageFaults;
+    uint64_t PagedOutPages;         // pages of this process in the page file
+    bool Deleting;                  // set under MiAddressSpaceListLock
+    volatile int64_t PageOutRefs;   // page-out passes using the address space
 };
 
 static inline uint64_t MiVadPages(const MMVAD *V) { return (V->End - V->Start) / PAGE_SIZE; }
@@ -121,12 +142,15 @@ struct MI_SEGMENT {
     uint64_t PageCount;
     uint64_t *Pages;                // prototype pages: physical address, 0 = not resident
     uint64_t ResidentPages;
+    uint8_t *Dirty;                 // file segments: page modified through a writable view
+    uint64_t DirtyPages;
+    bool WriteFailed;               // last write-back failed: retried only on flush or deletion
     MI_IMAGE_PAGE *ImagePages;      // images: PageCount entries
     FILE_OBJECT *File;              // file or image source, or NULL
     const uint8_t *Memory;          // ... or a copy in memory (boot files)
     uint64_t FileSize;
     MM_IMAGE_INFORMATION Image;
-    char Name[96];                  // image cache key (upper case)
+    char Name[96];                  // file key (IoGetFileKey): image cache and shared file segments
 };
 
 struct SECTION {                    // body of a Section object
@@ -140,6 +164,26 @@ struct SECTION {                    // body of a Section object
 // STATUS_PENDING when the page must first be read from the file and Wait is
 // false (the caller drops its spin locks and calls again with Wait true).
 NTSTATUS MiAcquireSegmentPage(MI_SEGMENT *Segment, uint64_t Index, bool Wait, uint64_t *Pa);
+// A PTE of a writable view of V was removed or cleaned: if the processor
+// marked it dirty, the segment page must be written back to its file.
+void MiNoteViewPteDirty(const MMVAD *V, uint64_t Va, uint64_t Entry);
+// Writes the dirty pages of every file segment back (PASSIVE_LEVEL).
+uint64_t MiWriteBackDirtyPages(void);
+
+// ---------------------------------------------------------------------------
+// The page file (pagefile.c)
+// ---------------------------------------------------------------------------
+
+bool MiPageFileActive(void);
+// Slot allocation (spin lock inside; callable with As->Lock held).
+bool MiAllocatePageFileSlot(uint64_t *Slot);
+void MiFreePageFileSlot(uint64_t Slot);
+// Page I/O, PASSIVE_LEVEL, no spin lock held.
+NTSTATUS MiReadPageFile(uint64_t Slot, uint64_t Pa);
+NTSTATUS MiWritePageFile(uint64_t Slot, uint64_t Pa);
+// Writes unused private pages of every process out to the page file.
+uint64_t MiPageOutWorkingSets(uint32_t Flags, uint64_t Target);
+void MiQueryPageFileStatistics(uint64_t *Total, uint64_t *Used, uint64_t *Peak);
 
 // ---------------------------------------------------------------------------
 // Counters (atomic, for MmQuerySystemStatistics)
@@ -157,6 +201,9 @@ typedef struct {
     volatile uint64_t Sections;
     volatile uint64_t ImageSections;
     volatile uint64_t CommittedPages;
+    volatile uint64_t PagesWrittenToPageFile;
+    volatile uint64_t PagesReadFromPageFile;
+    volatile uint64_t MappedPagesWritten;
 } MI_COUNTERS;
 
 extern MI_COUNTERS MiCounters;

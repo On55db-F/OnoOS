@@ -221,6 +221,24 @@ NTSTATUS IoSynchronousRead(DEVICE_OBJECT *Device, void *Buffer, uint32_t Length,
     return Status;
 }
 
+NTSTATUS IoSynchronousWrite(DEVICE_OBJECT *Device, const void *Buffer, uint32_t Length, uint64_t Offset,
+                            uint32_t *BytesWritten)
+{
+    IRP *Irp = IoAllocateIrp(Device->StackSize);
+    if (!Irp)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    IO_STACK_LOCATION *Sp = IoGetNextIrpStackLocation(Irp);
+    Sp->MajorFunction = IRP_MJ_WRITE;
+    Sp->Parameters.Write.Length = Length;
+    Sp->Parameters.Write.ByteOffset = Offset;
+    Irp->UserBuffer = (void *)Buffer;
+    NTSTATUS Status = SendSimple(Device, Irp);
+    if (BytesWritten)
+        *BytesWritten = (uint32_t)Irp->IoStatus.Information;
+    IoFreeIrp(Irp);
+    return Status;
+}
+
 NTSTATUS IoSynchronousDeviceControl(DEVICE_OBJECT *Device, uint32_t Code, const void *Input,
                                     uint32_t InputLength, void *Output, uint32_t OutputLength,
                                     uint32_t *BytesReturned)
@@ -316,6 +334,61 @@ NTSTATUS IoReadDeviceBytes(DEVICE_OBJECT *Device, uint64_t Offset, void *Buffer,
             Take = Length;
         memcpy(Out, Bounce + Head, Take);
         Out += Take;
+        Offset += Take;
+        Length -= Take;
+    }
+    if (Bounce)
+        ExFreePoolWithTag(Bounce, IOP_TAG);
+    return Status;
+}
+
+// Writes [Offset, Offset + Length) to a sector-addressed device. Partial
+// sectors at either end are read, patched and written back.
+NTSTATUS IoWriteDeviceBytes(DEVICE_OBJECT *Device, uint64_t Offset, const void *Buffer, uint32_t Length)
+{
+    uint32_t Sector = Device->SectorSize ? Device->SectorSize : 512;
+    const uint8_t *In = Buffer;
+    uint8_t *Bounce = NULL;
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    while (Length) {
+        uint32_t Head = (uint32_t)(Offset % Sector);
+        uint32_t Done = 0;
+        if (Head == 0 && Length >= Sector) {
+            uint32_t Chunk = Length - Length % Sector;
+            if (Chunk > (1u << 20))
+                Chunk = 1u << 20;
+            Status = IoSynchronousWrite(Device, In, Chunk, Offset, &Done);
+            if (NT_SUCCESS(Status) && Done != Chunk)
+                Status = STATUS_END_OF_FILE;
+            if (!NT_SUCCESS(Status))
+                break;
+            In += Chunk;
+            Offset += Chunk;
+            Length -= Chunk;
+            continue;
+        }
+        if (!Bounce) {
+            Bounce = ExAllocatePoolWithTag(Sector, IOP_TAG);
+            if (!Bounce)
+                return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        uint32_t Got = 0;
+        Status = IoSynchronousRead(Device, Bounce, Sector, Offset - Head, &Got);
+        if (NT_SUCCESS(Status) && Got != Sector)
+            Status = STATUS_END_OF_FILE;
+        if (!NT_SUCCESS(Status))
+            break;
+        uint32_t Take = Sector - Head;
+        if (Take > Length)
+            Take = Length;
+        memcpy(Bounce + Head, In, Take);
+        Status = IoSynchronousWrite(Device, Bounce, Sector, Offset - Head, &Done);
+        if (NT_SUCCESS(Status) && Done != Sector)
+            Status = STATUS_END_OF_FILE;
+        if (!NT_SUCCESS(Status))
+            break;
+        In += Take;
         Offset += Take;
         Length -= Take;
     }

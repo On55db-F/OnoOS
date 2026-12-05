@@ -66,6 +66,28 @@ NTSYSAPI NTSTATUS NtQuerySection(HANDLE SectionHandle, ULONG SectionInformationC
                                  SIZE_T Length, SIZE_T *ReturnLength);
 NTSYSAPI NTSTATUS NtQueryInformationProcess(HANDLE ProcessHandle, ULONG ProcessInformationClass,
                                             void *ProcessInformation, ULONG Length, ULONG *ReturnLength);
+NTSYSAPI NTSTATUS NtFlushVirtualMemory(HANDLE ProcessHandle, void **BaseAddress, SIZE_T *RegionSize,
+                                       IO_STATUS_BLOCK *IoStatus);
+
+// Files. Names are "\\SystemRoot\\..." or "\\Device\\<volume>\\..."; files are
+// opened (FILE_OPEN), not created, and writes stay inside their size.
+NTSYSAPI NTSTATUS NtCreateFile(HANDLE *FileHandle, ACCESS_MASK DesiredAccess, const OBJECT_ATTRIBUTES *ObjectAttributes,
+                               IO_STATUS_BLOCK *IoStatusBlock, const LARGE_INTEGER *AllocationSize,
+                               ULONG FileAttributes, ULONG ShareAccess, ULONG CreateDisposition, ULONG CreateOptions,
+                               void *EaBuffer, ULONG EaLength);
+NTSYSAPI NTSTATUS NtOpenFile(HANDLE *FileHandle, ACCESS_MASK DesiredAccess, const OBJECT_ATTRIBUTES *ObjectAttributes,
+                             IO_STATUS_BLOCK *IoStatusBlock, ULONG ShareAccess, ULONG OpenOptions);
+NTSYSAPI NTSTATUS NtReadFile(HANDLE FileHandle, HANDLE Event, void *ApcRoutine, void *ApcContext,
+                             IO_STATUS_BLOCK *IoStatusBlock, void *Buffer, ULONG Length,
+                             const LARGE_INTEGER *ByteOffset, const ULONG *Key);
+NTSYSAPI NTSTATUS NtWriteFile(HANDLE FileHandle, HANDLE Event, void *ApcRoutine, void *ApcContext,
+                              IO_STATUS_BLOCK *IoStatusBlock, const void *Buffer, ULONG Length,
+                              const LARGE_INTEGER *ByteOffset, const ULONG *Key);
+NTSYSAPI NTSTATUS NtQueryInformationFile(HANDLE FileHandle, IO_STATUS_BLOCK *IoStatusBlock, void *FileInformation,
+                                         ULONG Length, ULONG FileInformationClass);
+NTSYSAPI NTSTATUS NtSetInformationFile(HANDLE FileHandle, IO_STATUS_BLOCK *IoStatusBlock,
+                                       const void *FileInformation, ULONG Length, ULONG FileInformationClass);
+
 // User APCs: Routine(Argument1, Argument2, Argument3) runs in the target
 // thread at its next alertable wait or NtTestAlert.
 typedef void (*PPS_APC_ROUTINE)(void *Argument1, void *Argument2, void *Argument3);

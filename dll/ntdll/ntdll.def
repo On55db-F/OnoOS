@@ -18,6 +18,7 @@ EXPORTS
     NtCompareTokens
     NtContinue
     NtCreateEvent
+    NtCreateFile
     NtCreateSection
     NtCreateToken
     NtDelayExecution
@@ -25,11 +26,13 @@ EXPORTS
     NtDuplicateObject
     NtDuplicateToken
     NtFilterToken
+    NtFlushVirtualMemory
     NtFreeVirtualMemory
     NtImpersonateAnonymousToken
     NtImpersonateThread
     NtMapViewOfSection
     NtOpenEvent
+    NtOpenFile
     NtOpenProcessToken
     NtOpenProcessTokenEx
     NtOpenSection
@@ -37,6 +40,7 @@ EXPORTS
     NtOpenThreadTokenEx
     NtPrivilegeCheck
     NtProtectVirtualMemory
+    NtQueryInformationFile
     NtQueryInformationProcess
     NtQueryInformationToken
     NtQuerySection
@@ -44,8 +48,10 @@ EXPORTS
     NtQuerySystemTime
     NtQueryVirtualMemory
     NtQueueApcThread
+    NtReadFile
     NtResetEvent
     NtSetEvent
+    NtSetInformationFile
     NtSetInformationThread
     NtSetInformationToken
     NtSetSecurityObject
@@ -55,6 +61,7 @@ EXPORTS
     NtUnmapViewOfSection
     NtWaitForMultipleObjects
     NtWaitForSingleObject
+    NtWriteFile
     NtYieldExecution
     ZwAccessCheck=NtAccessCheck
     ZwAccessCheckByType=NtAccessCheckByType
@@ -69,6 +76,7 @@ EXPORTS
     ZwCompareTokens=NtCompareTokens
     ZwContinue=NtContinue
     ZwCreateEvent=NtCreateEvent
+    ZwCreateFile=NtCreateFile
     ZwCreateSection=NtCreateSection
     ZwCreateToken=NtCreateToken
     ZwDelayExecution=NtDelayExecution
@@ -76,11 +84,13 @@ EXPORTS
     ZwDuplicateObject=NtDuplicateObject
     ZwDuplicateToken=NtDuplicateToken
     ZwFilterToken=NtFilterToken
+    ZwFlushVirtualMemory=NtFlushVirtualMemory
     ZwFreeVirtualMemory=NtFreeVirtualMemory
     ZwImpersonateAnonymousToken=NtImpersonateAnonymousToken
     ZwImpersonateThread=NtImpersonateThread
     ZwMapViewOfSection=NtMapViewOfSection
     ZwOpenEvent=NtOpenEvent
+    ZwOpenFile=NtOpenFile
     ZwOpenProcessToken=NtOpenProcessToken
     ZwOpenProcessTokenEx=NtOpenProcessTokenEx
     ZwOpenSection=NtOpenSection
@@ -88,6 +98,7 @@ EXPORTS
     ZwOpenThreadTokenEx=NtOpenThreadTokenEx
     ZwPrivilegeCheck=NtPrivilegeCheck
     ZwProtectVirtualMemory=NtProtectVirtualMemory
+    ZwQueryInformationFile=NtQueryInformationFile
     ZwQueryInformationProcess=NtQueryInformationProcess
     ZwQueryInformationToken=NtQueryInformationToken
     ZwQuerySection=NtQuerySection
@@ -95,8 +106,10 @@ EXPORTS
     ZwQuerySystemTime=NtQuerySystemTime
     ZwQueryVirtualMemory=NtQueryVirtualMemory
     ZwQueueApcThread=NtQueueApcThread
+    ZwReadFile=NtReadFile
     ZwResetEvent=NtResetEvent
     ZwSetEvent=NtSetEvent
+    ZwSetInformationFile=NtSetInformationFile
     ZwSetInformationThread=NtSetInformationThread
     ZwSetInformationToken=NtSetInformationToken
     ZwSetSecurityObject=NtSetSecurityObject
@@ -106,6 +119,7 @@ EXPORTS
     ZwUnmapViewOfSection=NtUnmapViewOfSection
     ZwWaitForMultipleObjects=NtWaitForMultipleObjects
     ZwWaitForSingleObject=NtWaitForSingleObject
+    ZwWriteFile=NtWriteFile
     ZwYieldExecution=NtYieldExecution
     ; Kernel-to-user callbacks
     KiUserApcDispatcher

@@ -36,6 +36,7 @@ add_executable(onokrnl
     mm/image.c
     mm/vmsvc.c
     mm/section.c
+    mm/pagefile.c
     mm/sectsvc.c
     mm/wsmgr.c
     mm/mmtest.c
@@ -103,6 +104,7 @@ target_sources(onokrnl PRIVATE
     io/iomgr.c
     io/partition.c
     io/file.c
+    io/filesvc.c
     io/console.c
     io/ioinit.c
 )

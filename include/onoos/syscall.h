@@ -74,8 +74,15 @@
     X(0x002F, NtAllocateLocallyUniqueId, 1)     \
     X(0x0030, NtImpersonateAnonymousToken, 1)   \
     X(0x0031, NtCompareTokens, 3)               \
-    X(0x0032, NtAdjustGroupsToken, 6)
+    X(0x0032, NtAdjustGroupsToken, 6)           \
+    X(0x0033, NtCreateFile, 11)                 \
+    X(0x0034, NtOpenFile, 6)                    \
+    X(0x0035, NtReadFile, 9)                    \
+    X(0x0036, NtWriteFile, 9)                   \
+    X(0x0037, NtQueryInformationFile, 5)        \
+    X(0x0038, NtSetInformationFile, 5)          \
+    X(0x0039, NtFlushVirtualMemory, 4)
 
-#define ONOOS_SYSTEM_SERVICE_COUNT 51
+#define ONOOS_SYSTEM_SERVICE_COUNT 58
 
 #endif

@@ -245,6 +245,7 @@ static void KiPhase1Initialize(LOADER_BLOCK *Lb)
 
     // ACPI, PCI, storage, file systems, keyboard.
     IoInitSystem(Lb);
+    MmInitializePagingFile();
 
     // Loadable drivers: only correctly signed images (docs/CODE-INTEGRITY.md).
     KdPrint("\n");

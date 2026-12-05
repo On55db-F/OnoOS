@@ -132,6 +132,8 @@ static void PrintTestFiles(DEVICE_OBJECT *Volume)
 void IoInitSystem(LOADER_BLOCK *Lb)
 {
     KdPrint("\nio: starting the I/O system\n");
+    IopInitializeFileLock();
+    IopInitializeFileObjects();
     HalAcpiInitialize(Lb);
     HalPciInitialize();
 

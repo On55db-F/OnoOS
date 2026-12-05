@@ -240,6 +240,151 @@ static bool CheckSections(void)
     return true;
 }
 
+// Files: handles, reads and writes, file sections (image and data, writable
+// views coherent with NtWriteFile), and the rules that protect running
+// images and the page file. The disk part runs when the I/O test disks are
+// attached (tools/io-test.sh).
+
+static NTSTATUS OpenFile(HANDLE *Handle, const WCHAR *Path, ACCESS_MASK Access)
+{
+    UNICODE_STRING Name;
+    RtlInitUnicodeString(&Name, Path);
+    OBJECT_ATTRIBUTES Attributes;
+    InitializeObjectAttributes(&Attributes, &Name, 0, NULL, NULL);
+    IO_STATUS_BLOCK Iosb;
+    return NtOpenFile(Handle, Access, &Attributes, &Iosb, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                      FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE);
+}
+
+static bool SameBytes(const volatile void *A, const void *B, SIZE_T Length)
+{
+    const volatile uint8_t *X = A;
+    const uint8_t *Y = B;
+    for (SIZE_T i = 0; i < Length; i++)
+        if (X[i] != Y[i])
+            return false;
+    return true;
+}
+
+static bool CheckFiles(void)
+{
+    // A program image through a handle: read it, map it as an image.
+    HANDLE File, Section;
+    IO_STATUS_BLOCK Iosb;
+    NTSTATUS Status = OpenFile(&File, u"\\SystemRoot\\SYSTEM\\NTDLL.DLL", FILE_GENERIC_READ | FILE_EXECUTE);
+    if (!NT_SUCCESS(Status)) {
+        Print("onoinit: NtOpenFile(NTDLL.DLL) failed (0x%08X)\n", (unsigned)Status);
+        return false;
+    }
+    char Mz[2] = { 0 };
+    FILE_STANDARD_INFORMATION Standard;
+    FILE_POSITION_INFORMATION Position;
+    if (!NT_SUCCESS(NtReadFile(File, NULL, NULL, NULL, &Iosb, Mz, 2, NULL, NULL)) || Iosb.Information != 2 ||
+        Mz[0] != 'M' || Mz[1] != 'Z' ||
+        !NT_SUCCESS(NtQueryInformationFile(File, &Iosb, &Standard, sizeof(Standard), FileStandardInformation)) ||
+        Standard.EndOfFile < 1024 || Standard.Directory ||
+        !NT_SUCCESS(NtQueryInformationFile(File, &Iosb, &Position, sizeof(Position), FilePositionInformation)) ||
+        Position.CurrentByteOffset.QuadPart != 2)
+        return false;
+    LARGE_INTEGER Past = { .QuadPart = Standard.EndOfFile };
+    if (NtReadFile(File, NULL, NULL, NULL, &Iosb, Mz, 2, &Past, NULL) != STATUS_END_OF_FILE)
+        return false;
+    if (!NT_SUCCESS(Status = NtCreateSection(&Section, SECTION_MAP_READ | SECTION_MAP_EXECUTE | SECTION_QUERY, NULL,
+                                             NULL, PAGE_EXECUTE_READ, SEC_IMAGE, File))) {
+        Print("onoinit: NtCreateSection(SEC_IMAGE, NTDLL.DLL) failed (0x%08X)\n", (unsigned)Status);
+        return false;
+    }
+    MEMORY_BASIC_INFORMATION Loaded;
+    void *View = NULL;
+    SIZE_T ViewSize = 0;
+    if (!NT_SUCCESS(NtQueryVirtualMemory(NtCurrentProcess(), (void *)NtClose, MemoryBasicInformation, &Loaded,
+                                         sizeof(Loaded), NULL)))
+        return false;
+    // ntdll is already at its base here, so the second view goes elsewhere.
+    Status = NtMapViewOfSection(Section, NtCurrentProcess(), &View, 0, 0, NULL, &ViewSize, ViewUnmap, 0,
+                                PAGE_EXECUTE_READ);
+    if (Status != STATUS_IMAGE_NOT_AT_BASE || !SameBytes(View, Loaded.AllocationBase, 4096))
+        return false;
+    NtUnmapViewOfSection(NtCurrentProcess(), View);
+    NtClose(Section);
+    NtClose(File);
+
+    // A running image (or a CD) cannot be opened for writing.
+    Status = OpenFile(&File, u"\\SystemRoot\\SYSTEM\\NTDLL.DLL", FILE_GENERIC_READ | FILE_GENERIC_WRITE);
+    if (Status != STATUS_SHARING_VIOLATION && Status != STATUS_MEDIA_WRITE_PROTECTED)
+        return false;
+
+    // Data files on the test disk.
+    Status = OpenFile(&File, u"\\Device\\Harddisk0\\Partition1\\ONOMAP.DAT",
+                      FILE_GENERIC_READ | FILE_GENERIC_WRITE);
+    if (Status == STATUS_OBJECT_PATH_NOT_FOUND || Status == STATUS_OBJECT_NAME_NOT_FOUND) {
+        Print("onoinit: files: handles, reads, image sections work (no test disk: writes not tested)\n");
+        return true;
+    }
+    if (!NT_SUCCESS(Status)) {
+        Print("onoinit: NtOpenFile(ONOMAP.DAT) failed (0x%08X)\n", (unsigned)Status);
+        return false;
+    }
+    static const char Written[] = "file write ok";
+    static const char Mapped[] = "mapped write ok";
+    static const char Late[] = "late file write";
+    char Back[32] = { 0 };
+    LARGE_INTEGER At100 = { .QuadPart = 100 }, At1008 = { .QuadPart = 0x1008 }, At200 = { .QuadPart = 200 };
+    LARGE_INTEGER Huge = { .QuadPart = 1 << 30 };
+    if (!NT_SUCCESS(NtWriteFile(File, NULL, NULL, NULL, &Iosb, Written, sizeof(Written), &At100, NULL)) ||
+        Iosb.Information != sizeof(Written) ||
+        !NT_SUCCESS(NtReadFile(File, NULL, NULL, NULL, &Iosb, Back, sizeof(Written), &At100, NULL)) ||
+        !SameBytes(Back, Written, sizeof(Written)) ||
+        NtWriteFile(File, NULL, NULL, NULL, &Iosb, Written, sizeof(Written), &Huge, NULL) != STATUS_DISK_FULL)
+        return false;
+
+    if (!NT_SUCCESS(Status = NtCreateSection(&Section, SECTION_ALL_ACCESS, NULL, NULL, PAGE_READWRITE, SEC_COMMIT,
+                                             File))) {
+        Print("onoinit: NtCreateSection(PAGE_READWRITE, ONOMAP.DAT) failed (0x%08X)\n", (unsigned)Status);
+        return false;
+    }
+    View = NULL;
+    ViewSize = 0;
+    if (!NT_SUCCESS(NtMapViewOfSection(Section, NtCurrentProcess(), &View, 0, 0, NULL, &ViewSize, ViewUnmap, 0,
+                                       PAGE_READWRITE)))
+        return false;
+    volatile char *Bytes = View;
+    if (!SameBytes(Bytes + 100, Written, sizeof(Written)))
+        return false;                       // the view sees the earlier file write
+    for (SIZE_T i = 0; i < sizeof(Mapped); i++)
+        Bytes[0x1008 + i] = Mapped[i];
+    memset(Back, 0, sizeof(Back));
+    if (!NT_SUCCESS(NtReadFile(File, NULL, NULL, NULL, &Iosb, Back, sizeof(Mapped), &At1008, NULL)) ||
+        !SameBytes(Back, Mapped, sizeof(Mapped)))
+        return false;                       // file reads see the view's write
+    if (!NT_SUCCESS(NtWriteFile(File, NULL, NULL, NULL, &Iosb, Late, sizeof(Late), &At200, NULL)) ||
+        !SameBytes(Bytes + 200, Late, sizeof(Late)))
+        return false;                       // the view sees later file writes
+    void *FlushBase = View;
+    SIZE_T FlushSize = 0;
+    if (!NT_SUCCESS(Status = NtFlushVirtualMemory(NtCurrentProcess(), &FlushBase, &FlushSize, &Iosb))) {
+        Print("onoinit: NtFlushVirtualMemory failed (0x%08X)\n", (unsigned)Status);
+        return false;
+    }
+    NtUnmapViewOfSection(NtCurrentProcess(), View);
+    NtClose(Section);
+    NtClose(File);
+
+    // Read-only handle: no writable section; the page file: never.
+    if (!NT_SUCCESS(OpenFile(&File, u"\\Device\\Harddisk0\\Partition1\\ONOMAP.DAT", FILE_GENERIC_READ)) ||
+        NtCreateSection(&Section, SECTION_ALL_ACCESS, NULL, NULL, PAGE_READWRITE, SEC_COMMIT, File) !=
+            STATUS_ACCESS_DENIED ||
+        NtWriteFile(File, NULL, NULL, NULL, &Iosb, Written, 1, &At100, NULL) != STATUS_ACCESS_DENIED)
+        return false;
+    NtClose(File);
+    Status = OpenFile(&File, u"\\Device\\Harddisk0\\Partition2\\PAGEFILE.SYS", FILE_GENERIC_READ);
+    if (NT_SUCCESS(Status))
+        return false;
+    Print("onoinit: files: handles, reads, writes, image and writable file sections are coherent "
+          "(page file protected: 0x%08X)\n", (unsigned)Status);
+    return true;
+}
+
 // Security: the process token, privileges, object security, access checks.
 static const GENERIC_MAPPING EventMapping = {
     STANDARD_RIGHTS_READ | EVENT_QUERY_STATE, STANDARD_RIGHTS_WRITE | EVENT_MODIFY_STATE,
@@ -668,6 +813,10 @@ NTSTATUS NtProcessStartup(ONOOS_PEB *Peb)
 
     if (!CheckSections()) {
         Print("onoinit: section services check failed\n");
+        return STATUS_UNSUCCESSFUL;
+    }
+    if (!CheckFiles()) {
+        Print("onoinit: file services check failed\n");
         return STATUS_UNSUCCESSFUL;
     }
     if (!CheckApcs()) {

@@ -3,8 +3,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
 # Storage and keyboard boot test. Builds small test disks (MBR with FAT16 +
-# FAT32, GPT with FAT32, long file names), then boots the ISO in QEMU + OVMF
-# twice and checks the kernel's serial log:
+# FAT32, GPT with FAT32, long file names, a file to map and write, a page
+# file), then boots the ISO in QEMU + OVMF twice and checks the kernel's
+# serial log, and that what the kernel wrote reached the disk image:
 #   1. q35: CD and disks on the AHCI controller, keys typed through the
 #      QEMU monitor (PS/2 keyboard);
 #   2. pc (i440fx): CD and disk on the PIIX IDE controller (the layout
@@ -86,6 +87,12 @@ make_fat "$work/p2.img" 40 32 MBR_FAT32 "mbr fat32 ok"
 mmd -i "$work/p2.img" "::/OnoOS test directory"
 printf 'long file name ok\n' > "$work/lfn.txt"
 mcopy -i "$work/p2.img" "$work/lfn.txt" "::/OnoOS test directory/A long file name, with spaces.txt"
+# A 16 KiB file that the memory tests map and write (bytes i % 251), and a
+# 4 MiB page file.
+python3 -I -c 'import sys; sys.stdout.buffer.write(bytes(i % 251 for i in range(16384)))' > "$work/onomap.dat"
+mcopy -i "$work/p1.img" "$work/onomap.dat" ::/ONOMAP.DAT
+truncate -s 4M "$work/pagefile.sys"
+mcopy -i "$work/p2.img" "$work/pagefile.sys" ::/PAGEFILE.SYS
 dd if="$work/p1.img" of="$work/mbr.img" bs=512 seek=2048 conv=notrunc status=none
 dd if="$work/p2.img" of="$work/mbr.img" bs=512 seek=34816 conv=notrunc status=none
 write_table "$work/mbr.img" 64 mbr 2048:32768:06 34816:81920:0c
@@ -165,12 +172,40 @@ expect 'Partition2\ONOTEST.TXT (27 bytes): mbr fat32 ok'
 expect 'Partition2\OnoOS test directory\A long file name, with spaces.txt (18 bytes): long file name ok'
 expect 'Partition1\ONOTEST.TXT (27 bytes): gpt fat32 ok'
 expect 'kbd: line: ono'
+expect 'mm: page file \DEVICE\HARDDISK0\PARTITION2\PAGEFILE.SYS: 4096 KiB'
+expect '[ OK ] page file: pages come back intact on access'
+expect '[ OK ] page file: freeing paged-out memory releases its slots'
+expect '[ OK ] file: modified pages are written back to the file'
+expect '[ OK ] file: file writes are seen by existing views'
+expect 'onoinit: files: handles, reads, writes, image and writable file sections are coherent'
+
+# What the kernel and onoinit wrote must be in the disk image.
+dd if="$work/mbr.img" of="$work/p1-after.img" bs=512 skip=2048 count=32768 status=none
+mcopy -n -i "$work/p1-after.img" ::/ONOMAP.DAT "$work/onomap-after.dat"
+if python3 -I - "$work/onomap-after.dat" <<'PY'
+import sys
+d = open(sys.argv[1], 'rb').read()
+want = {100: b'file write ok\0', 200: b'late file write\0', 0x1008: b'mapped write ok\0',
+        0x2010: b'kernel mapped write\0', 0x2100: b'write after mapping\0'}
+bad = [hex(o) for o, w in want.items() if d[o:o + len(w)] != w]
+untouched = all(d[i] == i % 251 for i in range(0x3000, len(d)))
+sys.exit(1 if bad or not untouched or len(d) != 16384 else 0)
+PY
+then
+    echo "io-test: ok      ONOMAP.DAT on disk holds the mapped and file writes"
+else
+    echo "io-test: MISSING ONOMAP.DAT on disk holds the mapped and file writes" >&2
+    failures=$((failures + 1))
+fi
 
 run pc-ide "" -- -machine "pc,accel=$accel" -cpu max -m 512M \
     -drive "file=$work/mbr.img,format=raw,if=none,id=hd0" -device ide-hd,drive=hd0,bus=ide.0,unit=0 \
     -drive "file=$ISO,media=cdrom,if=none,id=cd0,readonly=on" -device ide-cd,drive=cd0,bus=ide.1,unit=0,bootindex=0
 expect "OnoOS: boot complete"
 expect 'pciide: 00:01.1'
+expect '[ OK ] page file: pages come back intact on access'
+expect '[ OK ] file: modified pages are written back to the file'
+expect 'onoinit: files: handles, reads, writes, image and writable file sections are coherent'
 expect 'io: boot volume is \Device\CdRom0\Partition1'
 expect '[ OK ] fs: \SystemRoot\SYSTEM\ONOKRNL.EXE read from disk matches the loaded kernel'
 expect 'Partition2\OnoOS test directory\A long file name, with spaces.txt (18 bytes): long file name ok'

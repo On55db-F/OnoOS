@@ -272,6 +272,108 @@ typedef struct {
     SIZE_T PrivateUsage;        // VM_COUNTERS_EX only
 } VM_COUNTERS_EX;
 
+// ---------------------------------------------------------------------------
+// Files (NtCreateFile, NtOpenFile, NtReadFile, NtWriteFile,
+// NtQueryInformationFile, NtSetInformationFile; values as documented on
+// Microsoft Learn for the matching Zw* routines and "File Access Rights
+// Constants").
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    union {
+        NTSTATUS Status;
+        void *Pointer;
+    };
+    ULONG_PTR Information;      // bytes transferred, FILE_OPENED, ...
+} IO_STATUS_BLOCK;
+
+#define FILE_READ_DATA            0x0001u
+#define FILE_LIST_DIRECTORY       0x0001u
+#define FILE_WRITE_DATA           0x0002u
+#define FILE_APPEND_DATA          0x0004u
+#define FILE_READ_EA              0x0008u
+#define FILE_WRITE_EA             0x0010u
+#define FILE_EXECUTE              0x0020u
+#define FILE_TRAVERSE             0x0020u
+#define FILE_READ_ATTRIBUTES      0x0080u
+#define FILE_WRITE_ATTRIBUTES     0x0100u
+#define FILE_ALL_ACCESS           (STANDARD_RIGHTS_REQUIRED | SYNCHRONIZE | 0x1FFu)
+#define FILE_GENERIC_READ         (STANDARD_RIGHTS_READ | FILE_READ_DATA | FILE_READ_ATTRIBUTES | FILE_READ_EA | SYNCHRONIZE)
+#define FILE_GENERIC_WRITE        (STANDARD_RIGHTS_WRITE | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA | \
+                                   FILE_APPEND_DATA | SYNCHRONIZE)
+#define FILE_GENERIC_EXECUTE      (STANDARD_RIGHTS_EXECUTE | FILE_READ_ATTRIBUTES | FILE_EXECUTE | SYNCHRONIZE)
+
+#define FILE_SHARE_READ           0x1u
+#define FILE_SHARE_WRITE          0x2u
+#define FILE_SHARE_DELETE         0x4u
+
+// CreateDisposition
+#define FILE_SUPERSEDE            0u
+#define FILE_OPEN                 1u
+#define FILE_CREATE               2u
+#define FILE_OPEN_IF              3u
+#define FILE_OVERWRITE            4u
+#define FILE_OVERWRITE_IF         5u
+
+// CreateOptions
+#define FILE_DIRECTORY_FILE           0x00000001u
+#define FILE_WRITE_THROUGH            0x00000002u
+#define FILE_SEQUENTIAL_ONLY          0x00000004u
+#define FILE_SYNCHRONOUS_IO_ALERT     0x00000010u
+#define FILE_SYNCHRONOUS_IO_NONALERT  0x00000020u
+#define FILE_NON_DIRECTORY_FILE       0x00000040u
+#define FILE_RANDOM_ACCESS            0x00000800u
+#define FILE_DELETE_ON_CLOSE          0x00001000u
+
+// IO_STATUS_BLOCK.Information of NtCreateFile
+#define FILE_SUPERSEDED           0u
+#define FILE_OPENED               1u
+#define FILE_CREATED              2u
+#define FILE_OVERWRITTEN          3u
+#define FILE_EXISTS               4u
+#define FILE_DOES_NOT_EXIST       5u
+
+// ByteOffset of NtReadFile/NtWriteFile: use the current file position.
+#define FILE_USE_FILE_POINTER_POSITION_LOW  0xFFFFFFFEu
+#define FILE_USE_FILE_POINTER_POSITION_HIGH (-1)
+
+// File attributes (FAT/NTFS values).
+#define FILE_ATTRIBUTE_READONLY  0x01u
+#define FILE_ATTRIBUTE_HIDDEN    0x02u
+#define FILE_ATTRIBUTE_SYSTEM    0x04u
+#define FILE_ATTRIBUTE_DIRECTORY 0x10u
+#define FILE_ATTRIBUTE_ARCHIVE   0x20u
+#define FILE_ATTRIBUTE_NORMAL    0x80u
+
+// File information classes.
+#define FileBasicInformation      4
+#define FileStandardInformation   5
+#define FilePositionInformation   14
+
+typedef struct {
+    LARGE_INTEGER CreationTime;
+    LARGE_INTEGER LastAccessTime;
+    LARGE_INTEGER LastWriteTime;
+    LARGE_INTEGER ChangeTime;
+    ULONG FileAttributes;
+    ULONG Pad0;
+} FILE_BASIC_INFORMATION;
+
+typedef struct {
+    int64_t AllocationSize;
+    int64_t EndOfFile;
+    ULONG NumberOfLinks;
+    BOOLEAN DeletePending;
+    BOOLEAN Directory;
+} FILE_STANDARD_INFORMATION;
+
+typedef struct {
+    LARGE_INTEGER CurrentByteOffset;
+} FILE_POSITION_INFORMATION;
+
+_Static_assert(sizeof(IO_STATUS_BLOCK) == 16, "x64 IO_STATUS_BLOCK layout");
+_Static_assert(sizeof(FILE_BASIC_INFORMATION) == 40, "x64 FILE_BASIC_INFORMATION layout");
+_Static_assert(sizeof(FILE_STANDARD_INFORMATION) == 24, "x64 FILE_STANDARD_INFORMATION layout");
 _Static_assert(sizeof(MEMORY_BASIC_INFORMATION) == 48, "x64 MEMORY_BASIC_INFORMATION layout");
 _Static_assert(sizeof(SECTION_BASIC_INFORMATION) == 24, "x64 SECTION_BASIC_INFORMATION layout");
 _Static_assert(sizeof(VM_COUNTERS_EX) == 96, "x64 VM_COUNTERS_EX layout");

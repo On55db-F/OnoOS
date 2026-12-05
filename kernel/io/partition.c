@@ -45,6 +45,26 @@ static NTSTATUS PartRead(DEVICE_OBJECT *Device, IRP *Irp)
     return NT_SUCCESS(Status) ? Irp->IoStatus.Status : Status;
 }
 
+static NTSTATUS PartWrite(DEVICE_OBJECT *Device, IRP *Irp)
+{
+    PARTITION_EXTENSION *Ext = Device->DeviceExtension;
+    IO_STACK_LOCATION *Sp = IoGetCurrentIrpStackLocation(Irp);
+    uint64_t Off = Sp->Parameters.Write.ByteOffset;
+    uint32_t Len = Sp->Parameters.Write.Length;
+
+    // Never past the end of the partition (a write would hit the next one).
+    if (Off >= Ext->Length || Len > Ext->Length - Off) {
+        Irp->IoStatus.Status = STATUS_END_OF_FILE;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_END_OF_FILE;
+    }
+    IoCopyCurrentIrpStackLocationToNext(Irp);
+    IoGetNextIrpStackLocation(Irp)->Parameters.Write.ByteOffset = Off + Ext->Start;
+    NTSTATUS Status = IoCallDriver(Ext->Disk, Irp);
+    return NT_SUCCESS(Status) ? Irp->IoStatus.Status : Status;
+}
+
 static NTSTATUS PartDeviceControl(DEVICE_OBJECT *Device, IRP *Irp)
 {
     PARTITION_EXTENSION *Ext = Device->DeviceExtension;
@@ -73,6 +93,7 @@ static NTSTATUS PartDeviceControl(DEVICE_OBJECT *Device, IRP *Irp)
 static NTSTATUS PartMgrEntry(DRIVER_OBJECT *Driver)
 {
     Driver->MajorFunction[IRP_MJ_READ] = PartRead;
+    Driver->MajorFunction[IRP_MJ_WRITE] = PartWrite;
     Driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = PartDeviceControl;
     return STATUS_SUCCESS;
 }
