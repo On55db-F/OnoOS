@@ -89,7 +89,15 @@ Objects keep a **self-relative descriptor with a reference count**, in `OBJECT_H
 
 **Object ACEs** (`ACCESS_ALLOWED_OBJECT_ACE`, `ACCESS_DENIED_OBJECT_ACE`, `SYSTEM_AUDIT_OBJECT_ACE`, in `ACL_REVISION_DS` ACLs) are kept, copied and inherited with their object type GUID. The kernel assigns security without an object type, so an inheritable object ACE that names an *inherited object type* never applies to the new object itself; a container passes it on, inherit-only.
 
-Not implemented yet: merging inherited ACEs into an explicit DACL (auto-inheritance).
+### Auto-inheritance
+
+Documented model (Microsoft Learn "Automatic Propagation of Inheritable ACEs", [MS-DTYP] 2.5.3.4). ACEs a child got from its parent carry `INHERITED_ACE`; a child whose DACL (SACL) takes part in auto-inheritance is marked `SE_DACL_AUTO_INHERITED` (`SE_SACL_AUTO_INHERITED`).
+
+- **At creation**: an inherited DACL is marked auto-inherited. An explicit DACL whose descriptor has `SE_DACL_AUTO_INHERIT_REQ` (and not `SE_DACL_PROTECTED`) keeps the creator's own ACEs first, then gets what the parent passes on, and is marked auto-inherited. Any other explicit DACL stays as given and does not take part. An unprotected SACL always takes part.
+- **Setting a descriptor** (`NtSetSecurityObject` → `ObSetSecurityObjectEx`): after `SeSetSecurityDescriptorInfo`, a named object's inherited ACEs are recomputed from its directory (`SeComputeInheritedSecurity`). For the DACL this happens when the old DACL was auto-inherited or the caller passes `SE_DACL_AUTO_INHERIT_REQ` / `SE_DACL_AUTO_INHERITED`: ACEs the caller passes back marked `INHERITED_ACE` are dropped and replaced by what the parent passes on now, so they cannot outlive the parent's DACL. `PROTECTED_DACL_SECURITY_INFORMATION` stops inheritance (the object keeps only its own ACEs).
+- **Propagation**: when a directory's descriptor changes, the change goes down the tree breadth first. Each child that takes part gets its own ACEs (no `INHERITED_ACE`) followed by what its parent passes on now; protected DACLs and SACLs are never touched; a child whose descriptor does not change is not descended into. Children are snapshotted (referenced) under the namespace lock, the descriptor work is done outside it.
+- **Serialisation**: one kernel mutex (`ObpSecurityChangeMutex`) covers every descriptor change through `ObSetSecurityObjectEx` and the insertion of a new named object, so an object created during a propagation cannot keep what the parent used to pass on. If memory runs out during a propagation, what was already updated stays updated and the call fails.
+- Fuzzing: `fuzz_security` checks that the recomputed descriptor is well formed and that recomputing it again changes nothing.
 
 ## The access check
 
@@ -160,4 +168,4 @@ Kernel-mode images (the kernel and every driver) must be signed; see
 
 ## Not done yet
 
-A credential store and a real verifier for the LSA (with the crypto work), calling the LSA from other processes (LPC/ALPC), UAC consent prompts on top of linked tokens, dynamic context tracking for impersonation (copies are always static), auto-inheritance when a parent's DACL changes, auditing (deliberately absent).
+A credential store and a real verifier for the LSA (with the crypto work), calling the LSA from other processes (LPC/ALPC), UAC consent prompts on top of linked tokens, dynamic context tracking for impersonation (copies are always static), auditing (deliberately absent).

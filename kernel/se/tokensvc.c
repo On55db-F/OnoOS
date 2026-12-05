@@ -1355,14 +1355,9 @@ NTSTATUS NtSetSecurityObject(HANDLE Handle, SECURITY_INFORMATION Information, PS
     void *Object;
     Status = ObReferenceObjectByHandle(Handle, Access, NULL, UserMode, &Object, NULL);
     if (NT_SUCCESS(Status)) {
-        PSECURITY_DESCRIPTOR Current = ObGetObjectSecurity(Object), New;
         TOKEN *Subject = SeReferenceEffectiveToken();
-        Status = SeSetSecurityDescriptorInfo(Current, Information, Modification, Subject,
-                                             &ObGetObjectType(Object)->TypeInfo.GenericMapping, UserMode, &New);
+        Status = ObSetSecurityObjectEx(Object, Information, Modification, Subject, UserMode);
         ObDereferenceObject(Subject);
-        SeReleaseSecurityDescriptor(Current);
-        if (NT_SUCCESS(Status))
-            ObSetObjectSecurity(Object, New);
         ObDereferenceObject(Object);
     }
     SeReleaseSecurityDescriptor(Modification);

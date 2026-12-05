@@ -1035,6 +1035,163 @@ static void TestConditionalAces(TOKEN *User)
     ObDereferenceObject(Claimed);
 }
 
+// --- Auto-inheritance -------------------------------------------------------------
+
+// A named object under Parent (a directory body or NULL), referenced; its
+// handle is closed by the caller. Explicit may be NULL.
+static void *NamedObject(const WCHAR *Path, OBJECT_TYPE *Type, uint32_t Size, SECURITY_DESCRIPTOR *Explicit,
+                         HANDLE *Handle)
+{
+    UNICODE_STRING Name;
+    RtlInitUnicodeString(&Name, Path);
+    OBJECT_ATTRIBUTES Oa;
+    InitializeObjectAttributes(&Oa, &Name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, Explicit);
+    void *Object;
+    *Handle = NULL;
+    if (!NT_SUCCESS(ObCreateObject(KernelMode, Type, &Oa, Size, &Object)))
+        return NULL;
+    if (Type == ExEventObjectType)
+        KeInitializeEvent(Object, NotificationEvent, false);
+    if (!NT_SUCCESS(ObInsertObject(Object, 0, KernelMode, Handle)))
+        return NULL;
+    ObReferenceObjectByHandle(*Handle, 0, NULL, KernelMode, &Object, NULL);
+    return Object;
+}
+
+// True if the object's DACL has an ACE for Sid (with INHERITED_ACE when
+// Inherited, without it otherwise).
+static bool HasAce(void *Object, PSID Sid, bool Inherited)
+{
+    PSECURITY_DESCRIPTOR Sd = ObGetObjectSecurity(Object);
+    BOOLEAN Present = false, Defaulted;
+    ACL *Dacl = NULL;
+    bool Found = false;
+    if (Sd)
+        RtlGetDaclSecurityDescriptor(Sd, &Present, &Dacl, &Defaulted);
+    for (uint32_t i = 0; Present && Dacl && i < Dacl->AceCount; i++) {
+        ACE_HEADER *H;
+        RtlGetAce(Dacl, i, (void **)&H);
+        if (H->AceType == ACCESS_ALLOWED_ACE_TYPE && RtlEqualSid(RtlAceSid(H), Sid) &&
+            !!(H->AceFlags & INHERITED_ACE) == Inherited)
+            Found = true;
+    }
+    SeReleaseSecurityDescriptor(Sd);
+    return Found;
+}
+
+static bool CanModify(void *Event, TOKEN *User)
+{
+    ACCESS_MASK G;
+    return ObCheckObjectAccess(Event, EVENT_MODIFY_STATE, UserMode, User, &G) == STATUS_SUCCESS;
+}
+
+static void TestAutoInheritance(TOKEN *User)
+{
+    PSID UserSid = &TestUser;
+    // \BaseNamedObjects\OnoInheritTest: everyone may read, and passes that
+    // on to objects and subdirectories.
+    uint8_t B1[96];
+    ACL *Dacl = NewAcl(B1, sizeof(B1));
+    RtlAddAccessAllowedAceEx(Dacl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, GENERIC_READ,
+                             SeWorldSid);
+    RtlAddAccessAllowedAceEx(Dacl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, GENERIC_ALL,
+                             SeLocalSystemSid);
+    SECURITY_DESCRIPTOR DirSd;
+    RtlCreateSecurityDescriptor(&DirSd, SECURITY_DESCRIPTOR_REVISION);
+    RtlSetDaclSecurityDescriptor(&DirSd, true, Dacl, false);
+    HANDLE Hd, Hs, H1, H2, H3, H4, H5 = NULL;
+    void *Dir = NamedObject(u"\\BaseNamedObjects\\OnoInheritTest", ObpDirectoryObjectType, sizeof(OBJECT_DIRECTORY),
+                            &DirSd, &Hd);
+    Check(Dir != NULL, "se: create a directory for the auto-inheritance test");
+    if (!Dir)
+        return;
+    void *Sub = NamedObject(u"\\BaseNamedObjects\\OnoInheritTest\\Sub", ObpDirectoryObjectType,
+                            sizeof(OBJECT_DIRECTORY), NULL, &Hs);
+    void *E1 = NamedObject(u"\\BaseNamedObjects\\OnoInheritTest\\E1", ExEventObjectType, sizeof(KEVENT), NULL, &H1);
+    void *E2 = NamedObject(u"\\BaseNamedObjects\\OnoInheritTest\\Sub\\E2", ExEventObjectType, sizeof(KEVENT), NULL,
+                           &H2);
+    // E3: protected DACL. E4: its own ACE plus inheritance (AUTO_INHERIT_REQ).
+    uint8_t B2[64], B3[64];
+    ACL *Own3 = NewAcl(B2, sizeof(B2)), *Own4 = NewAcl(B3, sizeof(B3));
+    RtlAddAccessAllowedAce(Own3, ACL_REVISION, SYNCHRONIZE, SeWorldSid);
+    RtlAddAccessAllowedAce(Own4, ACL_REVISION, SYNCHRONIZE, SeAliasAdminsSid);
+    SECURITY_DESCRIPTOR Sd3, Sd4;
+    RtlCreateSecurityDescriptor(&Sd3, SECURITY_DESCRIPTOR_REVISION);
+    RtlSetDaclSecurityDescriptor(&Sd3, true, Own3, false);
+    Sd3.Control |= SE_DACL_PROTECTED;
+    RtlCreateSecurityDescriptor(&Sd4, SECURITY_DESCRIPTOR_REVISION);
+    RtlSetDaclSecurityDescriptor(&Sd4, true, Own4, false);
+    Sd4.Control |= SE_DACL_AUTO_INHERIT_REQ;
+    void *E3 = NamedObject(u"\\BaseNamedObjects\\OnoInheritTest\\E3", ExEventObjectType, sizeof(KEVENT), &Sd3, &H3);
+    void *E4 = NamedObject(u"\\BaseNamedObjects\\OnoInheritTest\\E4", ExEventObjectType, sizeof(KEVENT), &Sd4, &H4);
+    bool Made = Sub && E1 && E2 && E3 && E4;
+    Check(Made, "se: create the auto-inheritance test tree");
+    if (!Made)
+        goto Close;
+    Check(HasAce(E1, SeWorldSid, true) && HasAce(E2, SeWorldSid, true) && HasAce(E4, SeWorldSid, true) &&
+              HasAce(E4, SeAliasAdminsSid, false) && !HasAce(E3, SeWorldSid, true) && !CanModify(E1, User),
+          "se: children inherit, AUTO_INHERIT_REQ merges own and inherited ACEs");
+
+    // The directory now gives the test user everything instead.
+    uint8_t B4[96];
+    ACL *NewDacl = NewAcl(B4, sizeof(B4));
+    RtlAddAccessAllowedAceEx(NewDacl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, GENERIC_ALL, UserSid);
+    RtlAddAccessAllowedAceEx(NewDacl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, GENERIC_ALL,
+                             SeLocalSystemSid);
+    PSECURITY_DESCRIPTOR Mod = MakeSd(SeAliasAdminsSid, NewDacl, NULL);
+    NTSTATUS S = ObSetSecurityObjectEx(Dir, DACL_SECURITY_INFORMATION, Mod, SeSystemToken, KernelMode);
+    SeReleaseSecurityDescriptor(Mod);
+    Check(NT_SUCCESS(S), "se: change the directory's DACL");
+    Check(CanModify(E1, User) && !HasAce(E1, SeWorldSid, true), "se: a parent's DACL change reaches its children");
+    Check(CanModify(E2, User) && HasAce(Sub, UserSid, true) && !HasAce(E2, SeWorldSid, true),
+          "se: ... and the children of its subdirectories");
+    Check(!CanModify(E3, User) && HasAce(E3, SeWorldSid, false), "se: a protected DACL is left alone");
+    Check(CanModify(E4, User) && HasAce(E4, SeAliasAdminsSid, false) && !HasAce(E4, SeWorldSid, true),
+          "se: own ACEs are kept, inherited ones replaced");
+    void *E5 = NamedObject(u"\\BaseNamedObjects\\OnoInheritTest\\Sub\\E5", ExEventObjectType, sizeof(KEVENT), NULL,
+                           &H5);
+    Check(E5 && CanModify(E5, User), "se: a new child inherits the new DACL");
+    if (E5)
+        ObDereferenceObject(E5);
+
+    // Setting a child's DACL re-merges it with the parent: an ACE passed
+    // back marked inherited cannot outlive the parent's DACL.
+    uint8_t B5[96];
+    ACL *Stale = NewAcl(B5, sizeof(B5));
+    RtlAddAccessAllowedAce(Stale, ACL_REVISION, SYNCHRONIZE, SeAliasAdminsSid);
+    RtlAddAccessAllowedAceEx(Stale, ACL_REVISION, INHERITED_ACE, EVENT_ALL_ACCESS, SeWorldSid);
+    Mod = MakeSd(SeAliasAdminsSid, Stale, NULL);
+    S = ObSetSecurityObjectEx(E1, DACL_SECURITY_INFORMATION, Mod, SeSystemToken, KernelMode);
+    SeReleaseSecurityDescriptor(Mod);
+    Check(NT_SUCCESS(S) && !HasAce(E1, SeWorldSid, true) && HasAce(E1, SeAliasAdminsSid, false) &&
+              HasAce(E1, UserSid, true),
+          "se: setting an auto-inherited DACL re-merges it with the parent");
+
+    // Protecting a subdirectory stops what comes from above.
+    uint8_t B6[64];
+    ACL *Own = NewAcl(B6, sizeof(B6));
+    RtlAddAccessAllowedAceEx(Own, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, GENERIC_ALL,
+                             SeLocalSystemSid);
+    Mod = MakeSd(SeAliasAdminsSid, Own, NULL);
+    S = ObSetSecurityObjectEx(Sub, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, Mod,
+                              SeSystemToken, KernelMode);
+    SeReleaseSecurityDescriptor(Mod);
+    Check(NT_SUCCESS(S) && !CanModify(E2, User) && !HasAce(Sub, UserSid, true),
+          "se: a protected subdirectory passes on only its own ACEs");
+
+Close:
+    if (H5)
+        ObCloseHandle(H5, KernelMode);
+    void *Objects[] = { E4, E3, E2, E1, Sub, Dir };
+    HANDLE Handles[] = { H4, H3, H2, H1, Hs, Hd };
+    for (unsigned i = 0; i < 6; i++) {
+        if (Objects[i])
+            ObDereferenceObject(Objects[i]);
+        if (Handles[i])
+            ObCloseHandle(Handles[i], KernelMode);
+    }
+}
+
 void SeRunSelfTests(void)
 {
     if (!NT_SUCCESS(SeCreateLogonSession(&TestLogon))) {
@@ -1056,6 +1213,7 @@ void SeRunSelfTests(void)
     TestNoClimb(User);
     TestAppContainer(User);
     TestConditionalAces(User);
+    TestAutoInheritance(User);
     ObDereferenceObject(Low);
     ObDereferenceObject(User);
     SeDeleteLogonSession(TestLogon);

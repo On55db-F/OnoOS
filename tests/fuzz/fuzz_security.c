@@ -355,6 +355,16 @@ int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size)
                 CheckAccess(S, Token, Desired, Previous, Mode);
                 SeReleaseSecurityDescriptor(S);
             }
+            // Auto-inheritance: the parent Sd2 changed. The result is
+            // well formed and recomputing it again changes nothing.
+            PSECURITY_DESCRIPTOR A = NULL, B = NULL;
+            if (NT_SUCCESS(SeComputeInheritedSecurity(Sd2, New, Container, Info & 1, &Mapping, &A)) && A) {
+                CheckBuilt(A);
+                if (NT_SUCCESS(SeComputeInheritedSecurity(Sd2, A, Container, Info & 1, &Mapping, &B)) && B)
+                    CHECK(SeSameSecurityDescriptor(A, B));
+                SeReleaseSecurityDescriptor(B);
+                SeReleaseSecurityDescriptor(A);
+            }
         }
         SeReleaseSecurityDescriptor(New);
     }

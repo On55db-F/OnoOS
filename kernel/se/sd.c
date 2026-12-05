@@ -477,6 +477,20 @@ static void CopyAces(ACE_LIST *L, ACL *Acl, int Which, uint8_t Type)
     }
 }
 
+// Copies the ACEs of Acl that were not inherited (no INHERITED_ACE).
+static void CopyExplicitAces(ACE_LIST *L, ACL *Acl)
+{
+    if (!Acl)
+        return;
+    uint32_t Off = sizeof(ACL);
+    for (uint16_t i = 0; i < Acl->AceCount; i++, Off += ACE_AT(Acl, Off)->AceSize) {
+        ACE_HEADER *H = ACE_AT(Acl, Off);
+        if (!CommonLayout(H->AceType) || (H->AceFlags & INHERITED_ACE))
+            continue;
+        ListAppendLike(L, H->AceType, H->AceFlags, ((ACCESS_ALLOWED_ACE *)H)->Mask, RtlAceSid(H), H, false);
+    }
+}
+
 // Integrity RID of the first label ACE that applies to the object itself.
 static bool FindLabel(ACL *Sacl, uint32_t *Rid, ACCESS_MASK *Policy)
 {
@@ -619,7 +633,20 @@ NTSTATUS SeAssignSecurity(PSECURITY_DESCRIPTOR ParentDescriptor, PSECURITY_DESCR
 
     // DACL: explicit (not defaulted), else inherited, else explicit
     // defaulted, else the token's default DACL, else none.
-    if (Explicit.DaclPresent && !(Explicit.Control & SE_DACL_DEFAULTED)) {
+    if (Explicit.DaclPresent && !(Explicit.Control & SE_DACL_DEFAULTED) && Explicit.Dacl &&
+        (Explicit.Control & SE_DACL_AUTO_INHERIT_REQ) && !(Explicit.Control & SE_DACL_PROTECTED)) {
+        // Auto-inheritance requested: the creator's own ACEs, then what the
+        // parent passes on (marked inherited, so a later change of the
+        // parent can replace them).
+        CopyExplicitAces(&DaclList, Explicit.Dacl);
+        if (Parent.DaclPresent)
+            Inherit(&DaclList, Parent.Dacl, IsContainer, New.Owner, New.Group, GenericMapping);
+        if (!NT_SUCCESS(Status = ListToAcl(&DaclList, &BuiltDacl)))
+            goto Out;
+        New.DaclPresent = true;
+        New.Dacl = BuiltDacl;
+        New.Control |= SE_DACL_AUTO_INHERITED;
+    } else if (Explicit.DaclPresent && !(Explicit.Control & SE_DACL_DEFAULTED)) {
         New.DaclPresent = true;
         New.Dacl = Explicit.Dacl;
         New.Control |= Explicit.Control & SE_DACL_PROTECTED;
@@ -647,6 +674,9 @@ NTSTATUS SeAssignSecurity(PSECURITY_DESCRIPTOR ParentDescriptor, PSECURITY_DESCR
     }
     if (Parent.SaclPresent && !(Explicit.Control & SE_SACL_PROTECTED))
         Inherit(&SaclList, Parent.Sacl, IsContainer, New.Owner, New.Group, GenericMapping);
+    New.Control |= Explicit.Control & SE_SACL_PROTECTED;
+    if (!(Explicit.Control & SE_SACL_PROTECTED))
+        New.Control |= SE_SACL_AUTO_INHERITED;
     uint32_t Rid;
     bool Labelled = false;
     if (SaclList.Count) {
@@ -670,7 +700,8 @@ NTSTATUS SeAssignSecurity(PSECURITY_DESCRIPTOR ParentDescriptor, PSECURITY_DESCR
         New.Sacl = Explicit.Sacl;
     }
 
-    Status = BuildFromParts(&New, SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED, NewDescriptor);
+    Status = BuildFromParts(&New, SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED | SE_SACL_PROTECTED | SE_SACL_AUTO_INHERITED,
+                            NewDescriptor);
 Out:
     ListFree(&DaclList);
     ListFree(&SaclList);
@@ -848,4 +879,77 @@ Out:
     if (HaveDefaults && D.DefaultDacl)
         ExFreePoolWithTag(D.DefaultDacl, SDTMP_TAG);
     return Status;
+}
+
+// --- Auto-inheritance --------------------------------------------------------------
+
+NTSTATUS SeComputeInheritedSecurity(PSECURITY_DESCRIPTOR ParentDescriptor, PSECURITY_DESCRIPTOR ChildDescriptor,
+                                    bool IsContainer, bool Force, const GENERIC_MAPPING *GenericMapping,
+                                    PSECURITY_DESCRIPTOR *NewDescriptor)
+{
+    *NewDescriptor = NULL;
+    if (!ChildDescriptor)
+        return STATUS_SUCCESS;
+    SD_PARTS Parent, Child;
+    GetParts(ParentDescriptor, &Parent);
+    GetParts(ChildDescriptor, &Child);
+    ACE_LIST DaclList = { 0 }, SaclList = { 0 };
+    ACL *BuiltDacl = NULL, *BuiltSacl = NULL;
+    NTSTATUS Status = STATUS_SUCCESS;
+    bool Changed = false;
+
+    // DACL: a present, non-NULL, unprotected DACL that takes part in
+    // auto-inheritance (or Force) gets its inherited ACEs recomputed.
+    if (Child.DaclPresent && Child.Dacl && !(Child.Control & SE_DACL_PROTECTED) &&
+        ((Child.Control & SE_DACL_AUTO_INHERITED) || Force)) {
+        CopyExplicitAces(&DaclList, Child.Dacl);
+        if (Parent.DaclPresent)
+            Inherit(&DaclList, Parent.Dacl, IsContainer, Child.Owner, Child.Group, GenericMapping);
+        if (!NT_SUCCESS(Status = ListToAcl(&DaclList, &BuiltDacl)))
+            goto Out;
+        Child.Dacl = BuiltDacl;
+        Child.Control |= SE_DACL_AUTO_INHERITED;
+        Changed = true;
+    }
+    // SACL: the same, with labels and resource attributes.
+    if (!(Child.Control & SE_SACL_PROTECTED) && (Child.Control & SE_SACL_AUTO_INHERITED)) {
+        CopyExplicitAces(&SaclList, Child.Sacl);
+        if (Parent.SaclPresent)
+            Inherit(&SaclList, Parent.Sacl, IsContainer, Child.Owner, Child.Group, GenericMapping);
+        if (SaclList.Count || Child.SaclPresent) {
+            if (!NT_SUCCESS(Status = ListToAcl(&SaclList, &BuiltSacl)))
+                goto Out;
+            Child.SaclPresent = true;
+            Child.Sacl = BuiltSacl;
+            Child.Control |= SE_SACL_AUTO_INHERITED;
+            Changed = true;
+        }
+    }
+    if (!Changed) {
+        SeReferenceSecurityDescriptor(ChildDescriptor);
+        *NewDescriptor = ChildDescriptor;
+        goto Out;
+    }
+    Status = BuildFromParts(&Child, SE_OWNER_DEFAULTED | SE_GROUP_DEFAULTED | SE_DACL_DEFAULTED | SE_SACL_DEFAULTED |
+                                        SE_DACL_PROTECTED | SE_SACL_PROTECTED | SE_DACL_AUTO_INHERITED |
+                                        SE_SACL_AUTO_INHERITED,
+                            NewDescriptor);
+Out:
+    ListFree(&DaclList);
+    ListFree(&SaclList);
+    if (BuiltDacl)
+        ExFreePoolWithTag(BuiltDacl, SDTMP_TAG);
+    if (BuiltSacl)
+        ExFreePoolWithTag(BuiltSacl, SDTMP_TAG);
+    return Status;
+}
+
+bool SeSameSecurityDescriptor(PSECURITY_DESCRIPTOR A, PSECURITY_DESCRIPTOR B)
+{
+    if (A == B)
+        return true;
+    if (!A || !B)
+        return false;
+    ULONG La = RtlLengthSecurityDescriptor(A), Lb = RtlLengthSecurityDescriptor(B);
+    return La == Lb && memcmp(A, B, La) == 0;
 }

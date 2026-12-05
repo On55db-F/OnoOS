@@ -39,6 +39,9 @@ NTSTATUS ObpCaptureCreationSecurity(void *Object, void *Explicit);
 void ObpDeleteObjectSecurity(OBJECT_HEADER *H);
 bool ObpNeedsSecurity(void *Object);
 NTSTATUS ObpAssignSecurity(void *Object, void *Parent, void *Explicit, struct TOKEN *Token, KPROCESSOR_MODE Mode);
+void ObpLockSecurityChanges(void);
+void ObpUnlockSecurityChanges(void);
+void ObpInitializeSecurityChanges(void);
 NTSTATUS ObCheckObjectAccess(void *Object, ACCESS_MASK DesiredAccess, KPROCESSOR_MODE Mode, struct TOKEN *Token,
                              ACCESS_MASK *GrantedAccess);
 
@@ -567,6 +570,7 @@ static NTSTATUS InsertName(void *Object, KPROCESSOR_MODE Mode, void **Existing)
     OB_PATH Path = { 0 };
     UNICODE_STRING Leaf;
     void *Parent = NULL;
+    bool Locked = false;
     NTSTATUS Status = Lookup(Root, &H->Name, H->Attributes, NULL, 0, KernelMode, NULL, true, &Leaf, &Path,
                              Mode == UserMode ? SbNamedObjectsRedirect() : NULL, &Parent);
     if (!NT_SUCCESS(Status))
@@ -589,6 +593,10 @@ static NTSTATUS InsertName(void *Object, KPROCESSOR_MODE Mode, void **Existing)
             goto Out;
         }
     }
+    // Held until the object is in the directory, so a change of the
+    // directory's security that propagates meanwhile cannot miss it.
+    ObpLockSecurityChanges();
+    Locked = true;
     Status = ObpAssignSecurity(Object, Parent, NULL, NULL, Mode);
     if (!NT_SUCCESS(Status)) {
         ObDereferenceObject(Parent);
@@ -634,6 +642,8 @@ static NTSTATUS InsertName(void *Object, KPROCESSOR_MODE Mode, void **Existing)
     KeReleaseSpinLock(&ObpNamespaceLock, Old);
     Status = STATUS_SUCCESS;
 Out:
+    if (Locked)
+        ObpUnlockSecurityChanges();
     if (Path.Buffer)
         ExFreePoolWithTag(Path.Buffer, OB_NAME_TAG);
     return Status;
@@ -758,6 +768,7 @@ NTSTATUS ObCreateSymbolicLink(const WCHAR *Path, const WCHAR *Target)
 void ObInitSystem(void)
 {
     ExInitializeWorkItem(&ObpDeferredItem, DeferredDeleteWorker, NULL);
+    ObpInitializeSecurityChanges();
 
     OBJECT_TYPE_INITIALIZER Init = { 0 };
     Init.WaitObjectOffset = -1;

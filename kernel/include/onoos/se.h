@@ -298,6 +298,19 @@ NTSTATUS SeSetSecurityDescriptorInfo(PSECURITY_DESCRIPTOR ObjectDescriptor, SECU
                                      PSECURITY_DESCRIPTOR ModificationDescriptor, TOKEN *Token,
                                      const GENERIC_MAPPING *GenericMapping, KPROCESSOR_MODE Mode,
                                      PSECURITY_DESCRIPTOR *Result);
+// Auto-inheritance: a new descriptor for a child whose parent's descriptor
+// is (now) ParentDescriptor. The child's own ACEs (not INHERITED_ACE) are
+// kept, first; its inherited ones are replaced by what the parent passes on
+// now. Only DACLs / SACLs that take part in auto-inheritance
+// (SE_DACL_AUTO_INHERITED / SE_SACL_AUTO_INHERITED) are recomputed, or with
+// Force every unprotected DACL; protected ones never change. A child with
+// nothing to recompute gets its own descriptor back, referenced.
+NTSTATUS SeComputeInheritedSecurity(PSECURITY_DESCRIPTOR ParentDescriptor, PSECURITY_DESCRIPTOR ChildDescriptor,
+                                    bool IsContainer, bool Force, const GENERIC_MAPPING *GenericMapping,
+                                    PSECURITY_DESCRIPTOR *NewDescriptor);
+// Same bytes (two counted descriptors, or NULL).
+bool SeSameSecurityDescriptor(PSECURITY_DESCRIPTOR A, PSECURITY_DESCRIPTOR B);
+
 // Rights needed to query or change the given parts of a descriptor.
 ACCESS_MASK SeQuerySecurityAccessMask(SECURITY_INFORMATION Information);
 ACCESS_MASK SeSetSecurityAccessMask(SECURITY_INFORMATION Information);
@@ -346,6 +359,11 @@ NTSTATUS SeAccessCheckByType(PSECURITY_DESCRIPTOR SecurityDescriptor, PSID Princ
 PSECURITY_DESCRIPTOR ObGetObjectSecurity(void *Object);
 // Replaces the object's descriptor; takes over the caller's reference.
 void ObSetObjectSecurity(void *Object, PSECURITY_DESCRIPTOR NewDescriptor);
+// NtSetSecurityObject's work: applies Modification (SeSetSecurityDescriptorInfo),
+// re-merges the object's inherited ACEs with its directory's descriptor and,
+// for a directory, pushes the change down to every auto-inherited child.
+NTSTATUS ObSetSecurityObjectEx(void *Object, SECURITY_INFORMATION Information, PSECURITY_DESCRIPTOR Modification,
+                               TOKEN *Subject, KPROCESSOR_MODE Mode);
 // Gives Object its final descriptor (explicit one from creation, else
 // inherited/default) as created by Token's owner. Done by ObInsertObject;
 // call it for objects that are never inserted (processes, threads, tokens).
