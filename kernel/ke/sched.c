@@ -342,6 +342,13 @@ static void KiSwitchTo(KTHREAD *Old, KTHREAD *New)
     if (New->KernelApcPending)
         HalApicSelfIpi(KI_APC_VECTOR);
 
+    // CR0.WP and the CR4 protections must still be on: a write that bypassed
+    // KeWriteCr0/KeWriteCr4 (an exploit's gadget) is caught here, at the next
+    // switch on this processor. Two register reads per switch.
+    uint64_t Cr4 = KeReadCr4(), Cr0 = KeReadCr0();
+    if ((Cr4 & KiCr4Pinned) != KiCr4Pinned || (Cr0 & KiCr0Pinned) != KiCr0Pinned)
+        KeBugCheck(KE_STOP_SECURITY_CHECK_FAILURE, KE_SECURITY_CHECK_CR4, Cr4, Cr0, KiCr4Pinned);
+
     KiSwapContext(Old, New);
     KiAfterSwitch();
 }
