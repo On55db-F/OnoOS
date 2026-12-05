@@ -94,6 +94,10 @@ static SECURITY_IMPERSONATION_LEVEL AllowedLevel(TOKEN *Token, KPROCESSOR_MODE M
         Ok = false;
     if (Ok && SeTokenIsRestricted(Caller) && !SeTokenIsRestricted(Token))
         Ok = false;
+    // An AppContainer never acts outside its own container.
+    if (Ok && Caller->AppContainerSid &&
+        (!Token->AppContainerSid || !RtlEqualSid(Caller->AppContainerSid, Token->AppContainerSid)))
+        Ok = false;
     ObDereferenceObject(Caller);
     return Ok ? Level : SecurityIdentification;
 }

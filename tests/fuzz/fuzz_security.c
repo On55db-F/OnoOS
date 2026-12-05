@@ -14,7 +14,10 @@
 //   [9]      token: user SID choice, [10] group count, [11..] group choices
 //            and attributes, then 5 bytes of enabled privileges, the
 //            integrity RID choice and the mandatory policy
-//   then     two length-prefixed descriptor blobs (u16 length each)
+//   then     two length-prefixed descriptor blobs (u16 length each), the
+//            object type tree, the SECURITY_INFORMATION byte, and last one
+//            AppContainer byte (bit0 confine the token, bit1 package, bits
+//            2-3 capability count, bits 4-6 capabilities, bit7 disabled)
 //
 // Besides memory errors (ASan) and undefined behaviour (UBSan), the target
 // checks properties that must hold for every input:
@@ -23,7 +26,8 @@
 //   - kernel mode is always granted what it asks;
 //   - a descriptor that capture accepted is a valid self-relative one, and
 //     capturing it again gives the same bytes;
-//   - everything the kernel builds (assign, query, set) is valid too.
+//   - everything the kernel builds (assign, query, set) is valid too;
+//   - confining the token to an AppContainer never grants more.
 
 #include <onoos/se.h>
 
@@ -108,6 +112,20 @@ static void InitSidPool(void)
         *RtlSubAuthoritySid(SidPool[11 + i], 2) = 2;
         *RtlSubAuthoritySid(SidPool[11 + i], 3) = 3;
         *RtlSubAuthoritySid(SidPool[11 + i], 4) = 1000 + i;
+    }
+}
+
+// Two packages and two capabilities for AppContainer tokens.
+static uint8_t BoxSids[4][SECURITY_MAX_SID_SIZE];
+static SID_AND_ATTRIBUTES BoxCaps[3];
+
+static void InitBoxSids(void)
+{
+    static const SID_IDENTIFIER_AUTHORITY Package = SECURITY_APP_PACKAGE_AUTHORITY;
+    for (int i = 0; i < 4; i++) {
+        RtlInitializeSid(BoxSids[i], &Package, 2);
+        *RtlSubAuthoritySid(BoxSids[i], 0) = i < 2 ? SECURITY_APP_PACKAGE_BASE_RID : SECURITY_CAPABILITY_BASE_RID;
+        *RtlSubAuthoritySid(BoxSids[i], 1) = 100 + i;
     }
 }
 
@@ -262,6 +280,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size)
     if (!Ready) {
         FuzzInitWellKnownSids();
         InitSidPool();
+        InitBoxSids();
         Ready = true;
     }
     READER R = { Data, Size, 0 };
@@ -338,6 +357,33 @@ int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size)
             }
         }
         SeReleaseSecurityDescriptor(New);
+    }
+
+    // 5. AppContainer (read last, so older seeds keep their meaning): the
+    // same token confined to a package never gets more than without it.
+    uint8_t Box = U8(&R);
+    if (Box & 1) {
+        Token->AppContainerSid = BoxSids[(Box >> 1) & 1];
+        Token->CapabilityCount = (Box >> 2) & 3;
+        Token->Capabilities = BoxCaps;
+        for (int i = 0; i < 3; i++) {
+            BoxCaps[i].Sid = BoxSids[2 + ((Box >> (4 + i)) & 1)];
+            BoxCaps[i].Attributes = (Box & 0x80) ? 0 : SE_GROUP_ENABLED;
+        }
+        PSECURITY_DESCRIPTOR Sds[2] = { Sd1, Sd2 };
+        for (int i = 0; i < 2; i++) {
+            ACCESS_MASK InBox = 0, Outside = 0;
+            NTSTATUS S1b, S2b;
+            CheckAccess(Sds[i], Token, Desired, Previous, Mode);
+            bool OkBox = SeAccessCheck(Sds[i], Token, Desired, Previous, &Mapping, Mode, &InBox, &S1b, NULL);
+            Token->AppContainerSid = NULL;
+            bool OkOut = SeAccessCheck(Sds[i], Token, Desired, Previous, &Mapping, Mode, &Outside, &S2b, NULL);
+            Token->AppContainerSid = BoxSids[(Box >> 1) & 1];
+            CHECK(!OkBox || OkOut);
+            CHECK(!(InBox & ~Outside));
+        }
+        Token->AppContainerSid = NULL;
+        Token->CapabilityCount = 0;
     }
 
     SeReleaseSecurityDescriptor(Sd1);

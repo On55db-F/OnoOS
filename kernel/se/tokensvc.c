@@ -453,6 +453,22 @@ static NTSTATUS BuildInformation(TOKEN *T, TOKEN_INFORMATION_CLASS Class, INFO_O
         PutValue(O, &U32, 4);
         return STATUS_SUCCESS;
     case TokenIsAppContainer:
+        U32 = T->AppContainerSid != NULL;
+        PutValue(O, &U32, 4);
+        return STATUS_SUCCESS;
+    case TokenAppContainerNumber:
+        PutValue(O, &T->AppContainerNumber, 4);
+        return STATUS_SUCCESS;
+    case TokenCapabilities:
+        PutSidList(O, T->Capabilities, T->CapabilityCount);
+        return STATUS_SUCCESS;
+    case TokenAppContainerSid: {
+        PSID *E = Reserve(O, sizeof(TOKEN_APPCONTAINER_INFORMATION), 8);
+        void *Sid = T->AppContainerSid ? PutSid(O, T->AppContainerSid) : NULL;
+        if (E)
+            *E = Sid;
+        return STATUS_SUCCESS;
+    }
     case TokenVirtualizationAllowed:
     case TokenVirtualizationEnabled:
     case TokenUIAccess:

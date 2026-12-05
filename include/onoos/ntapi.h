@@ -157,6 +157,22 @@ NTSYSAPI NTSTATUS NtAccessCheckByTypeResultList(PSECURITY_DESCRIPTOR SecurityDes
 NTSYSAPI NTSTATUS NtCreateLogonSession(LUID *LogonId);
 NTSYSAPI NTSTATUS NtDeleteLogonSession(const LUID *LogonId);
 
+// AppContainers: a lowbox copy of ExistingTokenHandle confined to the
+// package PackageSid with the given capability SIDs (HandleCount must be 0
+// for now). See docs/SECURITY.md.
+NTSYSAPI NTSTATUS NtCreateLowBoxToken(HANDLE *TokenHandle, HANDLE ExistingTokenHandle, ACCESS_MASK DesiredAccess,
+                                      const OBJECT_ATTRIBUTES *ObjectAttributes, PSID PackageSid,
+                                      ULONG CapabilityCount, SID_AND_ATTRIBUTES *Capabilities, ULONG HandleCount,
+                                      HANDLE *Handles);
+// The package SID of an AppContainer name (S-1-15-2 + 7 values: the first
+// 28 bytes of SHA-256 over the name, ASCII letters lowered, as UTF-16LE,
+// read as little-endian 32-bit values) and the SID of a named capability
+// (S-1-15-3-1024 + 8 values: SHA-256 over the name, ASCII letters raised,
+// as UTF-16LE). Sid must hold SECURITY_MAX_SID_SIZE bytes. Names: 1 to
+// 256 UTF-16 code units.
+NTSYSAPI NTSTATUS RtlDeriveAppContainerSidFromName(const WCHAR *Name, PSID Sid);
+NTSYSAPI NTSTATUS RtlDeriveCapabilitySidFromName(const WCHAR *Name, PSID Sid);
+
 // Impersonation. NtSetInformationThread supports ThreadImpersonationToken
 // (a token handle, or NULL to stop impersonating).
 NTSYSAPI NTSTATUS NtSetInformationThread(HANDLE ThreadHandle, ULONG ThreadInformationClass,

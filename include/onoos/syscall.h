@@ -83,8 +83,10 @@
     X(0x0038, NtSetInformationFile, 5)          \
     X(0x0039, NtFlushVirtualMemory, 4)         \
     X(0x003A, NtCreateLogonSession, 1)          \
-    X(0x003B, NtDeleteLogonSession, 1)
+    X(0x003B, NtDeleteLogonSession, 1)          \
+    /* 0x50-0x6F: security, ALPC and the LSA (security thread). */ \
+    X(0x0050, NtCreateLowBoxToken, 9)
 
-#define ONOOS_SYSTEM_SERVICE_COUNT 60
+#define ONOOS_SYSTEM_SERVICE_COUNT 0x70
 
 #endif

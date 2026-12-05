@@ -64,12 +64,19 @@ typedef struct TOKEN {
     // points back without one.
     struct TOKEN *LinkedToken;
     bool LinkHeld;                      // LinkedToken is referenced by this token
+    // AppContainer (lowbox) tokens: the package SID and the capabilities,
+    // in Storage; never change after creation.
+    PSID AppContainerSid;               // S-1-15-2-*, or NULL
+    uint32_t AppContainerNumber;        // per-boot number of the package, 0 if none
+    uint32_t CapabilityCount;
+    SID_AND_ATTRIBUTES *Capabilities;   // S-1-15-3-*
 } TOKEN;
 
 #define SEP_TOKEN_WRITE_RESTRICTED  0x1u
 #define SEP_TOKEN_SANDBOX_INERT     0x2u
 #define SEP_TOKEN_LUA               0x4u
 #define SEP_TOKEN_FILTERED          0x8u    // made by NtFilterToken
+#define SEP_TOKEN_LOWBOX            0x10u   // AppContainer token (NtCreateLowBoxToken)
 
 // Describes a token to build (SepCreateToken). SIDs are copied.
 typedef struct {
@@ -93,6 +100,10 @@ typedef struct {
     LUID OriginatingLogonSession;
     bool HaveSource;                    // Source below replaces SourceName
     TOKEN_SOURCE Source;
+    PSID AppContainerSid;               // NULL: not an AppContainer token
+    uint32_t AppContainerNumber;
+    uint32_t CapabilityCount;
+    const SID_AND_ATTRIBUTES *Capabilities;
 } SE_TOKEN_TEMPLATE;
 
 extern OBJECT_TYPE *SeTokenObjectType;
@@ -105,6 +116,7 @@ extern PSID SeAliasAdminsSid, SeAliasUsersSid, SeAliasGuestsSid;
 extern PSID SeUntrustedMandatorySid, SeLowMandatorySid, SeMediumMandatorySid, SeHighMandatorySid;
 extern PSID SeSystemMandatorySid;
 extern PSID SePrincipalSelfSid, SeAnonymousLogonSid, SeRestrictedCodeSid;
+extern PSID SeAllAppPackagesSid, SeAllRestrictedAppPackagesSid;   // S-1-15-2-1, S-1-15-2-2
 
 // Creates the token type, the system token and the namespace security.
 // Called once, after ObInitSystem.
@@ -150,6 +162,30 @@ NTSTATUS SeLinkTokens(TOKEN *Full, TOKEN *Limited);
 bool SeTokenIsSubset(TOKEN *Small, TOKEN *Large);
 // The token linked to Token, referenced, or NULL.
 TOKEN *SeReferenceLinkedToken(TOKEN *Token);
+
+// --- AppContainers -------------------------------------------------------------
+
+// A package SID (S-1-15-2-X..., not one of the two "all packages" SIDs) and
+// a capability SID (S-1-15-3-X...).
+bool SeIsAppContainerSid(PSID Sid);
+bool SeIsCapabilitySid(PSID Sid);
+// NtCreateLowBoxToken: a copy of Existing that runs inside the AppContainer
+// Package with the given capabilities: low integrity (never above
+// Existing's), only the privileges of a standard user's lowbox
+// (SeChangeNotify, SeIncreaseWorkingSet, SeShutdown, SeUndock, SeTimeZone),
+// and a second access check pass with the package SID, ALL APPLICATION
+// PACKAGES and the capabilities. An AppContainer token can only make a
+// token for the same package with a subset of its capabilities. Same type
+// and level as Existing. At most SE_MAX_CAPABILITIES capabilities.
+#define SE_MAX_CAPABILITIES 64u
+NTSTATUS SeCreateLowBoxToken(TOKEN *Existing, PSID Package, uint32_t CapabilityCount,
+                             const SID_AND_ATTRIBUTES *Capabilities, TOKEN **NewToken);
+bool SeTokenIsAppContainer(TOKEN *Token);
+// Copies the package SID of an AppContainer token; false if Token is not one.
+bool SeQueryAppContainerSid(TOKEN *Token, uint8_t Sid[SECURITY_MAX_SID_SIZE]);
+// The per-boot number of the token's package (the same for every token of
+// one package), 0 if Token is not an AppContainer token.
+uint32_t SeQueryAppContainerNumber(TOKEN *Token);
 
 // --- Logon sessions ----------------------------------------------------------
 

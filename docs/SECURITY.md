@@ -30,7 +30,7 @@ The security reference monitor never records what users do. Audit ACEs are accep
 | Services | `kernel/se/tokensvc.c`, `impsvc.c`, `logonsvc.c` | The system services below |
 | Object glue | `kernel/ob/obsec.c` | Descriptor of each object, checks on handle creation, namespace security |
 | LSA | `programs/onoinit/lsa.c` | The minimal user-mode logon service: accounts, logon sessions, token issuance |
-| Self-tests | `kernel/se/setest.c`, `programs/onoinit`, `tests/fuzz` | About 90 boot checks in the kernel, end-to-end tests from user mode (impersonation, `NtCreateToken`, restricted and linked tokens, `NtAccessCheckByType`, LSA logons), host fuzzing with a versioned seed corpus |
+| Self-tests | `kernel/se/setest.c`, `programs/onoinit`, `tests/fuzz` | About 90 boot checks in the kernel, end-to-end tests from user mode (impersonation, `NtCreateToken`, restricted, linked and AppContainer tokens, `NtAccessCheckByType`, LSA logons), host fuzzing with a versioned seed corpus |
 
 ## Tokens
 
@@ -64,6 +64,16 @@ A thread impersonates by holding an impersonation token (`NtSetInformationThread
 - **Linked tokens** (UAC-style elevation pairs): the full token and its limited token point at each other (`SeLinkTokens`, or `NtSetInformationToken(TokenLinkedToken)` with `SeCreateTokenPrivilege`; the token whose handle is given becomes the *Full* one). `TokenLinkedToken` returns the other token: the token itself to a caller with `SeTcbPrivilege`, an identification-level copy to others. The limited token holds a reference on the full one; the full one points back without a reference (no cycle): closing the last handle of the limited token frees both.
 - **A restricted token never climbs to its parent.** `SeLinkTokens` (and so `TokenLinkedToken`) refuses a pair unless the limited token is a subset of the full one (`SeTokenIsSubset`): same user; every usable (enabled, not deny-only) group of the limited token is in the full one; every privilege of the limited token is in the full one; integrity no higher; and if the full token is restricted, the limited one is restricted to a subset of its restricting SIDs. Linking a token to itself or in reverse is refused. `TokenLinkedToken` hands out the real full token only to a trusted caller (not restricted, not filtered, `SeTcbPrivilege` enabled); everyone else gets an identification-level copy, which cannot be used to act. Duplicating or filtering a token never copies its link.
 - `NtCreateToken` (with `SeCreateTokenPrivilege`) builds any token for a logon process: user, groups (attributes validated), privileges (well-known values only), owner, primary group, default DACL, source, existing logon session. A token made without an integrity group is *untrusted* (OnoOS's choice: fail closed). Its originating logon session is the creator's.
+
+### AppContainers and capabilities
+
+An **AppContainer** (lowbox) token confines a program to a package: `NtCreateLowBoxToken` (kernel: `SeCreateLowBoxToken`) copies a token and adds a **package SID** (`S-1-15-2-*`) and **capability SIDs** (`S-1-15-3-*`). From Microsoft Learn ("AppContainer isolation", `CreateAppContainerToken`, "Well-known SIDs", the `TokenIsAppContainer`/`TokenCapabilities`/`TokenAppContainerSid`/`TokenAppContainerNumber` classes):
+
+- The access check makes **one more pass** with only the package SID, ALL APPLICATION PACKAGES (`S-1-15-2-1`, and `S-1-15-2-2`) and the enabled capabilities. A right is granted only if both the user pass (and the restricting SID pass, for a restricted token) and the container pass grant it; a deny ACE naming the package applies.
+- The token runs at **low integrity** at most and keeps only `SeChangeNotify`, `SeIncreaseWorkingSet`, `SeShutdown`, `SeUndock` and `SeTimeZone`.
+- OnoOS choices: a **NULL DACL grants nothing** in the container pass; an AppContainer token can only make lowbox tokens for **its own package with a subset of its capabilities**; an AppContainer caller impersonating a token outside its package gets identification level; the new token's default DACL also grants the package SID full control, so what the program creates stays reachable to it; every package gets a per-boot number. Saved handles (`HandleCount`) are not supported yet.
+- ntdll derives SIDs from names: `RtlDeriveAppContainerSidFromName` (`S-1-15-2` + the first 28 bytes of SHA-256 over the name with ASCII letters lowered, as UTF-16LE, read as seven little-endian values) and `RtlDeriveCapabilitySidFromName` (`S-1-15-3-1024` + SHA-256 over the name with ASCII letters raised). The exact hash input is OnoOS's definition; the kernel sandbox launcher uses the same one.
+- Kernel accessors for the per-application sandbox: `SeTokenIsAppContainer`, `SeQueryAppContainerSid`, `SeQueryAppContainerNumber`. The per-application namespace, data folders and permission policy are described in `docs/APP-SANDBOX.md`.
 
 ## Security descriptors
 
@@ -138,4 +148,4 @@ Kernel-mode images (the kernel and every driver) must be signed; see
 
 ## Not done yet
 
-A credential store and a real verifier for the LSA (with the crypto work), calling the LSA from other processes (LPC/ALPC), UAC consent prompts on top of linked tokens, dynamic context tracking for impersonation (copies are always static), AppContainer and capability SIDs, callback ACEs and conditional expressions, auto-inheritance when a parent's DACL changes, auditing (deliberately absent).
+A credential store and a real verifier for the LSA (with the crypto work), calling the LSA from other processes (LPC/ALPC), UAC consent prompts on top of linked tokens, dynamic context tracking for impersonation (copies are always static), callback ACEs and conditional expressions, auto-inheritance when a parent's DACL changes, auditing (deliberately absent).

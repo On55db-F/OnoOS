@@ -158,6 +158,7 @@ static const struct {
     { "NtOpenFile", "Haopii" }, { "NtReadFile", "hhzxpplpp" }, { "NtWriteFile", "hhzxpplpp" },
     { "NtQueryInformationFile", "hppli" }, { "NtSetInformationFile", "hppli" }, { "NtFlushVirtualMemory", "hppp" },
     { "NtCreateLogonSession", "p" }, { "NtDeleteLogonSession", "p" },
+    { "NtCreateLowBoxToken", "Hhaopipix" },
 };
 
 static const char *KindsOf(const SERVICE *S)

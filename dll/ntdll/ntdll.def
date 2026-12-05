@@ -21,6 +21,7 @@ EXPORTS
     NtCreateFile
     NtCreateSection
     NtCreateLogonSession
+    NtCreateLowBoxToken
     NtCreateToken
     NtDelayExecution
     NtDeleteLogonSession
@@ -78,6 +79,7 @@ EXPORTS
     ZwCompareTokens=NtCompareTokens
     ZwContinue=NtContinue
     ZwCreateEvent=NtCreateEvent
+    ZwCreateLowBoxToken=NtCreateLowBoxToken
     ZwCreateFile=NtCreateFile
     ZwCreateSection=NtCreateSection
     ZwCreateLogonSession=NtCreateLogonSession
@@ -131,6 +133,8 @@ EXPORTS
     LdrGetProcedureAddress
     LdrInitializeThunk
     ; Run-time library
+    RtlDeriveAppContainerSidFromName
+    RtlDeriveCapabilitySidFromName
     RtlAbsoluteToSelfRelativeSD
     RtlAddAccessAllowedAce
     RtlAddAccessAllowedObjectAce

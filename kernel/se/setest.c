@@ -664,6 +664,106 @@ static void TestNoClimb(TOKEN *User)
     ObDereferenceObject(R);
 }
 
+// --- AppContainers -------------------------------------------------------------------
+
+static struct { uint8_t R, C; SID_IDENTIFIER_AUTHORITY A; uint32_t S[8]; } TestPackage = {
+    SID_REVISION, 8, SECURITY_APP_PACKAGE_AUTHORITY, { 2, 11, 22, 33, 44, 55, 66, 77 }
+}, OtherPackage = {
+    SID_REVISION, 8, SECURITY_APP_PACKAGE_AUTHORITY, { 2, 99, 22, 33, 44, 55, 66, 77 }
+};
+static struct { uint8_t R, C; SID_IDENTIFIER_AUTHORITY A; uint32_t S[2]; } TestCapability = {
+    SID_REVISION, 2, SECURITY_APP_PACKAGE_AUTHORITY, { 3, SECURITY_CAPABILITY_INTERNET_CLIENT }
+}, OtherCapability = {
+    SID_REVISION, 2, SECURITY_APP_PACKAGE_AUTHORITY, { 3, SECURITY_CAPABILITY_DOCUMENTS_LIBRARY }
+};
+
+static void TestAppContainer(TOKEN *User)
+{
+    SID_AND_ATTRIBUTES Cap = { &TestCapability, SE_GROUP_ENABLED };
+    SID_AND_ATTRIBUTES Other = { &OtherCapability, SE_GROUP_ENABLED };
+    TOKEN *Box = NULL, *Box2 = NULL, *Wider = NULL, *Copy = NULL;
+    Check(!SeIsAppContainerSid(SeAllAppPackagesSid) && SeIsAppContainerSid(&TestPackage) &&
+              SeIsCapabilitySid(&TestCapability) && !SeIsCapabilitySid(&TestPackage),
+          "se: package and capability SIDs are recognised");
+    Check(SeCreateLowBoxToken(User, SeAllAppPackagesSid, 0, NULL, &Box) == STATUS_INVALID_PARAMETER,
+          "se: ALL APPLICATION PACKAGES is not a package");
+    if (!NT_SUCCESS(SeCreateLowBoxToken(User, &TestPackage, 1, &Cap, &Box)))
+        return Check(false, "se: create an AppContainer token");
+    uint8_t Sid[SECURITY_MAX_SID_SIZE];
+    Check(SeTokenIsAppContainer(Box) && SeQueryAppContainerSid(Box, Sid) && RtlEqualSid(Sid, &TestPackage) &&
+              SeQueryAppContainerNumber(Box) != 0 && !SeTokenIsAppContainer(User),
+          "se: AppContainer token carries its package");
+    Check(SeTokenIntegrityLevel(Box) == SECURITY_MANDATORY_LOW_RID &&
+              !SePrivilegeEnabled(Box, SeLuid(SE_SHUTDOWN_PRIVILEGE), UserMode) && Box->PrivilegeCount <= 2,
+          "se: AppContainer token: low integrity, sandbox privileges only");
+    Check(NT_SUCCESS(SeCreateLowBoxToken(User, &TestPackage, 0, NULL, &Box2)) &&
+              SeQueryAppContainerNumber(Box2) == SeQueryAppContainerNumber(Box),
+          "se: one number per package");
+    Check(SeCreateLowBoxToken(Box, &OtherPackage, 0, NULL, &Wider) == STATUS_ACCESS_DENIED &&
+              SeCreateLowBoxToken(Box, &TestPackage, 1, &Other, &Wider) == STATUS_ACCESS_DENIED,
+          "se: an AppContainer cannot widen its container");
+    Check(NT_SUCCESS(SeDuplicateToken(Box, TokenImpersonation, SecurityImpersonation, false, &Copy)) &&
+              SeTokenIsAppContainer(Copy) && Copy->CapabilityCount == 1 && SeTokenIsSubset(Copy, Box) &&
+              !SeTokenIsSubset(User, Box) && SeTokenIsSubset(Box2, Box) && !SeTokenIsSubset(Box, Box2),
+          "se: copies stay in the container; subset rule covers capabilities");
+
+    // Low-labelled objects (a container cannot write above low).
+    uint8_t SaclBuffer[64];
+    ACL *Sacl = NewAcl(SaclBuffer, sizeof(SaclBuffer));
+    RtlAddMandatoryAce(Sacl, ACL_REVISION, 0, SeLowMandatorySid, SYSTEM_MANDATORY_LABEL_ACE_TYPE,
+                       SYSTEM_MANDATORY_LABEL_NO_WRITE_UP);
+    uint8_t B[256];
+    // The user only: the container gets nothing.
+    ACL *Dacl = NewAcl(B, sizeof(B));
+    RtlAddAccessAllowedAce(Dacl, ACL_REVISION, EVENT_ALL_ACCESS, &TestUser);
+    PSECURITY_DESCRIPTOR Sd = MakeSd(SeAliasAdminsSid, Dacl, Sacl);
+    Check(Allowed(Sd, User, EVENT_MODIFY_STATE) && !Allowed(Sd, Box, EVENT_QUERY_STATE),
+          "se: a user ACE alone does not open an object to an AppContainer");
+    SeReleaseSecurityDescriptor(Sd);
+    // User + package: allowed; user + ALL APPLICATION PACKAGES: allowed.
+    Dacl = NewAcl(B, sizeof(B));
+    RtlAddAccessAllowedAce(Dacl, ACL_REVISION, EVENT_ALL_ACCESS, &TestUser);
+    RtlAddAccessAllowedAce(Dacl, ACL_REVISION, EVENT_QUERY_STATE, &TestPackage);
+    RtlAddAccessAllowedAce(Dacl, ACL_REVISION, SYNCHRONIZE, SeAllAppPackagesSid);
+    RtlAddAccessAllowedAce(Dacl, ACL_REVISION, EVENT_MODIFY_STATE, &OtherCapability);
+    Sd = MakeSd(SeAliasAdminsSid, Dacl, Sacl);
+    Check(Allowed(Sd, Box, EVENT_QUERY_STATE | SYNCHRONIZE) && !Allowed(Sd, Box, EVENT_MODIFY_STATE),
+          "se: the AppContainer pass needs the package, all packages or a held capability");
+    Check(Allowed(Sd, Box, MAXIMUM_ALLOWED) && Granted == (EVENT_QUERY_STATE | SYNCHRONIZE),
+          "se: MAXIMUM_ALLOWED for an AppContainer is the intersection of both passes");
+    SeReleaseSecurityDescriptor(Sd);
+    // A capability ACE, but not the user: still denied (both passes needed).
+    Dacl = NewAcl(B, sizeof(B));
+    RtlAddAccessAllowedAce(Dacl, ACL_REVISION, EVENT_ALL_ACCESS, &TestCapability);
+    Sd = MakeSd(SeAliasAdminsSid, Dacl, Sacl);
+    Check(!Allowed(Sd, Box, EVENT_QUERY_STATE), "se: a capability alone does not stand for the user");
+    SeReleaseSecurityDescriptor(Sd);
+    // A deny ACE on the package wins over the user's allow.
+    Dacl = NewAcl(B, sizeof(B));
+    RtlAddAccessDeniedAce(Dacl, ACL_REVISION, EVENT_QUERY_STATE, &TestPackage);
+    RtlAddAccessAllowedAce(Dacl, ACL_REVISION, EVENT_ALL_ACCESS, SeWorldSid);
+    RtlAddAccessAllowedAce(Dacl, ACL_REVISION, EVENT_ALL_ACCESS, SeAllAppPackagesSid);
+    Sd = MakeSd(SeAliasAdminsSid, Dacl, Sacl);
+    Check(!Allowed(Sd, Box, EVENT_QUERY_STATE) && Allowed(Sd, Box2, SYNCHRONIZE),
+          "se: a deny ACE for the package applies");
+    SeReleaseSecurityDescriptor(Sd);
+    // NULL DACL: open to the user, closed to the container.
+    Sd = MakeSd(SeAliasAdminsSid, NULL, Sacl);
+    Check(Allowed(Sd, User, EVENT_QUERY_STATE) && !Allowed(Sd, Box, EVENT_QUERY_STATE),
+          "se: a NULL DACL grants nothing to an AppContainer");
+    SeReleaseSecurityDescriptor(Sd);
+    // The default DACL lets the container reach what it creates.
+    PSECURITY_DESCRIPTOR Mine = NULL;
+    Check(NT_SUCCESS(SeAssignSecurity(NULL, NULL, &Mine, false, Box, &EventMapping, UserMode)) &&
+              Allowed(Mine, Box, EVENT_ALL_ACCESS),
+          "se: an AppContainer reaches the objects it creates");
+    SeReleaseSecurityDescriptor(Mine);
+
+    ObDereferenceObject(Copy);
+    ObDereferenceObject(Box2);
+    ObDereferenceObject(Box);
+}
+
 void SeRunSelfTests(void)
 {
     if (!NT_SUCCESS(SeCreateLogonSession(&TestLogon))) {
@@ -683,6 +783,7 @@ void SeRunSelfTests(void)
     TestObjectAces(User);
     TestImpersonationScope(User);
     TestNoClimb(User);
+    TestAppContainer(User);
     ObDereferenceObject(Low);
     ObDereferenceObject(User);
     SeDeleteLogonSession(TestLogon);

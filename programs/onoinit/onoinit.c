@@ -10,8 +10,9 @@
 
 #include <onoos/ntapi.h>
 #include "lsa.h"
+#include "onoinit.h"
 
-static void Print(const char *Format, ...)
+void Print(const char *Format, ...)
 {
     char Text[256];
     WCHAR Wide[256];
@@ -1021,6 +1022,9 @@ NTSTATUS NtProcessStartup(ONOOS_PEB *Peb)
     if (!CheckLsa())
         return STATUS_UNSUCCESSFUL;
     Print("onoinit: lsa: logon sessions, user/administrator/service tokens, logoff and failed logons work\n");
+    if (!CheckAppContainers())
+        return STATUS_UNSUCCESSFUL;
+    Print("onoinit: security: AppContainer tokens, capabilities and derived SIDs work\n");
 
     if (!CheckMitigations())
         return STATUS_UNSUCCESSFUL;

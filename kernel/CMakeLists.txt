@@ -59,6 +59,7 @@ add_executable(onokrnl
     se/impersonate.c
     se/impsvc.c
     se/logonsvc.c
+    se/appcontainer.c
     se/setest.c
     sb/sandbox.c
     sb/sbtest.c

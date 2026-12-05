@@ -71,6 +71,7 @@ _Static_assert(sizeof(SID_AND_ATTRIBUTES) == 16, "x64 SID_AND_ATTRIBUTES layout"
 #define SECURITY_CREATOR_SID_AUTHORITY      { { 0, 0, 0, 0, 0, 3 } }
 #define SECURITY_NT_AUTHORITY               { { 0, 0, 0, 0, 0, 5 } }
 #define SECURITY_MANDATORY_LABEL_AUTHORITY  { { 0, 0, 0, 0, 0, 16 } }
+#define SECURITY_APP_PACKAGE_AUTHORITY      { { 0, 0, 0, 0, 0, 15 } }
 
 #define SECURITY_NULL_RID                   0x00000000u
 #define SECURITY_WORLD_RID                  0x00000000u   // S-1-1-0 Everyone
@@ -98,6 +99,32 @@ _Static_assert(sizeof(SID_AND_ATTRIBUTES) == 16, "x64 SID_AND_ATTRIBUTES layout"
 #define DOMAIN_ALIAS_RID_ADMINS             0x00000220u   // S-1-5-32-544
 #define DOMAIN_ALIAS_RID_USERS              0x00000221u   // S-1-5-32-545
 #define DOMAIN_ALIAS_RID_GUESTS             0x00000222u   // S-1-5-32-546
+
+// AppContainers (S-1-15-2-*) and capabilities (S-1-15-3-*), Microsoft Learn
+// "Well-known SIDs" and "AppContainer isolation". A package SID is
+// S-1-15-2 followed by SECURITY_APP_PACKAGE_RID_COUNT - 1 values derived
+// from the package name; a capability is S-1-15-3-N for the well-known
+// ones, S-1-15-3-1024 followed by 8 values derived from its name for the
+// others (ntdll RtlDeriveAppContainerSidFromName / RtlDeriveCapabilitySidFromName).
+#define SECURITY_APP_PACKAGE_BASE_RID                   0x00000002u
+#define SECURITY_CAPABILITY_BASE_RID                    0x00000003u
+#define SECURITY_BUILTIN_PACKAGE_ANY_PACKAGE            0x00000001u   // S-1-15-2-1 ALL APPLICATION PACKAGES
+#define SECURITY_BUILTIN_PACKAGE_ANY_RESTRICTED_PACKAGE 0x00000002u   // S-1-15-2-2
+#define SECURITY_APP_PACKAGE_RID_COUNT                  8u
+#define SECURITY_CAPABILITY_APP_RID                     0x00000400u   // S-1-15-3-1024-...
+#define SECURITY_CAPABILITY_RID_COUNT                   9u            // derived capability SIDs
+#define SECURITY_CAPABILITY_INTERNET_CLIENT             1u
+#define SECURITY_CAPABILITY_INTERNET_CLIENT_SERVER      2u
+#define SECURITY_CAPABILITY_PRIVATE_NETWORK_CLIENT_SERVER 3u
+#define SECURITY_CAPABILITY_PICTURES_LIBRARY            4u
+#define SECURITY_CAPABILITY_VIDEOS_LIBRARY              5u
+#define SECURITY_CAPABILITY_MUSIC_LIBRARY               6u
+#define SECURITY_CAPABILITY_DOCUMENTS_LIBRARY           7u
+#define SECURITY_CAPABILITY_ENTERPRISE_AUTHENTICATION   8u
+#define SECURITY_CAPABILITY_SHARED_USER_CERTIFICATES    9u
+#define SECURITY_CAPABILITY_REMOVABLE_STORAGE           10u
+#define SECURITY_CAPABILITY_APPOINTMENTS                11u
+#define SECURITY_CAPABILITY_CONTACTS                    12u
 
 // Integrity levels (S-1-16-X).
 #define SECURITY_MANDATORY_UNTRUSTED_RID          0x00000000u
@@ -428,7 +455,17 @@ typedef enum {
     TokenMandatoryPolicy = 27,
     TokenLogonSid = 28,
     TokenIsAppContainer = 29,
+    TokenCapabilities = 30,
+    TokenAppContainerSid = 31,
+    TokenAppContainerNumber = 32,
+    TokenUserClaimAttributes = 33,
+    TokenDeviceClaimAttributes = 34,
+    TokenSecurityAttributes = 39,
 } TOKEN_INFORMATION_CLASS;
+
+typedef struct {
+    PSID TokenAppContainer;       // NULL when the token is not an AppContainer token
+} TOKEN_APPCONTAINER_INFORMATION;
 
 // NtFilterToken flags.
 #define DISABLE_MAX_PRIVILEGE  0x1u
