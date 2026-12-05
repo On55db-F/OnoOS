@@ -32,8 +32,20 @@
 #include <onoos/hal.h>
 
 static KSPIN_LOCK KiDispatcherLock;
-static LIST_ENTRY KiReadyQueue[MAXIMUM_PRIORITY];
-static volatile uint32_t KiReadySummary;
+// One set of ready queues per processor: a thread that becomes ready goes to
+// the queue of the processor chosen to run it (or the one it last ran on),
+// so it tends to stay where its cache lines are. A processor that finds
+// nothing better in its own queues takes a thread from another processor's
+// queue at the same or higher priority, so the system-wide rule "the highest
+// priority ready threads run" still holds. All queues are protected by the
+// dispatcher lock for now.
+typedef struct {
+    LIST_ENTRY Queue[MAXIMUM_PRIORITY];
+    uint32_t Summary;               // bit p set = Queue[p] not empty
+} KI_READY_SET;
+static KI_READY_SET KiReadySet[MAXIMUM_PROCESSORS];
+static uint16_t KiReadyCount[MAXIMUM_PRIORITY];
+static volatile uint32_t KiReadySummary;      // union of every processor's Summary
 static volatile KAFFINITY KiIdleSummary;     // processors running their idle thread
 
 KPROCESS KiSystemProcess;
@@ -67,24 +79,46 @@ static inline bool CanRunOn(const KTHREAD *Thread, uint32_t Processor)
     return (Thread->Affinity & AFFINITY_MASK(Processor)) != 0;
 }
 
-static void InsertReady(KTHREAD *Thread, bool AtHead)
+static void InsertReady(KTHREAD *Thread, bool AtHead, uint32_t Processor)
 {
+    KI_READY_SET *Set = &KiReadySet[Processor];
     Thread->State = Ready;
+    Thread->ReadyProcessor = Processor;
     if (AtHead)
-        InsertHeadList(&KiReadyQueue[Thread->Priority], &Thread->QueueEntry);
+        InsertHeadList(&Set->Queue[Thread->Priority], &Thread->QueueEntry);
     else
-        InsertTailList(&KiReadyQueue[Thread->Priority], &Thread->QueueEntry);
+        InsertTailList(&Set->Queue[Thread->Priority], &Thread->QueueEntry);
+    Set->Summary |= 1u << Thread->Priority;
+    KiReadyCount[Thread->Priority]++;
     KiReadySummary |= 1u << Thread->Priority;
 }
 
 static void RemoveReady(KTHREAD *Thread)
 {
+    KI_READY_SET *Set = &KiReadySet[Thread->ReadyProcessor];
     if (RemoveEntryList(&Thread->QueueEntry))
+        Set->Summary &= ~(1u << Thread->Priority);
+    if (--KiReadyCount[Thread->Priority] == 0)
         KiReadySummary &= ~(1u << Thread->Priority);
 }
 
+// First thread of Set's queue at Priority that may run on Processor.
+static KTHREAD *FirstRunnable(KI_READY_SET *Set, int Priority, uint32_t Processor)
+{
+    if (!(Set->Summary & (1u << Priority)))
+        return NULL;
+    LIST_ENTRY *Head = &Set->Queue[Priority];
+    for (LIST_ENTRY *E = Head->Flink; E != Head; E = E->Flink) {
+        KTHREAD *Thread = CONTAINING_RECORD(E, KTHREAD, QueueEntry);
+        if (CanRunOn(Thread, Processor))
+            return Thread;
+    }
+    return NULL;
+}
+
 // Highest-priority ready thread that may run on Processor, with priority >=
-// MinPriority, removed from its queue; NULL if none.
+// MinPriority, removed from its queue; NULL if none. At each priority the
+// processor's own queue comes first, then the other processors' queues.
 static KTHREAD *SelectReadyThread(uint32_t Processor, int MinPriority)
 {
     uint32_t Summary = KiReadySummary;
@@ -92,13 +126,12 @@ static KTHREAD *SelectReadyThread(uint32_t Processor, int MinPriority)
         int Priority = 31 - __builtin_clz(Summary);
         if (Priority < MinPriority)
             return NULL;
-        LIST_ENTRY *Head = &KiReadyQueue[Priority];
-        for (LIST_ENTRY *E = Head->Flink; E != Head; E = E->Flink) {
-            KTHREAD *Thread = CONTAINING_RECORD(E, KTHREAD, QueueEntry);
-            if (CanRunOn(Thread, Processor)) {
-                RemoveReady(Thread);
-                return Thread;
-            }
+        KTHREAD *Thread = FirstRunnable(&KiReadySet[Processor], Priority, Processor);
+        for (KAFFINITY Set = KeActiveProcessors & ~AFFINITY_MASK(Processor); !Thread && Set; Set &= Set - 1)
+            Thread = FirstRunnable(&KiReadySet[__builtin_ctzll(Set)], Priority, Processor);
+        if (Thread) {
+            RemoveReady(Thread);
+            return Thread;
         }
         Summary &= ~(1u << Priority);
     }
@@ -119,9 +152,8 @@ bool KiHasReadyThreadFor(uint32_t Processor)
         for (int P = 31; P >= 0 && !Found; P--) {
             if (!(KiReadySummary & (1u << P)))
                 continue;
-            LIST_ENTRY *Head = &KiReadyQueue[P];
-            for (LIST_ENTRY *E = Head->Flink; E != Head && !Found; E = E->Flink)
-                Found = CanRunOn(CONTAINING_RECORD(E, KTHREAD, QueueEntry), Processor);
+            for (KAFFINITY Set = KeActiveProcessors; Set && !Found; Set &= Set - 1)
+                Found = FirstRunnable(&KiReadySet[__builtin_ctzll(Set)], P, Processor) != NULL;
         }
         KeReleaseSpinLockFromDpcLevel(&KiDispatcherLock);
     }
@@ -175,8 +207,18 @@ static int FindProcessorFor(KTHREAD *Thread)
 
 static void ReadyThread(KTHREAD *Thread, bool AtHead)
 {
-    InsertReady(Thread, AtHead);
     int Cpu = FindProcessorFor(Thread);
+    uint32_t Queue;
+    if (Cpu >= 0)
+        Queue = (uint32_t)Cpu;
+    else if (CanRunOn(Thread, Thread->NextProcessor) &&
+             (KeActiveProcessors & AFFINITY_MASK(Thread->NextProcessor)))
+        Queue = Thread->NextProcessor;             // warm cache
+    else if (Thread->Affinity & KeActiveProcessors)
+        Queue = (uint32_t)__builtin_ctzll(Thread->Affinity & KeActiveProcessors);
+    else
+        Queue = KeGetCurrentProcessorNumber();     // any queue: others look at every queue
+    InsertReady(Thread, AtHead, Queue);
     if (Cpu < 0)
         return;
     // Not idle any more as far as the next ready thread is concerned: it will
@@ -828,8 +870,9 @@ extern uint8_t KiBootStack[0x10000];
 // creates the idle thread. Called with interrupts disabled.
 void KiInitializeScheduler(void)
 {
-    for (int i = 0; i < MAXIMUM_PRIORITY; i++)
-        InitializeListHead(&KiReadyQueue[i]);
+    for (uint32_t c = 0; c < MAXIMUM_PROCESSORS; c++)
+        for (int i = 0; i < MAXIMUM_PRIORITY; i++)
+            InitializeListHead(&KiReadySet[c].Queue[i]);
     KeInitializeProcess(&KiSystemProcess, KE_SYSTEM_THREAD_PRIORITY, "System");
 
     KTHREAD *Boot = &KiInitialThread;

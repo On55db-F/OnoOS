@@ -463,6 +463,7 @@ struct KTHREAD {
     KAFFINITY UserAffinity;         // saved by KeSetSystemAffinityThread
     bool SystemAffinityActive;
     uint32_t NextProcessor;         // processor it last ran on
+    uint32_t ReadyProcessor;        // whose ready queue holds it (State == Ready)
 
     // APCs. Queues and flags are protected by the dispatcher lock.
     LIST_ENTRY ApcListHead[2];      // [KernelMode], [UserMode]
