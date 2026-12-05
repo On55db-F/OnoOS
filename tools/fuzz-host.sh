@@ -15,6 +15,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 SECONDS_PER_TARGET="${1:-60}"
 OUT="${2:-build-fuzz}"
+ROOT="$(pwd)"   # seed corpora in tests/fuzz/corpus/<target> are read, never written
 CC="${CC:-clang-18}"
 command -v "$CC" >/dev/null || CC=clang
 mkdir -p "$OUT"
@@ -47,15 +48,34 @@ build fuzz_security tests/fuzz/fuzz_security.c tests/fuzz/host_stubs.c \
 build fuzz_rtlsec tests/fuzz/fuzz_rtlsec.c tests/fuzz/host_stubs.c \
     kernel/se/access.c kernel/se/sd.c dll/ntdll/rtlsec.c
 
+# Image signature verifier, with the real crypto provider.
+"$CC" $COMMON -fsanitize=fuzzer-no-link -Wno-unused-parameter -c tools/common/crenv_host.c -o "$OUT/crenv_host.o"
+build_crypto() {   # target sources...
+    local target="$1"; shift
+    local objs=("$OUT/crenv_host.o")
+    for src in "$@"; do
+        local obj="$OUT/$(echo "$src" | tr '/' '_').o"
+        "$CC" $KFLAGS -DONOOS_CRYPTO_SIGNING -DMLD_CONFIG_FILE='"onoos_mldsa_config.h"' \
+            -DMLK_CONFIG_FILE='"onoos_mlkem_config.h"' -Ikernel/crypto -Ithird_party/mldsa-native/mldsa \
+            -Ithird_party/mlkem-native/mlkem -Ithird_party/monocypher/src -c "$src" -o "$obj"
+        objs+=("$obj")
+    done
+    "$CC" $SAN -fsanitize=fuzzer "${objs[@]}" -o "$OUT/$target"
+}
+build_crypto fuzz_imgsig tests/fuzz/fuzz_imgsig.c kernel/rtl/imgverify.c kernel/crypto/crcore.c \
+    kernel/crypto/crpk.c kernel/crypto/craes.c kernel/crypto/mldsa.c kernel/crypto/mlkem.c \
+    kernel/rtl/sha2.c kernel/rtl/ed25519.c third_party/monocypher/src/monocypher.c
+
 if [ "$SECONDS_PER_TARGET" = 0 ]; then echo "fuzz-host: built in $OUT"; exit 0; fi
 
 status=0
-for target in fuzz_security fuzz_rtlsec; do
+for target in fuzz_security fuzz_rtlsec fuzz_imgsig; do
     mkdir -p "$OUT/corpus-$target"
     echo "fuzz-host: running $target for ${SECONDS_PER_TARGET}s"
     if ! (cd "$OUT" && ASAN_OPTIONS=detect_leaks=1:abort_on_error=0 \
           "./$target" -max_total_time="$SECONDS_PER_TARGET" -max_len=4096 -timeout=10 \
-          -print_final_stats=1 "corpus-$target" 2>&1 | tail -25); then
+          -print_final_stats=1 "corpus-$target" $( [ -d "$ROOT/tests/fuzz/corpus/$target" ] && echo "$ROOT/tests/fuzz/corpus/$target") \
+          2>&1 | tail -25); then
         status=1
     fi
     if ls "$OUT"/crash-* "$OUT"/leak-* "$OUT"/timeout-* >/dev/null 2>&1; then status=1; fi

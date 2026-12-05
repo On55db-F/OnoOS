@@ -119,10 +119,12 @@ CR_STATUS CrSignatureVerify(ONO_CRYPT_ALG Alg, const uint8_t *PublicKey, size_t 
 // Key pair from a 32-byte seed (the seed is the secret to store).
 CR_STATUS CrSignatureKeyPairFromSeed(ONO_CRYPT_ALG Alg, const uint8_t Seed[32], uint8_t *PublicKey,
                                      size_t PublicKeySize, uint8_t *SecretKey, size_t SecretKeySize);
-// Hedged signing (fresh randomness for ML-DSA, as FIPS 204 recommends).
+// Hedged signing (fresh randomness for ML-DSA, as FIPS 204 recommends), or
+// the deterministic variant of FIPS 204 when Deterministic is set (used for
+// bit-reproducible builds; Ed25519 is always deterministic).
 CR_STATUS CrSignatureSign(ONO_CRYPT_ALG Alg, const uint8_t *SecretKey, size_t SecretKeySize,
                           const void *Context, size_t ContextLength, const void *Message, size_t Length,
-                          uint8_t *Signature, size_t SignatureSize);
+                          bool Deterministic, uint8_t *Signature, size_t SignatureSize);
 #endif
 
 // ---------------------------------------------------------------------------

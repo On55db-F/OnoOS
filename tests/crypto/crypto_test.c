@@ -29,7 +29,7 @@ static void RoundTrips(void)
         uint8_t Seed[32], Pk[ONO_MAX_PUBLIC_KEY_SIZE], Sk[ONO_ML_DSA_87_SECRET_KEY_SIZE], Sig[ONO_MAX_SIGNATURE_SIZE];
         bool Ok = CrRandomBytes(Seed, 32) == CR_OK &&
                   CrSignatureKeyPairFromSeed(Sigs[i], Seed, Pk, I->PublicKeySize, Sk, I->SecretKeySize) == CR_OK &&
-                  CrSignatureSign(Sigs[i], Sk, I->SecretKeySize, "ctx", 3, "hello", 5, Sig, I->OutputSize) == CR_OK &&
+                  CrSignatureSign(Sigs[i], Sk, I->SecretKeySize, "ctx", 3, "hello", 5, false, Sig, I->OutputSize) == CR_OK &&
                   CrSignatureVerify(Sigs[i], Pk, I->PublicKeySize, "ctx", 3, "hello", 5, Sig, I->OutputSize) == CR_OK &&
                   CrSignatureVerify(Sigs[i], Pk, I->PublicKeySize, "ctx", 3, "hellO", 5, Sig, I->OutputSize) ==
                       CR_BAD_SIGNATURE &&

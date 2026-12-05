@@ -294,6 +294,16 @@ typedef struct {
     EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE *Mode;
 } EFI_GRAPHICS_OUTPUT_PROTOCOL;
 
+// --- Random number generator (UEFI 2.x, section 37.5) ------------------------
+
+#define EFI_RNG_PROTOCOL_GUID \
+    { 0x3152BCA5, 0xEADE, 0x433D, { 0x86, 0x2E, 0xC0, 0x1C, 0xDC, 0x29, 0x1F, 0x44 } }
+
+typedef struct EFI_RNG_PROTOCOL {
+    EFI_STATUS (EFIAPI *GetInfo)(struct EFI_RNG_PROTOCOL *This, UINTN *ListSize, EFI_GUID *List);
+    EFI_STATUS (EFIAPI *GetRNG)(struct EFI_RNG_PROTOCOL *This, EFI_GUID *Algorithm, UINTN Length, uint8_t *Value);
+} EFI_RNG_PROTOCOL;
+
 // --- Configuration table GUIDs ----------------------------------------------
 
 #define EFI_ACPI_20_TABLE_GUID \

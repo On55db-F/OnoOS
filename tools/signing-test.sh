@@ -45,9 +45,20 @@ PY
 # 3. Signed with a key the loader does not trust.
 "$ONOSIGN" keygen "$work/other.key" "$work/other.pub"
 "$ONOSIGN" sign --key "$work/other.key" --usage kernel "$work/unsigned.exe" "$work/foreign.exe"
+cases="unsigned tampered foreign"
+# Classical-only signature by the trusted signer (the post-quantum half is
+# missing): must be refused too. Needs the build's own secret key, so only in
+# test-signing builds.
+if [ -f "$BUILD/signing/test-signing.key" ]; then
+    "$ONOSIGN" sign --key "$BUILD/signing/test-signing.key" --usage kernel --only ed25519 \
+        "$work/unsigned.exe" "$work/classical.exe"
+    "$ONOSIGN" sign --key "$BUILD/signing/test-signing.key" --usage kernel --only ml-dsa-65 \
+        "$work/unsigned.exe" "$work/pqonly.exe"
+    cases="$cases classical pqonly"
+fi
 
 status=0
-for case in unsigned tampered foreign; do
+for case in $cases; do
     iso="$work/$case.iso"
     "$here/mkiso.sh" --loader "$BUILD/boot/BOOTX64.EFI" --kernel "$work/$case.exe" \
         --warning "$here/iso/WARNING.txt" --version test --work "$work/iso-$case" --output "$iso" >/dev/null 2>&1

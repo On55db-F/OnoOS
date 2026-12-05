@@ -21,6 +21,7 @@
 #include <onoos/pe.h>
 #include <onoos/version.h>
 #include <onoos/citrust.h>   // generated trust list (cmake/signing.cmake)
+#include "crenv.h"
 
 void *memset(void *Dest, int Value, size_t Count);
 void *memcpy(void *Dest, const void *Src, size_t Count);
@@ -103,7 +104,7 @@ static EFI_STATUS VerifyKernelSignature(const void *File, UINTN Size)
     }
     Print(L"signature ok (");
     PrintAscii(R.Key->Name);
-    Print(L") ... ");
+    Print(L")\r\n  ... ");
     return EFI_SUCCESS;
 }
 
@@ -420,6 +421,7 @@ EFI_STATUS EFIAPI OnoLoaderMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *System
     gST = SystemTable;
     gBS = SystemTable->BootServices;
     gImage = ImageHandle;
+    CrUefiInitialize(SystemTable);
 
     gBS->SetWatchdogTimer(0, 0, 0, NULL);
 

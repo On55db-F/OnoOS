@@ -17,6 +17,9 @@ typedef struct {
     uint8_t Digest[SHA256_DIGEST_SIZE];
     const char *Signer;          // trusted key name (valid signatures only)
     bool TestSigned;
+    uint32_t RecordCount;        // signature records of the OnoOS entry examined
+    uint16_t RecordAlgorithm[ONOSIG_MAX_RECORDS];
+    uint64_t RecordOffset[ONOSIG_MAX_RECORDS];   // file offsets of the signature bytes
 } CI_VALIDATION;
 
 void CiInitialize(void);

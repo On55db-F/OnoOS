@@ -96,7 +96,7 @@ CR_STATUS CrSignatureKeyPairFromSeed(ONO_CRYPT_ALG Alg, const uint8_t Seed[32], 
 
 CR_STATUS CrSignatureSign(ONO_CRYPT_ALG Alg, const uint8_t *SecretKey, size_t SecretKeySize,
                           const void *Context, size_t ContextLength, const void *Message, size_t Length,
-                          uint8_t *Signature, size_t SignatureSize)
+                          bool Deterministic, uint8_t *Signature, size_t SignatureSize)
 {
     const CR_ALG_INFO *Info = CrGetAlgorithmInfo(Alg);
     if (!Info || !Info->PublicKeySize || Info->SharedSecretSize)
@@ -115,16 +115,26 @@ CR_STATUS CrSignatureSign(ONO_CRYPT_ALG Alg, const uint8_t *SecretKey, size_t Se
         CrFree(M, Total);
         return CR_OK;
     }
-    case ONO_ALG_ML_DSA_65:
-        Rc = OnoMldsa65_signature(Signature, Message, Length, Context, ContextLength, SecretKey);
-        break;
-    case ONO_ALG_ML_DSA_87:
-        Rc = OnoMldsa87_signature(Signature, Message, Length, Context, ContextLength, SecretKey);
-        break;
     default:
-        return CR_NOT_SUPPORTED;
+        break;
     }
-    return Rc == 0 ? CR_OK : CR_NO_ENTROPY;
+    // FIPS 204 algorithm 2: M' = 0 || len(ctx) || ctx || M, rnd fresh (hedged)
+    // or zero (deterministic variant).
+    uint8_t Pre[2 + 255], Rnd[32] = { 0 };
+    Pre[0] = 0;
+    Pre[1] = (uint8_t)ContextLength;
+    for (size_t i = 0; i < ContextLength; i++)
+        Pre[2 + i] = ((const uint8_t *)Context)[i];
+    if (!Deterministic && CrRandomBytes(Rnd, sizeof(Rnd)) != CR_OK)
+        return CR_NO_ENTROPY;
+    if (Alg == ONO_ALG_ML_DSA_65)
+        Rc = OnoMldsa65_signature_internal(Signature, Message, Length, Pre, 2 + ContextLength, Rnd, SecretKey, 0);
+    else if (Alg == ONO_ALG_ML_DSA_87)
+        Rc = OnoMldsa87_signature_internal(Signature, Message, Length, Pre, 2 + ContextLength, Rnd, SecretKey, 0);
+    else
+        return CR_NOT_SUPPORTED;
+    CrZeroize(Rnd, sizeof(Rnd));
+    return Rc == 0 ? CR_OK : CR_NO_MEMORY;
 }
 #endif
 

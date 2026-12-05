@@ -4,13 +4,13 @@
 # UEFI loader: PE32+ EFI application, installed as \EFI\BOOT\BOOTX64.EFI.
 add_executable(osloader
     uefi/osloader.c
+    uefi/crenv.c
     ${CMAKE_SOURCE_DIR}/kernel/rtl/string.c
-    ${CMAKE_SOURCE_DIR}/kernel/rtl/sha2.c
-    ${CMAKE_SOURCE_DIR}/kernel/rtl/ed25519.c
     ${CMAKE_SOURCE_DIR}/kernel/rtl/imgverify.c
     ${ONOOS_TRUST_HEADER}
 )
 add_dependencies(osloader onoos_signing)
+onoos_add_crypto(osloader)
 set_target_properties(osloader PROPERTIES OUTPUT_NAME "BOOTX64" SUFFIX ".EFI")
 target_include_directories(osloader PRIVATE ${CMAKE_SOURCE_DIR}/kernel/include)
 target_compile_options(osloader PRIVATE ${ONOOS_FREESTANDING_FLAGS} -fshort-wchar)
