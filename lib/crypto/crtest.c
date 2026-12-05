@@ -11,6 +11,7 @@
 #include <onoos/cr.h>
 
 #include "crpq.h"
+#include "crhbs_kat.h"
 #include "monocypher.h"
 
 // mldsa-native / mlkem-native v2.1.0 examples/monolithic_build_multilevel:
@@ -400,6 +401,21 @@ static void TestMlKem(void)
     CrFree(Mem, HNeed);
 }
 
+static void TestHashBased(void)
+{
+    static const char Msg[] = HBS_KAT_MESSAGE;
+    bool Ok = CrSignatureVerify(ONO_ALG_HSS_LMS_SHA256, HssKatPublicKey, sizeof(HssKatPublicKey), "kat", 3, Msg,
+                                sizeof(Msg) - 1, HssKatSignature, sizeof(HssKatSignature)) == CR_OK &&
+              CrSignatureVerify(ONO_ALG_HSS_LMS_SHA256, HssKatPublicKey, sizeof(HssKatPublicKey), "kaT", 3, Msg,
+                                sizeof(Msg) - 1, HssKatSignature, sizeof(HssKatSignature)) == CR_BAD_SIGNATURE;
+    Report(Ok, "crypto: HSS/LMS-SHA256 verification (H5, W8), other context refused");
+    Ok = CrSignatureVerify(ONO_ALG_XMSS_SHA2_256, XmssKatPublicKey, sizeof(XmssKatPublicKey), "kat", 3, Msg,
+                           sizeof(Msg) - 1, XmssKatSignature, sizeof(XmssKatSignature)) == CR_OK &&
+         CrSignatureVerify(ONO_ALG_XMSS_SHA2_256, XmssKatPublicKey, sizeof(XmssKatPublicKey), "kat", 3, Msg,
+                           sizeof(Msg) - 2, XmssKatSignature, sizeof(XmssKatSignature)) == CR_BAD_SIGNATURE;
+    Report(Ok, "crypto: XMSS-SHA2_10_256 verification, other message refused");
+}
+
 static void TestRandom(void)
 {
     uint8_t A[64], B[64];
@@ -417,6 +433,7 @@ const char *CrRunSelfTests(void (*ReportCallback)(bool Ok, const char *What))
     TestSymmetric();
     TestMlDsa();
     TestMlKem();
+    TestHashBased();
     TestRandom();
     ReportFn = NULL;
     return Failed;

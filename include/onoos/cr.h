@@ -115,6 +115,54 @@ CR_STATUS CrSignatureVerify(ONO_CRYPT_ALG Alg, const uint8_t *PublicKey, size_t 
                             const void *Context, size_t ContextLength, const void *Message, size_t Length,
                             const uint8_t *Signature, size_t SignatureSize);
 
+// Stateful hash-based signatures (lib/crypto/crhbs.c), also reachable through
+// CrSignatureVerify with ONO_ALG_HSS_LMS_SHA256 and ONO_ALG_XMSS_SHA2_256.
+// Their signature size depends on the parameter set in the public key.
+#define CR_LMS_SHA256_M32_H5    5u      // RFC 8554 typecodes
+#define CR_LMS_SHA256_M32_H10   6u
+#define CR_LMS_SHA256_M32_H15   7u
+#define CR_LMS_SHA256_M32_H20   8u
+#define CR_LMS_SHA256_M32_H25   9u
+#define CR_LMOTS_SHA256_N32_W1  1u
+#define CR_LMOTS_SHA256_N32_W2  2u
+#define CR_LMOTS_SHA256_N32_W4  3u
+#define CR_LMOTS_SHA256_N32_W8  4u
+#define CR_XMSS_SHA2_10_256     1u      // RFC 8391 OIDs
+#define CR_XMSS_SHA2_16_256     2u
+#define CR_XMSS_SHA2_20_256     3u
+#define CR_LMS_PUBLIC_KEY_SIZE  56      // type, OTS type, I, T[1]
+#define CR_HSS_PUBLIC_KEY_SIZE  60      // levels || LMS public key
+#define CR_XMSS_PUBLIC_KEY_SIZE 68      // OID, root, SEED
+#define CR_HBS_MAX_SIGNATURE_SIZE (128u * 1024u)
+
+CR_STATUS CrHbsVerify(ONO_CRYPT_ALG Alg, const uint8_t *PublicKey, size_t PublicKeySize, const void *Context,
+                      size_t ContextLength, const void *Message, size_t Length, const uint8_t *Signature,
+                      size_t SignatureSize);
+size_t CrHssSignatureSize(uint32_t Levels, const uint32_t *LmsTypes, const uint32_t *OtsTypes);   // 0 if invalid
+size_t CrXmssSignatureSize(uint32_t Oid);
+
+#ifdef ONOOS_CRYPTO_SIGNING
+// Host-side stateful signers. A 32-byte master seed is the whole private key;
+// the caller keeps the next unused Index and must NEVER sign twice with the
+// same one (that reveals one-time key material). Heights up to 15 (HSS
+// level) and 16 (XMSS): the trees are recomputed for each signature.
+typedef struct {
+    uint32_t Levels;
+    uint32_t LmsTypes[8];
+    uint32_t OtsTypes[8];
+} CR_HSS_PARAMS;
+CR_STATUS CrHssKeyPair(const CR_HSS_PARAMS *Params, const uint8_t Master[32], uint8_t PublicKey[CR_HSS_PUBLIC_KEY_SIZE]);
+CR_STATUS CrHssSign(const CR_HSS_PARAMS *Params, const uint8_t Master[32], uint64_t Index, const void *Context,
+                    size_t ContextLength, const void *Message, size_t Length, uint8_t *Signature,
+                    size_t SignatureSize);
+CR_STATUS CrLmsPublicKeyFromSeed(uint32_t LmsType, uint32_t OtsType, const uint8_t I[16], const uint8_t Seed[32],
+                                 uint8_t PublicKey[CR_LMS_PUBLIC_KEY_SIZE]);
+CR_STATUS CrXmssKeyPair(uint32_t Oid, const uint8_t Master[32], uint8_t PublicKey[CR_XMSS_PUBLIC_KEY_SIZE]);
+CR_STATUS CrXmssSign(uint32_t Oid, const uint8_t Master[32], uint32_t Index, const void *Context,
+                     size_t ContextLength, const void *Message, size_t Length, uint8_t *Signature,
+                     size_t SignatureSize);
+#endif
+
 #ifdef ONOOS_CRYPTO_SIGNING
 // Key pair from a 32-byte seed (the seed is the secret to store).
 CR_STATUS CrSignatureKeyPairFromSeed(ONO_CRYPT_ALG Alg, const uint8_t Seed[32], uint8_t *PublicKey,

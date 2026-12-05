@@ -40,8 +40,12 @@ typedef uint16_t ONO_CRYPT_ALG;
 #define ONO_ALG_ML_DSA_44           0x0102u   // reserved (FIPS 204, category 2)
 #define ONO_ALG_ML_DSA_65           0x0103u   // FIPS 204, category 3
 #define ONO_ALG_ML_DSA_87           0x0104u   // FIPS 204, category 5
-#define ONO_ALG_LMS_SHA256_M32_H20  0x0110u   // reserved: RFC 8554 / SP 800-208, firmware
-#define ONO_ALG_XMSS_SHA2_20_256    0x0111u   // reserved: RFC 8391 / SP 800-208, firmware
+#define ONO_ALG_HSS_LMS_SHA256      0x0110u   // HSS/LMS SHA-256 M32 (RFC 8554 / SP 800-208): firmware;
+                                              // tree heights and W are encoded in the key
+#define ONO_ALG_XMSS_SHA2_256       0x0111u   // XMSS-SHA2_{10,16,20}_256 (RFC 8391 / SP 800-208): firmware;
+                                              // the parameter set is the OID in the key
+#define ONO_ALG_LMS_SHA256_M32_H20  ONO_ALG_HSS_LMS_SHA256   // earlier names of the same identifiers
+#define ONO_ALG_XMSS_SHA2_20_256    ONO_ALG_XMSS_SHA2_256
 #define ONO_ALG_SLH_DSA_SHA2_128S   0x0120u   // reserved: FIPS 205
 
 // Key encapsulation / agreement

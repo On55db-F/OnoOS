@@ -37,6 +37,9 @@ CR_STATUS CrSignatureVerify(ONO_CRYPT_ALG Alg, const uint8_t *PublicKey, size_t 
                             const void *Context, size_t ContextLength, const void *Message, size_t Length,
                             const uint8_t *Signature, size_t SignatureSize)
 {
+    if (Alg == ONO_ALG_HSS_LMS_SHA256 || Alg == ONO_ALG_XMSS_SHA2_256)   // variable-size signatures
+        return CrHbsVerify(Alg, PublicKey, PublicKeySize, Context, ContextLength, Message, Length, Signature,
+                           SignatureSize);
     const CR_ALG_INFO *Info = CrGetAlgorithmInfo(Alg);
     if (!Info || !Info->PublicKeySize || Info->SharedSecretSize)
         return CR_NOT_SUPPORTED;

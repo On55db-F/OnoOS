@@ -227,6 +227,83 @@ static void AesCrossCheck(void)
     free(S);
 }
 
+// Hash-based signatures: HSS/LMS (one and two levels) and XMSS round trips,
+// then the usual forgeries.
+static void HashBasedTests(void)
+{
+    static const char Msg[] = "OnoOS firmware image";
+    // RFC 8554 appendix F, test case 2: the top-level tree (H10, W4) rebuilt
+    // from its SEED and I must give the published root K.
+    static const uint8_t Tc2Seed[32] = {
+        0x55, 0x8b, 0x89, 0x66, 0xc4, 0x8a, 0xe9, 0xcb, 0x89, 0x8b, 0x42, 0x3c, 0x83, 0x44, 0x3a, 0xae,
+        0x01, 0x4a, 0x72, 0xf1, 0xb1, 0xab, 0x5c, 0xc8, 0x5c, 0xf1, 0xd8, 0x92, 0x90, 0x3b, 0x54, 0x39 };
+    static const uint8_t Tc2I[16] = {
+        0xd0, 0x8f, 0xab, 0xd4, 0xa2, 0x09, 0x1f, 0xf0, 0xa8, 0xcb, 0x4e, 0xd8, 0x34, 0xe7, 0x45, 0x34 };
+    static const uint8_t Tc2K[32] = {
+        0x32, 0xa5, 0x88, 0x85, 0xcd, 0x9b, 0xa0, 0x43, 0x12, 0x35, 0x46, 0x6b, 0xff, 0x96, 0x51, 0xc6,
+        0xc9, 0x21, 0x24, 0x40, 0x4d, 0x45, 0xfa, 0x53, 0xcf, 0x16, 0x1c, 0x28, 0xf1, 0xad, 0x5a, 0x8e };
+    uint8_t Tc2Pub[CR_LMS_PUBLIC_KEY_SIZE];
+    Check(CrLmsPublicKeyFromSeed(CR_LMS_SHA256_M32_H10, CR_LMOTS_SHA256_N32_W4, Tc2I, Tc2Seed, Tc2Pub) == CR_OK &&
+              !memcmp(Tc2Pub + 24, Tc2K, 32),
+          "hbs: LMS key generation matches RFC 8554 test case 2 (H10, W4 root)");
+    uint8_t Master[32];
+    CrRandomBytes(Master, sizeof(Master));
+
+    CR_HSS_PARAMS Sets[] = {
+        { 1, { CR_LMS_SHA256_M32_H5 }, { CR_LMOTS_SHA256_N32_W8 } },
+        { 2, { CR_LMS_SHA256_M32_H5, CR_LMS_SHA256_M32_H5 }, { CR_LMOTS_SHA256_N32_W4, CR_LMOTS_SHA256_N32_W8 } },
+        { 1, { CR_LMS_SHA256_M32_H5 }, { CR_LMOTS_SHA256_N32_W1 } },
+    };
+    for (size_t n = 0; n < sizeof(Sets) / sizeof(Sets[0]); n++) {
+        const CR_HSS_PARAMS *P = &Sets[n];
+        uint8_t Pk[CR_HSS_PUBLIC_KEY_SIZE];
+        size_t Size = CrHssSignatureSize(P->Levels, P->LmsTypes, P->OtsTypes);
+        uint8_t *Sig = malloc(Size), *Sig2 = malloc(Size);
+        uint64_t Index = P->Levels == 2 ? 37 : 9;
+        bool Ok = Size && CrHssKeyPair(P, Master, Pk) == CR_OK &&
+                  CrHssSign(P, Master, Index, "fw", 2, Msg, sizeof(Msg), Sig, Size) == CR_OK &&
+                  CrHssSign(P, Master, Index + 1, "fw", 2, Msg, sizeof(Msg), Sig2, Size) == CR_OK &&
+                  CrSignatureVerify(ONO_ALG_HSS_LMS_SHA256, Pk, sizeof(Pk), "fw", 2, Msg, sizeof(Msg), Sig, Size) == CR_OK &&
+                  CrSignatureVerify(ONO_ALG_HSS_LMS_SHA256, Pk, sizeof(Pk), "fw", 2, Msg, sizeof(Msg), Sig2, Size) == CR_OK;
+        bool Bad = CrSignatureVerify(ONO_ALG_HSS_LMS_SHA256, Pk, sizeof(Pk), "fW", 2, Msg, sizeof(Msg), Sig, Size) == CR_BAD_SIGNATURE &&
+                   CrSignatureVerify(ONO_ALG_HSS_LMS_SHA256, Pk, sizeof(Pk), "fw", 2, Msg, sizeof(Msg) - 1, Sig, Size) == CR_BAD_SIGNATURE &&
+                   CrSignatureVerify(ONO_ALG_HSS_LMS_SHA256, Pk, sizeof(Pk), "fw", 2, Msg, sizeof(Msg), Sig, Size - 1) == CR_BAD_SIGNATURE;
+        for (size_t Pos = 0; Pos < Size && Bad; Pos += 97) {
+            Sig[Pos] ^= 0x40;
+            Bad = CrSignatureVerify(ONO_ALG_HSS_LMS_SHA256, Pk, sizeof(Pk), "fw", 2, Msg, sizeof(Msg), Sig, Size) != CR_OK;
+            Sig[Pos] ^= 0x40;
+        }
+        Pk[40] ^= 1;
+        Bad = Bad && CrSignatureVerify(ONO_ALG_HSS_LMS_SHA256, Pk, sizeof(Pk), "fw", 2, Msg, sizeof(Msg), Sig, Size) == CR_BAD_SIGNATURE;
+        char Name[128];
+        snprintf(Name, sizeof(Name), "hbs: HSS L=%u (%u-byte signatures) sign/verify, tampering refused", P->Levels, (unsigned)Size);
+        Check(Ok && Bad, Name);
+        free(Sig);
+        free(Sig2);
+    }
+    uint64_t Over = 32;
+    uint8_t Pk[CR_HSS_PUBLIC_KEY_SIZE], Small[4096];
+    Check(CrHssSign(&Sets[0], Master, Over, NULL, 0, Msg, 1, Small, CrHssSignatureSize(1, Sets[0].LmsTypes, Sets[0].OtsTypes)) == CR_INVALID_PARAMETER,
+          "hbs: HSS refuses an index past the end of the key");
+    (void)Pk;
+
+    uint8_t Xpk[CR_XMSS_PUBLIC_KEY_SIZE];
+    size_t Xs = CrXmssSignatureSize(CR_XMSS_SHA2_10_256);
+    uint8_t *Xsig = malloc(Xs);
+    bool Ok = Xs == 2500 && CrXmssKeyPair(CR_XMSS_SHA2_10_256, Master, Xpk) == CR_OK &&
+              CrXmssSign(CR_XMSS_SHA2_10_256, Master, 1000, "fw", 2, Msg, sizeof(Msg), Xsig, Xs) == CR_OK &&
+              CrSignatureVerify(ONO_ALG_XMSS_SHA2_256, Xpk, sizeof(Xpk), "fw", 2, Msg, sizeof(Msg), Xsig, Xs) == CR_OK;
+    bool Bad = CrSignatureVerify(ONO_ALG_XMSS_SHA2_256, Xpk, sizeof(Xpk), "fw", 2, Msg, sizeof(Msg) - 1, Xsig, Xs) == CR_BAD_SIGNATURE &&
+               CrSignatureVerify(ONO_ALG_XMSS_SHA2_256, Xpk, sizeof(Xpk), "fw", 2, Msg, sizeof(Msg), Xsig, Xs - 32) == CR_BAD_SIGNATURE;
+    for (size_t Pos = 0; Pos < Xs && Bad; Pos += 101) {
+        Xsig[Pos] ^= 2;
+        Bad = CrSignatureVerify(ONO_ALG_XMSS_SHA2_256, Xpk, sizeof(Xpk), "fw", 2, Msg, sizeof(Msg), Xsig, Xs) != CR_OK;
+        Xsig[Pos] ^= 2;
+    }
+    Check(Ok && Bad, "hbs: XMSS-SHA2_10_256 sign/verify (index 1000), tampering refused");
+    free(Xsig);
+}
+
 int main(void)
 {
     printf("crypto provider self-tests:\n");
@@ -234,6 +311,7 @@ int main(void)
     RoundTrips();
     VolumeTests();
     AesCrossCheck();
+    HashBasedTests();
     if (Failed || Failures) {
         printf("crypto-test: %d failure(s)\n", Failures);
         return 1;
