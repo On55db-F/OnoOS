@@ -23,6 +23,7 @@
 #include <onoos/image.h>
 #include <onoos/ob.h>
 #include <onoos/se.h>
+#include <onoos/sb.h>
 
 #define PS_MIN_STACK        (64ULL << 10)
 #define PS_MAX_STACK        (256ULL << 20)
@@ -342,17 +343,32 @@ void PspInitializeCreate(void)
     KeInitializeMutex(&PspCreateMutex, 0);
 }
 
-static NTSTATUS CreateUserProcess(const char *ImageName, EPROCESS **OutProcess, ETHREAD **OutThread);
+static NTSTATUS CreateUserProcess(const char *ImageName, SB_SANDBOX *Sandbox, EPROCESS **OutProcess,
+                                  ETHREAD **OutThread);
 
 NTSTATUS PsCreateUserProcess(const char *ImageName, EPROCESS **OutProcess, ETHREAD **OutThread)
 {
+    return PsCreateSandboxedProcess(ImageName, NULL, OutProcess, OutThread);
+}
+
+NTSTATUS PsCreateSandboxedProcess(const char *ImageName, SB_SANDBOX *Sandbox, EPROCESS **OutProcess,
+                                  ETHREAD **OutThread)
+{
+    // A sandboxed creator's children stay in its sandbox: a different one
+    // would be a way out (docs/APP-SANDBOX.md, "Process tree").
+    SB_SANDBOX *Own = SbCurrentSandbox();
+    if (Own && Sandbox && Sandbox != Own)
+        return STATUS_ACCESS_DENIED;
+    if (!Sandbox)
+        Sandbox = Own;
     KeWaitForSingleObject(&PspCreateMutex, Executive, KernelMode, false, NULL);
-    NTSTATUS Status = CreateUserProcess(ImageName, OutProcess, OutThread);
+    NTSTATUS Status = CreateUserProcess(ImageName, Sandbox, OutProcess, OutThread);
     KeReleaseMutex(&PspCreateMutex, false);
     return Status;
 }
 
-static NTSTATUS CreateUserProcess(const char *ImageName, EPROCESS **OutProcess, ETHREAD **OutThread)
+static NTSTATUS CreateUserProcess(const char *ImageName, SB_SANDBOX *Sandbox, EPROCESS **OutProcess,
+                                  ETHREAD **OutThread)
 {
     static PSP_BUILD Build;   // large; serialised by PspCreateMutex
     EPROCESS *Process = NULL;
@@ -380,10 +396,20 @@ static NTSTATUS CreateUserProcess(const char *ImageName, EPROCESS **OutProcess, 
     // Security: the new process runs with a copy of its creator's primary
     // token (never an impersonation token, as documented for
     // CreateProcess); the process object is protected by that token's
-    // default DACL.
+    // default DACL. In an app sandbox, the token is the app's own (sb/),
+    // and protects itself too, so that only the app and SYSTEM open it.
     TOKEN *Creator = SeReferencePrimaryToken();
-    if (!NT_SUCCESS(Status = SeDuplicateToken(Creator, TokenPrimary, SecurityAnonymous, false, &Process->Token)) ||
-        !NT_SUCCESS(Status = ObAssignObjectSecurity(Process->Token, NULL, Creator, KernelMode)) ||
+    if (Sandbox) {
+        SbReferenceSandbox(Sandbox);
+        Process->Sandbox = Sandbox;
+        Process->SyscallFilter = Sandbox->SyscallFilter;
+        Status = SbCreateAppToken(Sandbox, Creator, &Process->Token);
+    } else {
+        Status = SeDuplicateToken(Creator, TokenPrimary, SecurityAnonymous, false, &Process->Token);
+    }
+    if (!NT_SUCCESS(Status) ||
+        !NT_SUCCESS(Status = ObAssignObjectSecurity(Process->Token, NULL, Sandbox ? Process->Token : Creator,
+                                                    KernelMode)) ||
         !NT_SUCCESS(Status = ObAssignObjectSecurity(Process, NULL, Process->Token, KernelMode))) {
         ObDereferenceObject(Creator);
         goto Fail;

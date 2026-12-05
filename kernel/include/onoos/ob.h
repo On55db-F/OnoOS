@@ -131,6 +131,7 @@ extern OBJECT_TYPE *ObpTypeObjectType;
 extern OBJECT_TYPE *ObpDirectoryObjectType;
 extern OBJECT_TYPE *ObpSymbolicLinkObjectType;
 extern OBJECT_DIRECTORY *ObpRootDirectoryObject;
+extern OBJECT_DIRECTORY *ObpBaseNamedObjectsDirectory;
 // Set by ps/ when it creates its types; used for NtCurrentProcess() and
 // NtCurrentThread() pseudo handles (the EPROCESS/ETHREAD start with the
 // KPROCESS/KTHREAD, so the current KPROCESS/KTHREAD pointer is the object).

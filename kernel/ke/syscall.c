@@ -132,6 +132,13 @@ void KiSystemServiceDispatch(KTRAP_FRAME *Frame)
         return;
     }
     Number = KiIndexNoSpeculation(Number, ONOOS_SYSTEM_SERVICE_COUNT);
+    // App Sandbox (sb/): a sandboxed process may call only the services of
+    // its profile. One load and one bit test; NULL for every other process.
+    const uint8_t *Filter = PsGetCurrentProcess()->SyscallFilter;
+    if (Filter && !(Filter[Number >> 3] & (1u << (Number & 7)))) {
+        Frame->Rax = (uint64_t)(int64_t)STATUS_ACCESS_DENIED;
+        return;
+    }
 
     const KI_SERVICE_ENTRY *Service = &KiServiceTable[Number];
     uint64_t A[ONOOS_MAX_SYSCALL_ARGUMENTS] = { Frame->R10, Frame->Rdx, Frame->R8, Frame->R9 };

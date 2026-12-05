@@ -22,6 +22,10 @@ typedef struct EPROCESS {
     bool AddressSpaceCreated;
     char ImageFileName[48];
     struct TOKEN *Token;            // primary access token (se/), referenced
+    // App Sandbox (sb/, docs/APP-SANDBOX.md): NULL when not sandboxed.
+    // Set at creation, never changed: children inherit it.
+    struct SB_SANDBOX *Sandbox;     // referenced
+    const uint8_t *SyscallFilter;   // Sandbox->SyscallFilter, read on every system call
 } EPROCESS;
 
 typedef struct ETHREAD {
@@ -57,6 +61,12 @@ void PsInitialize(LOADER_BLOCK *Lb);
 // PsThreadType; the caller holds one reference on each: wait on
 // &Thread->Tcb (or &Process->Pcb), then PsDeleteProcess drops them.
 NTSTATUS PsCreateUserProcess(const char *ImageName, EPROCESS **Process, ETHREAD **Thread);
+// The same in an app sandbox (sb.h). Sandbox NULL: the creator's own
+// sandbox, if it has one (a sandbox is never left).
+struct SB_SANDBOX;
+NTSTATUS PsCreateSandboxedProcess(const char *ImageName, struct SB_SANDBOX *Sandbox, EPROCESS **Process,
+                                  ETHREAD **Thread);
+NTSTATUS PsRunSandboxedProgram(const char *ImageName, struct SB_SANDBOX *Sandbox);
 void PsDeleteProcess(EPROCESS *Process, ETHREAD *Thread);
 NTSTATUS PsRunSystemPrograms(const char *ImageName, uint32_t Count, NTSTATUS *Statuses);
 // Starts onoinit and waits for it. Returns its exit status.

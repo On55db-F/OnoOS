@@ -140,12 +140,13 @@ add_custom_command(
             --kernel $<TARGET_FILE:onokrnl>
             --system-file $<TARGET_FILE:ntdll>
             --system-file $<TARGET_FILE:onoinit>
+            --system-file $<TARGET_FILE:onosbtest>
             ${ONOOS_ISO_DRIVERS}
             --warning ${CMAKE_SOURCE_DIR}/tools/iso/WARNING.txt
             --version ${PROJECT_VERSION}
             --work ${CMAKE_BINARY_DIR}/iso
             --output ${ONOOS_ISO}
-    DEPENDS onoshim osloader onokrnl ia32notice ntdll onoinit onotest
+    DEPENDS onoshim osloader onokrnl ia32notice ntdll onoinit onosbtest onotest
             ${CMAKE_SOURCE_DIR}/tools/mkiso.sh
             ${CMAKE_SOURCE_DIR}/tools/iso/WARNING.txt
     COMMENT "Building ${ONOOS_ISO_NAME}"
@@ -166,13 +167,14 @@ add_custom_command(
             --kernel $<TARGET_FILE:onokrnl>
             --system-file $<TARGET_FILE:ntdll>
             --system-file $<TARGET_FILE:onoinit>
+            --system-file $<TARGET_FILE:onosbtest>
             --system-file $<TARGET_FILE:onofuzz>
             ${ONOOS_ISO_DRIVERS}
             --warning ${CMAKE_SOURCE_DIR}/tools/iso/WARNING.txt
             --version ${PROJECT_VERSION}
             --work ${CMAKE_BINARY_DIR}/iso-fuzz
             --output ${ONOOS_FUZZ_ISO}
-    DEPENDS onoshim osloader onokrnl ia32notice ntdll onoinit onofuzz onotest
+    DEPENDS onoshim osloader onokrnl ia32notice ntdll onoinit onosbtest onofuzz onotest
             ${CMAKE_SOURCE_DIR}/tools/mkiso.sh
             ${CMAKE_SOURCE_DIR}/tools/iso/WARNING.txt
     COMMENT "Building ${ONOOS_FUZZ_ISO_NAME}"

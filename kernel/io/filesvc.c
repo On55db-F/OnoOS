@@ -26,6 +26,7 @@
 #include <onoos/ex.h>
 #include <onoos/mm.h>
 #include <onoos/ke.h>
+#include <onoos/sb.h>
 
 #define FILE_OBJECT_TAG  POOL_TAG('F', 'i', 'l', 'e')
 #define FILE_BUFFER_TAG  POOL_TAG('F', 'i', 'B', 'f')
@@ -138,7 +139,7 @@ static NTSTATUS OpenCommon(HANDLE *UserHandle, ACCESS_MASK DesiredAccess, const 
     else
         Status = NameToPath(Attributes->ObjectName, Path, sizeof(Path));
     ExReleaseObjectAttributes(&Captured);
-    if (!NT_SUCCESS(Status))
+    if (!NT_SUCCESS(Status) || !NT_SUCCESS(Status = SbCheckFilePath(Path)))
         return Status;
 
     IO_FILE *File;
@@ -155,7 +156,14 @@ static NTSTATUS OpenCommon(HANDLE *UserHandle, ACCESS_MASK DesiredAccess, const 
     if (NT_SUCCESS(Status = IoQueryFileInformation(File, FileStandardInformation, &Standard, sizeof(Standard))) &&
         !NT_SUCCESS(IoQueryFileInformation(File, FileBasicInformation, &Basic, sizeof(Basic))))
         Basic.FileAttributes = Standard.Directory ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+    // App Sandbox: its own data folder, system files read-only, the rest
+    // through the file broker (docs/APP-SANDBOX.md). Any right that changes
+    // the file counts as a write.
+    bool Modify = Access & (FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA | DELETE |
+                            WRITE_DAC | WRITE_OWNER);
     if (!NT_SUCCESS(Status))
+        ;
+    else if (!NT_SUCCESS(Status = SbCheckFileOpen(Key, Modify)))
         ;
     else if (MmIsPagingFile(Key))
         Status = STATUS_SHARING_VIOLATION;      // holds other processes' memory

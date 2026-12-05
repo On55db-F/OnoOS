@@ -60,6 +60,8 @@ add_executable(onokrnl
     se/impsvc.c
     se/logonsvc.c
     se/setest.c
+    sb/sandbox.c
+    sb/sbtest.c
     ${CMAKE_SOURCE_DIR}/dll/ntdll/rtlsec.c
     rtl/unicode.c
     ex/display.c

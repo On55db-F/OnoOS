@@ -7,6 +7,7 @@
 #include <onoos/ps.h>
 #include <onoos/mm.h>
 #include <onoos/se.h>
+#include <onoos/sb.h>
 
 #define PS_INITIAL_PROCESS "ONOINIT.EXE"
 
@@ -43,6 +44,7 @@ static void PspDeleteProcess(void *Object)
         MmDeleteProcessAddressSpace(&Process->Pcb);
     if (Process->Token)
         ObDereferenceObject(Process->Token);
+    SbDereferenceSandbox(Process->Sandbox);
 }
 
 static void PspDeleteThread(void *Object)
@@ -115,9 +117,15 @@ NTSTATUS PsRunInitialProcess(void)
 // returns its exit status, or the reason it could not start.
 NTSTATUS PsRunSystemProgram(const char *ImageName)
 {
+    return PsRunSandboxedProgram(ImageName, NULL);
+}
+
+// The same in an app sandbox (NULL: none).
+NTSTATUS PsRunSandboxedProgram(const char *ImageName, struct SB_SANDBOX *Sandbox)
+{
     EPROCESS *Process;
     ETHREAD *Thread;
-    NTSTATUS Status = PsCreateUserProcess(ImageName, &Process, &Thread);
+    NTSTATUS Status = PsCreateSandboxedProcess(ImageName, Sandbox, &Process, &Thread);
     if (!NT_SUCCESS(Status))
         return Status;
 

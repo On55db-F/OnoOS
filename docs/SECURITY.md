@@ -127,6 +127,10 @@ ntdll also exports the `Rtl*` routines of `rtlsec.h` (including `RtlAddAccessAll
 
 `tools/fuzz-host.sh` builds `tests/fuzz/fuzz_security` (descriptor capture, `SeAccessCheck`, `SeAccessCheckByType` over arbitrary object type trees, inheritance, query and set, on arbitrary tokens, restricted ones included) and `fuzz_rtlsec` with libFuzzer, ASan and UBSan. Seed inputs are versioned in `tests/fuzz/corpus/<target>/` (raw libFuzzer inputs, named by their SHA-1) and replayed before each run; the security seeds cover deep and invalid object type trees, object ACEs with restricted tokens, a LUA token's deny-only Administrators group with inheritance, and restricting SIDs that name a deny-only group.
 
+## App Sandbox
+
+Each installed application runs with its own SID, a restricted token, its own named-object directory and data folder, and explicit permissions; see [APP-SANDBOX.md](APP-SANDBOX.md).
+
 ## Code integrity
 
 Kernel-mode images (the kernel and every driver) must be signed; see

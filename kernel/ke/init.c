@@ -29,6 +29,9 @@ void KiRunMultiprocessorSelfTests(void);
 void ObRunSelfTests(void);
 void SeInitSystem(void);
 void SeRunSelfTests(void);
+void SbInitSystem(void);
+void SbRunSelfTests(void);
+void SbRunSandboxedProgramTest(void);
 const char *CrRunSelfTests(void (*Report)(bool Ok, const char *What));
 void CrSetBootEntropy(const uint8_t *Seed, size_t Length);   // crypto/crenv.c
 void CrZeroize(void *Buffer, size_t Length);
@@ -239,6 +242,7 @@ static void RunSelfTests(void)
     KiRunMultiprocessorSelfTests();
     ObRunSelfTests();
     SeRunSelfTests();
+    SbRunSelfTests();
     KdPrint("Control-flow guard self-tests:\n");
     KiGuardSelfTest(KiSelfTestCheck);
 }
@@ -315,6 +319,7 @@ static void KiPhase1Initialize(LOADER_BLOCK *Lb)
     ExInitializeWorkerThreads();
     ObInitSystem();
     SeInitSystem();
+    SbInitSystem();
     ExInitializeExecutiveObjects();
     MmInitSystemPhase1();   // section objects, working-set manager
 
@@ -348,6 +353,8 @@ static void KiPhase1Initialize(LOADER_BLOCK *Lb)
     NTSTATUS InitStatus = PsRunInitialProcess();
     if (!NT_SUCCESS(InitStatus))
         KeBugCheck(KE_STOP_SESSION_INIT_FAILED, (uint64_t)(uint32_t)InitStatus, 0, 0, 0);
+    // App Sandbox: a strict app checks its confinement from user mode.
+    SbRunSandboxedProgramTest();
     KiRunSyscallFuzzer();
 
     uint64_t InUse, Reserved, Count;
