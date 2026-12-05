@@ -56,7 +56,8 @@ Reading ReactOS source code and transcribing it, even with renamed variables or 
 OnoOS targets **x86-64 only** (decided 2026-12-04).
 
 - **No 32-bit code.** No 32-bit kernel, no 32-bit build, no native 32-bit user mode, no 32-bit drivers (64-bit Windows does not load them either).
-- **32-bit applications later**, through a WoW64-like layer: 64-bit kernel, 32-bit user-mode code in compatibility mode, system calls thunked to the 64-bit `ntdll`. This is **out of scope for now** and will not start before Phase 4 of the [roadmap](../ROADMAP.md). Until then, the PE loader refuses 32-bit images with a clear error.
+- **No 32-bit or 16-bit applications, ever** (decision of 2026-12-05). A WoW64-like layer would add a second user-mode ABI, compatibility-mode code paths and thunks in the system-call path: attack surface that OnoOS does not want. The PE loader refuses 32-bit images with a clear error, and there is no 16-bit (NTVDM-like) support.
+- **Compatibility is isolated, never trusted (principle, 2026-12-05).** The more Windows compatibility OnoOS gains (third-party drivers, legacy APIs, rich subsystems), the more those layers must run in user mode, with restricted tokens (`NtFilterToken`) or in sandboxes, so that a bug in a compatibility layer cannot reach the kernel. The kernel stays minimal, least privilege is the default, and every input crossing a boundary is checked.
 - **Why:** much less work (one build, one set of tests), one clean ABI (Microsoft x64 calling convention, 64-bit pointers, no `int 2e` or 32-bit system-call paths), and guaranteed hardware security: every supported CPU has the NX/XD bit, so no-execute protection is always enabled.
 
 ### CPU baseline
@@ -97,7 +98,7 @@ The kernel side (boot loader, kernel, HAL, drivers, system programs) is GPL-2.0-
 - Native API: `ntdll`
 - Win32 subsystem: `kernel32`/`kernelbase`, `user32`, `gdi32`, `win32k`
 - Graphics: GOP framebuffer and virtio-gpu in VMs first; then WDDM to load vendor x64 GPU drivers; DirectX via Vulkan translation (DXVK, VKD3D-Proton, subject to third-party approval)
-- Later, out of scope for now: WoW64-like layer for 32-bit applications
+- Never: WoW64-like layer for 32-bit applications, 16-bit support
 - Shell & system apps
 
 ## Privacy principles
