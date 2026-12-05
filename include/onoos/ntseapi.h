@@ -152,7 +152,12 @@ typedef struct {
 #define SYSTEM_AUDIT_OBJECT_ACE_TYPE     0x07
 #define ACCESS_ALLOWED_CALLBACK_ACE_TYPE 0x09
 #define ACCESS_DENIED_CALLBACK_ACE_TYPE  0x0A
+#define ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE 0x0B
+#define ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE  0x0C
+#define SYSTEM_AUDIT_CALLBACK_ACE_TYPE          0x0D
+#define SYSTEM_AUDIT_CALLBACK_OBJECT_ACE_TYPE   0x0F
 #define SYSTEM_MANDATORY_LABEL_ACE_TYPE  0x11
+#define SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE 0x12
 
 // AceFlags.
 #define OBJECT_INHERIT_ACE          0x01
@@ -215,6 +220,113 @@ _Static_assert(sizeof(OBJECT_TYPE_LIST) == 16, "x64 OBJECT_TYPE_LIST layout");
 #define ACCESS_PROPERTY_SET_GUID  1
 #define ACCESS_PROPERTY_GUID      2
 #define ACCESS_MAX_LEVEL          4
+
+// Callback ACEs (ACCESS_ALLOWED_CALLBACK_ACE and the others above) have the
+// layout of the plain or object ACE of the same kind, followed by
+// application data up to AceSize. Application data starting with
+// "artx" is a conditional expression ([MS-DTYP] 2.4.4.17), evaluated by
+// the access check; other application data is opaque to the kernel.
+#define CONDITIONAL_ACE_SIGNATURE 0x78747261u   // "artx", little endian
+
+// Conditional expression tokens ([MS-DTYP] 2.4.4.17.4 - 2.4.4.17.8).
+#define CONDITIONAL_TOKEN_PADDING        0x00
+#define CONDITIONAL_TOKEN_INT8           0x01   // QWORD value, BYTE sign, BYTE base
+#define CONDITIONAL_TOKEN_INT16          0x02
+#define CONDITIONAL_TOKEN_INT32          0x03
+#define CONDITIONAL_TOKEN_INT64          0x04
+#define CONDITIONAL_TOKEN_UNICODE_STRING 0x10   // DWORD byte length, UTF-16 characters
+#define CONDITIONAL_TOKEN_OCTET_STRING   0x18   // DWORD byte length, bytes
+#define CONDITIONAL_TOKEN_COMPOSITE      0x50   // DWORD byte length, literal tokens
+#define CONDITIONAL_TOKEN_SID            0x51   // DWORD byte length, SID
+#define CONDITIONAL_TOKEN_EQUALS         0x80
+#define CONDITIONAL_TOKEN_NOT_EQUALS     0x81
+#define CONDITIONAL_TOKEN_LESS           0x82
+#define CONDITIONAL_TOKEN_LESS_EQUAL     0x83
+#define CONDITIONAL_TOKEN_GREATER        0x84
+#define CONDITIONAL_TOKEN_GREATER_EQUAL  0x85
+#define CONDITIONAL_TOKEN_CONTAINS       0x86
+#define CONDITIONAL_TOKEN_EXISTS         0x87
+#define CONDITIONAL_TOKEN_ANY_OF         0x88
+#define CONDITIONAL_TOKEN_MEMBER_OF      0x89
+#define CONDITIONAL_TOKEN_DEVICE_MEMBER_OF 0x8A
+#define CONDITIONAL_TOKEN_MEMBER_OF_ANY  0x8B
+#define CONDITIONAL_TOKEN_DEVICE_MEMBER_OF_ANY 0x8C
+#define CONDITIONAL_TOKEN_NOT_EXISTS     0x8D
+#define CONDITIONAL_TOKEN_NOT_CONTAINS   0x8E
+#define CONDITIONAL_TOKEN_NOT_ANY_OF     0x8F
+#define CONDITIONAL_TOKEN_NOT_MEMBER_OF  0x90
+#define CONDITIONAL_TOKEN_NOT_DEVICE_MEMBER_OF 0x91
+#define CONDITIONAL_TOKEN_NOT_MEMBER_OF_ANY 0x92
+#define CONDITIONAL_TOKEN_NOT_DEVICE_MEMBER_OF_ANY 0x93
+#define CONDITIONAL_TOKEN_AND            0xA0
+#define CONDITIONAL_TOKEN_OR             0xA1
+#define CONDITIONAL_TOKEN_NOT            0xA2
+#define CONDITIONAL_TOKEN_LOCAL_ATTRIBUTE    0xF8  // DWORD byte length, UTF-16 name
+#define CONDITIONAL_TOKEN_USER_ATTRIBUTE     0xF9
+#define CONDITIONAL_TOKEN_RESOURCE_ATTRIBUTE 0xFA
+#define CONDITIONAL_TOKEN_DEVICE_ATTRIBUTE   0xFB
+
+// Security attributes (claims): CLAIM_SECURITY_ATTRIBUTES_INFORMATION and
+// the relative form kept in SYSTEM_RESOURCE_ATTRIBUTE_ACEs (Microsoft
+// Learn, CLAIM_SECURITY_ATTRIBUTE_V1 / CLAIM_SECURITY_ATTRIBUTE_RELATIVE_V1).
+#define CLAIM_SECURITY_ATTRIBUTE_TYPE_INT64        0x0001
+#define CLAIM_SECURITY_ATTRIBUTE_TYPE_UINT64       0x0002
+#define CLAIM_SECURITY_ATTRIBUTE_TYPE_STRING       0x0003
+#define CLAIM_SECURITY_ATTRIBUTE_TYPE_FQBN         0x0004
+#define CLAIM_SECURITY_ATTRIBUTE_TYPE_SID          0x0005
+#define CLAIM_SECURITY_ATTRIBUTE_TYPE_BOOLEAN      0x0006
+#define CLAIM_SECURITY_ATTRIBUTE_TYPE_OCTET_STRING 0x0010
+
+#define CLAIM_SECURITY_ATTRIBUTE_NON_INHERITABLE      0x0001u
+#define CLAIM_SECURITY_ATTRIBUTE_VALUE_CASE_SENSITIVE 0x0002u
+#define CLAIM_SECURITY_ATTRIBUTE_USE_FOR_DENY_ONLY    0x0004u
+#define CLAIM_SECURITY_ATTRIBUTE_DISABLED_BY_DEFAULT  0x0008u
+#define CLAIM_SECURITY_ATTRIBUTE_DISABLED             0x0010u
+#define CLAIM_SECURITY_ATTRIBUTE_MANDATORY            0x0020u
+#define CLAIM_SECURITY_ATTRIBUTE_VALID_FLAGS          0x003Fu
+
+#define CLAIM_SECURITY_ATTRIBUTES_INFORMATION_VERSION_V1 1
+
+typedef struct {
+    void *pValue;
+    uint32_t ValueLength;
+} CLAIM_SECURITY_ATTRIBUTE_OCTET_STRING_VALUE;
+
+typedef struct {
+    WCHAR *Name;
+    uint16_t ValueType;
+    uint16_t Reserved;
+    uint32_t Flags;
+    uint32_t ValueCount;
+    union {
+        int64_t *pInt64;
+        uint64_t *pUint64;
+        WCHAR **ppString;
+        CLAIM_SECURITY_ATTRIBUTE_OCTET_STRING_VALUE *pOctetString;
+    } Values;
+} CLAIM_SECURITY_ATTRIBUTE_V1;
+_Static_assert(sizeof(CLAIM_SECURITY_ATTRIBUTE_V1) == 32, "x64 CLAIM_SECURITY_ATTRIBUTE_V1 layout");
+
+typedef struct {
+    uint16_t Version;
+    uint16_t Reserved;
+    uint32_t AttributeCount;
+    CLAIM_SECURITY_ATTRIBUTE_V1 *pAttributeV1;
+} CLAIM_SECURITY_ATTRIBUTES_INFORMATION;
+_Static_assert(sizeof(CLAIM_SECURITY_ATTRIBUTES_INFORMATION) == 16, "x64 CLAIM_SECURITY_ATTRIBUTES_INFORMATION layout");
+
+// In a SYSTEM_RESOURCE_ATTRIBUTE_ACE, after the SID: offsets are from the
+// start of this structure. Integer values are 8 bytes at their offset,
+// strings NUL-terminated UTF-16, SIDs and octet strings a DWORD length then
+// the bytes.
+typedef struct {
+    uint32_t Name;
+    uint16_t ValueType;
+    uint16_t Reserved;
+    uint32_t Flags;
+    uint32_t ValueCount;
+    uint32_t Values[1];
+} CLAIM_SECURITY_ATTRIBUTE_RELATIVE_V1;
 
 // Mask of a SYSTEM_MANDATORY_LABEL_ACE: the integrity policy.
 #define SYSTEM_MANDATORY_LABEL_NO_WRITE_UP     0x1u
@@ -293,6 +405,7 @@ typedef uint32_t SECURITY_INFORMATION;
 #define DACL_SECURITY_INFORMATION              0x00000004u
 #define SACL_SECURITY_INFORMATION              0x00000008u
 #define LABEL_SECURITY_INFORMATION             0x00000010u
+#define ATTRIBUTE_SECURITY_INFORMATION         0x00000020u
 #define PROTECTED_DACL_SECURITY_INFORMATION    0x80000000u
 #define PROTECTED_SACL_SECURITY_INFORMATION    0x40000000u
 #define UNPROTECTED_DACL_SECURITY_INFORMATION  0x20000000u

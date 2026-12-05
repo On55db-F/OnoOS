@@ -11,6 +11,7 @@
 #include <onoos/se.h>
 #include <onoos/ex.h>
 #include <onoos/ps.h>
+#include "sep.h"
 
 void KiSelfTestCheck(bool Ok, const char *What);
 #define Check KiSelfTestCheck
@@ -764,6 +765,276 @@ static void TestAppContainer(TOKEN *User)
     ObDereferenceObject(Box);
 }
 
+// --- Conditional ACEs ------------------------------------------------------------------
+
+typedef struct {
+    uint8_t Data[256];
+    uint32_t Length;
+} EXPR;
+
+static void Put(EXPR *E, const void *P, uint32_t N)
+{
+    if (E->Length + N <= sizeof(E->Data)) {
+        memcpy(E->Data + E->Length, P, N);
+        E->Length += N;
+    }
+}
+
+static void PutU32(EXPR *E, uint32_t V)
+{
+    Put(E, &V, 4);
+}
+
+static void Begin(EXPR *E)
+{
+    E->Length = 0;
+    PutU32(E, CONDITIONAL_ACE_SIGNATURE);
+}
+
+static void Op(EXPR *E, uint8_t T)
+{
+    Put(E, &T, 1);
+}
+
+static void Text(EXPR *E, uint8_t Token, const char *S)
+{
+    uint32_t N = (uint32_t)strlen(S);
+    Op(E, Token);
+    PutU32(E, 2 * N);
+    for (uint32_t i = 0; i < N; i++) {
+        uint8_t W[2] = { (uint8_t)S[i], 0 };
+        Put(E, W, 2);
+    }
+}
+
+static void Int(EXPR *E, int64_t V)
+{
+    Op(E, CONDITIONAL_TOKEN_INT64);
+    Put(E, &V, 8);
+    uint8_t SignBase[2] = { V < 0 ? 2 : 3, 2 };
+    if (V < 0) {
+        int64_t M = -V;
+        E->Length -= 8;
+        Put(E, &M, 8);
+    }
+    Put(E, SignBase, 2);
+}
+
+static void SidLiteral(EXPR *E, PSID Sid)
+{
+    Op(E, CONDITIONAL_TOKEN_SID);
+    PutU32(E, RtlLengthSid(Sid));
+    Put(E, Sid, RtlLengthSid(Sid));
+}
+
+// Appends a callback ACE (Type) with Data after the SID.
+static void AddCallbackAce(ACL *Acl, uint8_t Type, uint8_t Flags, ACCESS_MASK Mask, PSID Sid, const void *Data,
+                           uint32_t Length)
+{
+    uint32_t End = sizeof(ACL);
+    for (uint16_t i = 0; i < Acl->AceCount; i++)
+        End += ((ACE_HEADER *)((uint8_t *)Acl + End))->AceSize;
+    uint32_t Size = (8 + RtlLengthSid(Sid) + Length + 3) & ~3u;
+    if (End + Size > Acl->AclSize)
+        return Check(false, "se: test ACL too small");
+    ACCESS_ALLOWED_ACE *Ace = (ACCESS_ALLOWED_ACE *)((uint8_t *)Acl + End);
+    memset(Ace, 0, Size);
+    Ace->Header.AceType = Type;
+    Ace->Header.AceFlags = Flags;
+    Ace->Header.AceSize = (uint16_t)Size;
+    Ace->Mask = Mask;
+    memcpy(&Ace->SidStart, Sid, RtlLengthSid(Sid));
+    memcpy((uint8_t *)&Ace->SidStart + RtlLengthSid(Sid), Data, Length);
+    Acl->AceCount++;
+}
+
+static bool CondAllowed(const EXPR *E, bool Deny, TOKEN *Token, ACL *Sacl)
+{
+    uint8_t B[512];
+    ACL *Dacl = NewAcl(B, sizeof(B));
+    if (Deny) {
+        AddCallbackAce(Dacl, ACCESS_DENIED_CALLBACK_ACE_TYPE, 0, EVENT_QUERY_STATE, SeWorldSid, E->Data, E->Length);
+        RtlAddAccessAllowedAce(Dacl, ACL_REVISION, EVENT_ALL_ACCESS, SeWorldSid);
+    } else {
+        AddCallbackAce(Dacl, ACCESS_ALLOWED_CALLBACK_ACE_TYPE, 0, EVENT_QUERY_STATE, SeWorldSid, E->Data, E->Length);
+    }
+    PSECURITY_DESCRIPTOR Sd = MakeSd(SeAliasAdminsSid, Dacl, Sacl);
+    bool Ok = Allowed(Sd, Token, EVENT_QUERY_STATE);
+    SeReleaseSecurityDescriptor(Sd);
+    return Ok;
+}
+
+static const WCHAR NameProject[] = u"Project", NameClearance[] = u"Clearance", NameHidden[] = u"Hidden",
+                   NameDenyFlag[] = u"DenyFlag", ValueAlpha[] = u"Alpha", ValueBeta[] = u"Beta";
+
+static void TestConditionalAces(TOKEN *User)
+{
+    // Claims: Project = {Alpha, Beta}, Clearance = 3, Hidden (disabled),
+    // DenyFlag (deny only).
+    WCHAR *Strings[2] = { (WCHAR *)ValueAlpha, (WCHAR *)ValueBeta };
+    int64_t Three = 3, One = 1;
+    CLAIM_SECURITY_ATTRIBUTE_V1 A[4] = { 0 };
+    A[0].Name = (WCHAR *)NameProject;
+    A[0].ValueType = CLAIM_SECURITY_ATTRIBUTE_TYPE_STRING;
+    A[0].ValueCount = 2;
+    A[0].Values.ppString = Strings;
+    A[1].Name = (WCHAR *)NameClearance;
+    A[1].ValueType = CLAIM_SECURITY_ATTRIBUTE_TYPE_INT64;
+    A[1].ValueCount = 1;
+    A[1].Values.pInt64 = &Three;
+    A[2] = A[1];
+    A[2].Name = (WCHAR *)NameHidden;
+    A[2].Flags = CLAIM_SECURITY_ATTRIBUTE_DISABLED;
+    A[2].Values.pInt64 = &One;
+    A[3] = A[2];
+    A[3].Name = (WCHAR *)NameDenyFlag;
+    A[3].Flags = CLAIM_SECURITY_ATTRIBUTE_USE_FOR_DENY_ONLY;
+    CLAIM_SECURITY_ATTRIBUTES_INFORMATION Info = { CLAIM_SECURITY_ATTRIBUTES_INFORMATION_VERSION_V1, 0, 4, A };
+    TOKEN *Claimed = NULL;
+    SEP_CLAIMS *Claims = NULL;
+    if (!NT_SUCCESS(SeDuplicateToken(User, TokenPrimary, SecurityAnonymous, false, &Claimed)) ||
+        !NT_SUCCESS(SepCaptureClaims(&Info, KernelMode, &Claims)) || !Claims)
+        return Check(false, "se: token with security attributes");
+    SepSetTokenClaims(Claimed, Claims);
+    CLAIM_SECURITY_ATTRIBUTE_V1 Dup[2] = { A[1], A[1] };
+    CLAIM_SECURITY_ATTRIBUTES_INFORMATION Bad = { CLAIM_SECURITY_ATTRIBUTES_INFORMATION_VERSION_V1, 0, 2, Dup };
+    SEP_CLAIMS *Refused = NULL;
+    Check(SepCaptureClaims(&Bad, KernelMode, &Refused) == STATUS_INVALID_PARAMETER && !Refused,
+          "se: security attribute names are unique");
+
+    EXPR E;
+    // @User.Clearance >= 2
+    Begin(&E);
+    Text(&E, CONDITIONAL_TOKEN_USER_ATTRIBUTE, "clearance");
+    Int(&E, 2);
+    Op(&E, CONDITIONAL_TOKEN_GREATER_EQUAL);
+    Check(CondAllowed(&E, false, Claimed, NULL) && !CondAllowed(&E, false, User, NULL),
+          "se: conditional allow ACE: TRUE applies, a missing attribute (UNKNOWN) does not");
+    // @User.Project Contains "alpha"; Any_of {"Gamma", "Beta"}; == {"Alpha"}
+    Begin(&E);
+    Text(&E, CONDITIONAL_TOKEN_USER_ATTRIBUTE, "Project");
+    Text(&E, CONDITIONAL_TOKEN_UNICODE_STRING, "alpha");
+    Op(&E, CONDITIONAL_TOKEN_CONTAINS);
+    Check(CondAllowed(&E, false, Claimed, NULL), "se: Contains, strings compared without case");
+    EXPR Set;
+    Set.Length = 0;
+    Text(&Set, CONDITIONAL_TOKEN_UNICODE_STRING, "Gamma");
+    Text(&Set, CONDITIONAL_TOKEN_UNICODE_STRING, "Beta");
+    Begin(&E);
+    Text(&E, CONDITIONAL_TOKEN_USER_ATTRIBUTE, "Project");
+    Op(&E, CONDITIONAL_TOKEN_COMPOSITE);
+    PutU32(&E, Set.Length);
+    Put(&E, Set.Data, Set.Length);
+    Op(&E, CONDITIONAL_TOKEN_ANY_OF);
+    Check(CondAllowed(&E, false, Claimed, NULL), "se: Any_of a composite");
+    Begin(&E);
+    Text(&E, CONDITIONAL_TOKEN_USER_ATTRIBUTE, "Project");
+    Text(&E, CONDITIONAL_TOKEN_UNICODE_STRING, "Alpha");
+    Op(&E, CONDITIONAL_TOKEN_EQUALS);
+    Check(!CondAllowed(&E, false, Claimed, NULL), "se: a two-value set is not equal to one value");
+    // Deny if (@User.Missing == 1): UNKNOWN, so the deny applies.
+    Begin(&E);
+    Text(&E, CONDITIONAL_TOKEN_USER_ATTRIBUTE, "Missing");
+    Int(&E, 1);
+    Op(&E, CONDITIONAL_TOKEN_EQUALS);
+    Check(!CondAllowed(&E, true, Claimed, NULL), "se: conditional deny ACE: UNKNOWN denies");
+    // Deny if Not_Exists @User.Clearance: FALSE, the deny does not apply.
+    Begin(&E);
+    Text(&E, CONDITIONAL_TOKEN_USER_ATTRIBUTE, "Clearance");
+    Op(&E, CONDITIONAL_TOKEN_NOT_EXISTS);
+    Check(CondAllowed(&E, true, Claimed, NULL) && !CondAllowed(&E, true, User, NULL),
+          "se: conditional deny ACE: FALSE does not deny");
+    // Member_of {Users} && !(Member_of_Any {Guests}) (Guests is deny-only).
+    Begin(&E);
+    SidLiteral(&E, SeAliasUsersSid);
+    Op(&E, CONDITIONAL_TOKEN_MEMBER_OF);
+    SidLiteral(&E, SeAliasGuestsSid);
+    Op(&E, CONDITIONAL_TOKEN_MEMBER_OF_ANY);
+    Op(&E, CONDITIONAL_TOKEN_NOT);
+    Op(&E, CONDITIONAL_TOKEN_AND);
+    Check(CondAllowed(&E, false, User, NULL), "se: Member_of and logical operators");
+    // Disabled and deny-only attributes.
+    Begin(&E);
+    Text(&E, CONDITIONAL_TOKEN_LOCAL_ATTRIBUTE, "Hidden");
+    Op(&E, CONDITIONAL_TOKEN_EXISTS);
+    Check(!CondAllowed(&E, false, Claimed, NULL), "se: a disabled attribute does not exist");
+    Begin(&E);
+    Text(&E, CONDITIONAL_TOKEN_LOCAL_ATTRIBUTE, "DenyFlag");
+    Op(&E, CONDITIONAL_TOKEN_EXISTS);
+    Check(!CondAllowed(&E, false, Claimed, NULL) && !CondAllowed(&E, true, Claimed, NULL),
+          "se: a deny-only attribute is seen by deny ACEs only");
+    // Device attributes do not exist: never TRUE.
+    Begin(&E);
+    Text(&E, CONDITIONAL_TOKEN_DEVICE_ATTRIBUTE, "Managed");
+    Op(&E, CONDITIONAL_TOKEN_EXISTS);
+    Check(!CondAllowed(&E, false, Claimed, NULL), "se: no device attributes");
+
+    // Resource attributes: SACL "Secrecy" = 5 (relative form).
+    uint8_t Rel[64] = { 0 };
+    // Name at 24, value at 48: Name, Type, Reserved, Flags, Count, Values[1].
+    uint32_t Header[5] = { 24, CLAIM_SECURITY_ATTRIBUTE_TYPE_INT64, 0, 1, 48 };
+    memcpy(Rel, &Header[0], 4);
+    uint16_t Type = CLAIM_SECURITY_ATTRIBUTE_TYPE_INT64;
+    memcpy(Rel + 4, &Type, 2);
+    memcpy(Rel + 12, &Header[3], 4);
+    memcpy(Rel + 16, &Header[4], 4);
+    const char *Secrecy = "Secrecy";
+    for (int i = 0; Secrecy[i]; i++)
+        Rel[24 + 2 * i] = (uint8_t)Secrecy[i];
+    int64_t Five = 5;
+    memcpy(Rel + 48, &Five, 8);
+    uint8_t SaclBuffer[160];
+    ACL *Sacl = NewAcl(SaclBuffer, sizeof(SaclBuffer));
+    AddCallbackAce(Sacl, SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE, 0, 0, SeWorldSid, Rel, 56);
+    Check(RtlValidAcl(Sacl), "se: resource attribute ACE is valid");
+    Begin(&E);
+    Text(&E, CONDITIONAL_TOKEN_RESOURCE_ATTRIBUTE, "Secrecy");
+    Text(&E, CONDITIONAL_TOKEN_USER_ATTRIBUTE, "Clearance");
+    Op(&E, CONDITIONAL_TOKEN_LESS_EQUAL);
+    Check(!CondAllowed(&E, false, Claimed, Sacl), "se: resource attribute above the user's clearance");
+    Begin(&E);
+    Text(&E, CONDITIONAL_TOKEN_RESOURCE_ATTRIBUTE, "Secrecy");
+    Int(&E, 5);
+    Op(&E, CONDITIONAL_TOKEN_EQUALS);
+    Check(CondAllowed(&E, false, Claimed, Sacl), "se: resource attribute compared to a literal");
+
+    // Opaque callback data and malformed expressions fail closed.
+    static const uint8_t Opaque[4] = { 'o', 'n', 'o', '!' };
+    EXPR O;
+    O.Length = 4;
+    memcpy(O.Data, Opaque, 4);
+    Check(!CondAllowed(&O, false, Claimed, NULL) && !CondAllowed(&O, true, Claimed, NULL),
+          "se: opaque callback ACEs: allow never applies, deny always does");
+    Begin(&E);
+    Int(&E, 1);
+    Int(&E, 2);
+    Check(!CondAllowed(&E, false, Claimed, NULL) && !CondAllowed(&E, true, Claimed, NULL),
+          "se: a malformed expression is UNKNOWN");
+
+    // Copies keep the attributes; inheritance keeps the expression.
+    TOKEN *Copy = NULL;
+    Begin(&E);
+    Text(&E, CONDITIONAL_TOKEN_USER_ATTRIBUTE, "Clearance");
+    Int(&E, 3);
+    Op(&E, CONDITIONAL_TOKEN_EQUALS);
+    Check(NT_SUCCESS(SeDuplicateToken(Claimed, TokenImpersonation, SecurityImpersonation, false, &Copy)) &&
+              Copy->Claims == Claimed->Claims && CondAllowed(&E, false, Copy, NULL),
+          "se: duplicated tokens share their security attributes");
+    uint8_t B[512];
+    ACL *Parent = NewAcl(B, sizeof(B));
+    AddCallbackAce(Parent, ACCESS_ALLOWED_CALLBACK_ACE_TYPE, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                   GENERIC_READ, SeWorldSid, E.Data, E.Length);
+    PSECURITY_DESCRIPTOR ParentSd = MakeSd(SeAliasAdminsSid, Parent, NULL), Child = NULL;
+    Check(NT_SUCCESS(SeAssignSecurity(ParentSd, NULL, &Child, false, Claimed, &EventMapping, UserMode)) &&
+              Allowed(Child, Claimed, EVENT_QUERY_STATE) && !Allowed(Child, User, EVENT_QUERY_STATE),
+          "se: an inherited conditional ACE keeps its expression");
+    SeReleaseSecurityDescriptor(Child);
+    SeReleaseSecurityDescriptor(ParentSd);
+    if (Copy)
+        ObDereferenceObject(Copy);
+    ObDereferenceObject(Claimed);
+}
+
 void SeRunSelfTests(void)
 {
     if (!NT_SUCCESS(SeCreateLogonSession(&TestLogon))) {
@@ -784,6 +1055,7 @@ void SeRunSelfTests(void)
     TestImpersonationScope(User);
     TestNoClimb(User);
     TestAppContainer(User);
+    TestConditionalAces(User);
     ObDereferenceObject(Low);
     ObDereferenceObject(User);
     SeDeleteLogonSession(TestLogon);

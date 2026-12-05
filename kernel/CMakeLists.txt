@@ -61,6 +61,8 @@ add_executable(onokrnl
     se/impsvc.c
     se/logonsvc.c
     se/appcontainer.c
+    se/claims.c
+    se/condexpr.c
     se/setest.c
     sb/sandbox.c
     sb/sbtest.c

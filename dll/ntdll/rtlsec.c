@@ -103,7 +103,12 @@ static bool ValidAce(const ACE_HEADER *Ace, ULONG Room)
     case ACCESS_DENIED_ACE_TYPE:
     case SYSTEM_AUDIT_ACE_TYPE:
     case SYSTEM_ALARM_ACE_TYPE:
-    case SYSTEM_MANDATORY_LABEL_ACE_TYPE: {
+    case SYSTEM_MANDATORY_LABEL_ACE_TYPE:
+    case ACCESS_ALLOWED_CALLBACK_ACE_TYPE:
+    case ACCESS_DENIED_CALLBACK_ACE_TYPE:
+    case SYSTEM_AUDIT_CALLBACK_ACE_TYPE:
+    case SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE: {
+        // (Callback and resource attribute ACEs: application data follows.)
         // Fixed part, then a whole valid SID.
         if (Ace->AceSize < 8 + 8)
             return false;
@@ -114,7 +119,10 @@ static bool ValidAce(const ACE_HEADER *Ace, ULONG Room)
     }
     case ACCESS_ALLOWED_OBJECT_ACE_TYPE:
     case ACCESS_DENIED_OBJECT_ACE_TYPE:
-    case SYSTEM_AUDIT_OBJECT_ACE_TYPE: {
+    case SYSTEM_AUDIT_OBJECT_ACE_TYPE:
+    case ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE:
+    case ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE:
+    case SYSTEM_AUDIT_CALLBACK_OBJECT_ACE_TYPE: {
         // Header, mask, flags, the GUIDs the flags name, then a whole SID.
         if (Ace->AceSize < 12)
             return false;
@@ -130,8 +138,8 @@ static bool ValidAce(const ACE_HEADER *Ace, ULONG Room)
         return At + RtlLengthSid(Sid) <= Ace->AceSize;
     }
     default:
-        // Other types (callback ACEs, ...) are kept but never match anything
-        // in OnoOS's access check.
+        // Other types are kept but never match anything in OnoOS's access
+        // check.
         return true;
     }
 }

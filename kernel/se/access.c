@@ -34,6 +34,10 @@
 //   8. AppContainer tokens: one more pass with only the package SID, ALL
 //      APPLICATION PACKAGES (S-1-15-2-1, and S-1-15-2-2) and the enabled
 //      capabilities (se/appcontainer.c); a NULL DACL grants nothing there.
+//   9. Callback ACEs ([MS-DTYP] 2.4.4.17): a conditional ACE whose SID
+//      matches applies when its expression (se/condexpr.c) is TRUE for an
+//      allow ACE, not FALSE for a deny ACE. Expressions see the token's
+//      security attributes and the object's resource attributes.
 //
 // Object types (NtAccessCheckByType): the caller describes the object as a
 // tree of GUIDs (the object, its property sets, their properties). An
@@ -53,6 +57,7 @@
 // no-write-up's.
 
 #include <onoos/se.h>
+#include "sep.h"
 
 #define ACE_AT(Acl, Off) ((ACE_HEADER *)((uint8_t *)(Acl) + (Off)))
 #define ACCESS_TAG POOL_TAG('S', 'e', 'A', 'c')
@@ -93,6 +98,11 @@ static bool SidInToken(TOKEN *Token, PSID Sid, bool Deny, SEP_PASS Pass)
             return true;
     }
     return false;
+}
+
+bool SepSidInTokenPass(TOKEN *Token, PSID Sid, bool Deny, int Pass)
+{
+    return SidInToken(Token, Sid, Deny, (SEP_PASS)Pass);
 }
 
 // Token lock held.
@@ -197,12 +207,14 @@ static ACCESS_MASK IntegrityDenied(PSECURITY_DESCRIPTOR Sd, TOKEN *Token, const 
 
 static bool IsAllowType(uint8_t Type)
 {
-    return Type == ACCESS_ALLOWED_ACE_TYPE || Type == ACCESS_ALLOWED_OBJECT_ACE_TYPE;
+    return Type == ACCESS_ALLOWED_ACE_TYPE || Type == ACCESS_ALLOWED_OBJECT_ACE_TYPE ||
+           Type == ACCESS_ALLOWED_CALLBACK_ACE_TYPE || Type == ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE;
 }
 
 static bool IsDenyType(uint8_t Type)
 {
-    return Type == ACCESS_DENIED_ACE_TYPE || Type == ACCESS_DENIED_OBJECT_ACE_TYPE;
+    return Type == ACCESS_DENIED_ACE_TYPE || Type == ACCESS_DENIED_OBJECT_ACE_TYPE ||
+           Type == ACCESS_DENIED_CALLBACK_ACE_TYPE || Type == ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE;
 }
 
 static bool DaclHasOwnerRights(ACL *Dacl)
@@ -225,6 +237,7 @@ typedef struct {
     PSID Owner;
     PSID PrincipalSelf;                 // may be NULL
     ACL *Dacl;                          // NULL: no DACL or NULL DACL
+    ACL *Sacl;                          // resource attributes for conditional ACEs, or NULL
     const SE_OBJECT_TYPE_NODE *Nodes;   // NULL: a single node without a GUID
     uint32_t Count;
     const GENERIC_MAPPING *Mapping;
@@ -378,7 +391,7 @@ static void EvaluatePass(SEP_CHECK *C, ACCESS_MASK Wanted, SEP_PASS Pass, uint32
             continue;
         bool Deny = IsDenyType(H->AceType);
         if (!Deny && !IsAllowType(H->AceType))
-            continue;                               // callback ACEs and others: not supported
+            continue;                               // audit, label and other ACEs
 
         // Which nodes the ACE is about.
         int32_t Node = -1;
@@ -396,6 +409,17 @@ static void EvaluatePass(SEP_CHECK *C, ACCESS_MASK Wanted, SEP_PASS Pass, uint32
             Match = SidInToken(Token, Sid, Deny, Pass);
         if (!Match)
             continue;
+        if (RtlIsCallbackAceType(H->AceType)) {
+            // A conditional ACE applies when its expression is TRUE (allow)
+            // or not FALSE (deny). Opaque callback data is UNKNOWN: such an
+            // allow ACE never applies, such a deny ACE always does.
+            uint32_t Length;
+            const uint8_t *Data = RtlAceApplicationData(H, &Length);
+            SEP_COND_ENV Env = { Token, Token->Claims, C->Sacl, (int)Pass, Deny };
+            SEP_COND R = SepEvaluateCondition(Data, Length, &Env);
+            if (Deny ? R == SEP_COND_FALSE : R != SEP_COND_TRUE)
+                continue;
+        }
         // MAXIMUM_ALLOWED and ACCESS_SYSTEM_SECURITY are never granted by
         // an ACE (the latter needs SeSecurityPrivilege, checked earlier).
         // Found by tests/fuzz/fuzz_security: a DACL ACE listing them gave
@@ -517,6 +541,9 @@ NTSTATUS SeAccessCheckByType(PSECURITY_DESCRIPTOR Sd, PSID PrincipalSelf, TOKEN 
     if (!Present)
         C.Dacl = NULL;
     RtlGetOwnerSecurityDescriptor(Sd, &C.Owner, &Defaulted);
+    RtlGetSaclSecurityDescriptor(Sd, &Present, &C.Sacl, &Defaulted);
+    if (!Present)
+        C.Sacl = NULL;
 
     KIRQL Old;
     KeAcquireSpinLock(&Token->Lock, &Old);

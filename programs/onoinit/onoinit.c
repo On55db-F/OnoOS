@@ -1025,6 +1025,9 @@ NTSTATUS NtProcessStartup(ONOOS_PEB *Peb)
     if (!CheckAppContainers())
         return STATUS_UNSUCCESSFUL;
     Print("onoinit: security: AppContainer tokens, capabilities and derived SIDs work\n");
+    if (!CheckConditionalAces())
+        return STATUS_UNSUCCESSFUL;
+    Print("onoinit: security: token security attributes and conditional ACEs work\n");
 
     if (!CheckMitigations())
         return STATUS_UNSUCCESSFUL;

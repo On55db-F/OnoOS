@@ -90,7 +90,17 @@ NTSYSAPI NTSTATUS RtlAddAccessDeniedObjectAce(ACL *Acl, ULONG AceRevision, ULONG
 static inline bool RtlIsObjectAceType(uint8_t AceType)
 {
     return AceType == ACCESS_ALLOWED_OBJECT_ACE_TYPE || AceType == ACCESS_DENIED_OBJECT_ACE_TYPE ||
-           AceType == SYSTEM_AUDIT_OBJECT_ACE_TYPE;
+           AceType == SYSTEM_AUDIT_OBJECT_ACE_TYPE || AceType == ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE ||
+           AceType == ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE || AceType == SYSTEM_AUDIT_CALLBACK_OBJECT_ACE_TYPE;
+}
+// ACE types followed by application data (callback ACEs, and the resource
+// attribute ACE whose data is a CLAIM_SECURITY_ATTRIBUTE_RELATIVE_V1).
+static inline bool RtlIsCallbackAceType(uint8_t AceType)
+{
+    return AceType == ACCESS_ALLOWED_CALLBACK_ACE_TYPE || AceType == ACCESS_DENIED_CALLBACK_ACE_TYPE ||
+           AceType == ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE || AceType == ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE ||
+           AceType == SYSTEM_AUDIT_CALLBACK_ACE_TYPE || AceType == SYSTEM_AUDIT_CALLBACK_OBJECT_ACE_TYPE ||
+           AceType == SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE;
 }
 
 // Bytes before the SID in an ACE of this type and object flags.
@@ -111,6 +121,15 @@ static inline PSID RtlAceSid(const void *Ace)
     return (PSID)((uint8_t *)Ace + RtlAceSidOffset(H->AceType, Flags));
 }
 
+// The application data of a callback ACE (validated): what follows the SID.
+static inline const uint8_t *RtlAceApplicationData(const void *Ace, uint32_t *Length)
+{
+    const ACE_HEADER *H = (const ACE_HEADER *)Ace;
+    const SID *Sid = (const SID *)RtlAceSid(Ace);
+    uint32_t At = (uint32_t)((const uint8_t *)Sid - (const uint8_t *)Ace) + 8 + 4u * Sid->SubAuthorityCount;
+    *Length = H->AceSize > At ? H->AceSize - At : 0;
+    return (const uint8_t *)Ace + At;
+}
 // The object type GUID of an object ACE, or NULL if it has none.
 static inline const SE_GUID *RtlAceObjectType(const void *Ace)
 {

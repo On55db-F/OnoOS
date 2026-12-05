@@ -89,7 +89,7 @@ Objects keep a **self-relative descriptor with a reference count**, in `OBJECT_H
 
 **Object ACEs** (`ACCESS_ALLOWED_OBJECT_ACE`, `ACCESS_DENIED_OBJECT_ACE`, `SYSTEM_AUDIT_OBJECT_ACE`, in `ACL_REVISION_DS` ACLs) are kept, copied and inherited with their object type GUID. The kernel assigns security without an object type, so an inheritable object ACE that names an *inherited object type* never applies to the new object itself; a container passes it on, inherit-only.
 
-Not implemented yet: merging inherited ACEs into an explicit DACL (auto-inheritance), callback ACEs (kept, never match).
+Not implemented yet: merging inherited ACEs into an explicit DACL (auto-inheritance).
 
 ## The access check
 
@@ -108,6 +108,18 @@ Not implemented yet: merging inherited ACEs into an explicit DACL (auto-inherita
 **Object type trees** (`SeAccessCheckByType`, `NtAccessCheckByType`, `NtAccessCheckByTypeResultList`): the caller describes the object as a tree of GUIDs (`OBJECT_TYPE_LIST`, level 0 the object, then property sets and properties, up to level 4, in pre-order; malformed trees and duplicate GUIDs are refused, at most 256 nodes). The tree is evaluated without recursion: one pass with a fixed-size stack (one slot per level) records each node's parent and the end of its subtree, in arrays allocated once and bounded by the node count, so every later lookup is constant time and the work is linear in the size of the tree. An object ACE whose type is in the tree applies to that node: an **allow** to the node and everything below it, a **deny** to the node, everything below it **and every node above it**; a node whose children all hold a right holds it too. Plain ACEs and object ACEs without a type apply to the whole tree; object ACEs with a type that is not in the tree (or when no tree is given, as in `SeAccessCheck`) are skipped. The result-list form returns one result per node.
 
 **Kernel-mode callers are trusted**: no check unless they pass `OBJ_FORCE_ACCESS_CHECK`. User-mode requests are always checked.
+
+## Callback ACEs, conditional expressions and security attributes
+
+**Callback ACEs** (`ACCESS_ALLOWED_CALLBACK_ACE`, `ACCESS_DENIED_CALLBACK_ACE` and their object forms) carry application data after the SID. When that data starts with `artx`, it is a **conditional expression** in the binary format of [MS-DTYP] 2.4.4.17, evaluated by the access check (`kernel/se/condexpr.c`), so rules can depend on who the user is *and* on facts about the user and the object:
+
+- Operands: integer, string, octet string, SID and composite literals; **local** and **user** attributes (the token's security attributes); **resource** attributes (the `SYSTEM_RESOURCE_ATTRIBUTE_ACE`s of the object's SACL); device attributes (none on OnoOS, always unknown).
+- Operators: `==`, `!=`, `<`, `<=`, `>`, `>=`, `Contains`, `Any_of` and their negations, `Exists`/`Not_Exists`, `Member_of`, `Member_of_Any` and their negations (device forms: unknown), `&&`, `||`, `!`.
+- **Three-valued logic**: an expression is TRUE, FALSE or UNKNOWN (missing attribute, impossible comparison, malformed expression). An allow ACE applies only when TRUE; a deny ACE applies unless FALSE. A callback ACE whose data is not a conditional expression is opaque to the kernel: as an allow ACE it never applies, as a deny ACE it always does. Nothing unknown ever opens anything.
+- Bounds: no allocation, no recursion, a 16-entry operand stack, composites of at most 64 literals (not nested), every read checked against the ACE's end. Fuzzed by `tests/fuzz/fuzz_condexpr`, which also checks that the access check agrees with the evaluator.
+- OnoOS choices: strings compare without ASCII case unless the attribute is case sensitive; SIDs and octet strings only compare for equality; ordering a set is UNKNOWN; a disabled attribute is absent and a deny-only one is seen by deny ACEs only.
+
+**Security attributes** (claims) of a token are set with `NtSetInformationToken(TokenSecurityAttributes)` (`SeTcbPrivilege`; the whole set is replaced) and read with `NtQueryInformationToken(TokenSecurityAttributes)`, both as `CLAIM_SECURITY_ATTRIBUTES_INFORMATION` version 1 (integers, booleans, strings, SIDs and octet strings; FQBN values are refused). At most 64 attributes of 64 values, unique names of up to 256 characters. The kernel keeps them in one immutable block shared by the copies of a token. **Resource attributes** are read and changed with `ATTRIBUTE_SECURITY_INFORMATION` (`READ_CONTROL` / `WRITE_DAC`, no `SeSecurityPrivilege`). Callback and resource attribute ACEs are kept, copied and inherited with their data.
 
 ## Object manager
 
@@ -148,4 +160,4 @@ Kernel-mode images (the kernel and every driver) must be signed; see
 
 ## Not done yet
 
-A credential store and a real verifier for the LSA (with the crypto work), calling the LSA from other processes (LPC/ALPC), UAC consent prompts on top of linked tokens, dynamic context tracking for impersonation (copies are always static), callback ACEs and conditional expressions, auto-inheritance when a parent's DACL changes, auditing (deliberately absent).
+A credential store and a real verifier for the LSA (with the crypto work), calling the LSA from other processes (LPC/ALPC), UAC consent prompts on top of linked tokens, dynamic context tracking for impersonation (copies are always static), auto-inheritance when a parent's DACL changes, auditing (deliberately absent).

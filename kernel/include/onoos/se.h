@@ -70,6 +70,9 @@ typedef struct TOKEN {
     uint32_t AppContainerNumber;        // per-boot number of the package, 0 if none
     uint32_t CapabilityCount;
     SID_AND_ATTRIBUTES *Capabilities;   // S-1-15-3-*
+    // Security attributes (claims) seen by conditional ACEs: a shared,
+    // immutable, counted block (se/claims.c), swapped under Lock, or NULL.
+    struct SEP_CLAIMS *Claims;
 } TOKEN;
 
 #define SEP_TOKEN_WRITE_RESTRICTED  0x1u

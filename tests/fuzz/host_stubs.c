@@ -64,6 +64,14 @@ void ExFreePoolWithTag(void *Block, uint32_t Tag)
 }
 
 // The fuzzers are single-threaded; the lock only has to be balanced.
+LUID SeAllocateLuid(void)
+{
+    static uint64_t Next = 0x1000;
+    Next++;
+    LUID L = { (uint32_t)Next, (int32_t)(Next >> 32) };
+    return L;
+}
+
 void KeAcquireSpinLock(KSPIN_LOCK *Lock, KIRQL *OldIrql)
 {
     if (*(volatile uint64_t *)Lock) {

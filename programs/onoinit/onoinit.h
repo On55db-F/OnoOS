@@ -15,5 +15,6 @@ void Print(const char *Format, ...);
 
 // sectests.c
 bool CheckAppContainers(void);
+bool CheckConditionalAces(void);
 
 #endif

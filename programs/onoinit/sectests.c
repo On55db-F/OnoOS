@@ -111,3 +111,133 @@ bool CheckAppContainers(void)
     NtClose(Process);
     return true;
 }
+
+// --- Security attributes and conditional ACEs ------------------------------------------
+
+bool CheckConditionalAces(void)
+{
+    // The process token gets Clearance = 3 (SeTcbPrivilege: onoinit is SYSTEM).
+    HANDLE Token;
+    if (!NT_SUCCESS(NtOpenProcessToken(NtCurrentProcess(), TOKEN_ALL_ACCESS, &Token)))
+        TEST_FAIL("open the process token");
+    HANDLE Copy;
+    if (!NT_SUCCESS(NtDuplicateToken(Token, TOKEN_ALL_ACCESS, NULL, false, TokenPrimary, &Copy)))
+        TEST_FAIL("copy the process token");
+    NtClose(Token);
+    static const WCHAR Name[] = u"Clearance", Label[] = u"Team", Ono[] = u"ono";
+    int64_t Three = 3;
+    WCHAR *Strings[1] = { (WCHAR *)Ono };
+    CLAIM_SECURITY_ATTRIBUTE_V1 A[2] = { 0 };
+    A[0].Name = (WCHAR *)Name;
+    A[0].ValueType = CLAIM_SECURITY_ATTRIBUTE_TYPE_INT64;
+    A[0].ValueCount = 1;
+    A[0].Values.pInt64 = &Three;
+    A[1].Name = (WCHAR *)Label;
+    A[1].ValueType = CLAIM_SECURITY_ATTRIBUTE_TYPE_STRING;
+    A[1].ValueCount = 1;
+    A[1].Values.ppString = Strings;
+    CLAIM_SECURITY_ATTRIBUTES_INFORMATION Info = { CLAIM_SECURITY_ATTRIBUTES_INFORMATION_VERSION_V1, 0, 2, A };
+    if (!NT_SUCCESS(NtSetInformationToken(Copy, TokenSecurityAttributes, &Info, sizeof(Info))))
+        TEST_FAIL("NtSetInformationToken(TokenSecurityAttributes)");
+    A[0].ValueType = CLAIM_SECURITY_ATTRIBUTE_TYPE_FQBN;
+    if (NtSetInformationToken(Copy, TokenSecurityAttributes, &Info, sizeof(Info)) != STATUS_NOT_SUPPORTED)
+        TEST_FAIL("FQBN attributes refused");
+    uint64_t Buffer[64];
+    ULONG Length = 0;
+    CLAIM_SECURITY_ATTRIBUTES_INFORMATION *Out = (CLAIM_SECURITY_ATTRIBUTES_INFORMATION *)Buffer;
+    if (!NT_SUCCESS(NtQueryInformationToken(Copy, TokenSecurityAttributes, Buffer, sizeof(Buffer), &Length)) ||
+        Out->AttributeCount != 2 || Out->pAttributeV1[0].Values.pInt64[0] != 3 ||
+        Out->pAttributeV1[1].ValueType != CLAIM_SECURITY_ATTRIBUTE_TYPE_STRING ||
+        Out->pAttributeV1[1].Values.ppString[0][0] != 'o' || Out->pAttributeV1[1].Name[0] != 'T')
+        TEST_FAIL("NtQueryInformationToken(TokenSecurityAttributes)");
+
+    // A conditional ACE: allow EVENT_QUERY_STATE to Everyone if
+    // (@User.Clearance >= 2 && @User.Team == "ONO").
+    uint8_t Expr[128];
+    uint32_t N = 0;
+    uint32_t Sig = CONDITIONAL_ACE_SIGNATURE, L;
+    memcpy(Expr + N, &Sig, 4), N += 4;
+    Expr[N++] = CONDITIONAL_TOKEN_USER_ATTRIBUTE;
+    L = 18, memcpy(Expr + N, &L, 4), N += 4;
+    for (int i = 0; i < 9; i++)
+        Expr[N++] = (uint8_t)Name[i], Expr[N++] = 0;
+    Expr[N++] = CONDITIONAL_TOKEN_INT64;
+    int64_t Two = 2;
+    memcpy(Expr + N, &Two, 8), N += 8;
+    Expr[N++] = 3, Expr[N++] = 2;
+    Expr[N++] = CONDITIONAL_TOKEN_GREATER_EQUAL;
+    Expr[N++] = CONDITIONAL_TOKEN_USER_ATTRIBUTE;
+    L = 8, memcpy(Expr + N, &L, 4), N += 4;
+    for (int i = 0; i < 4; i++)
+        Expr[N++] = (uint8_t)Label[i], Expr[N++] = 0;
+    Expr[N++] = CONDITIONAL_TOKEN_UNICODE_STRING;
+    L = 6, memcpy(Expr + N, &L, 4), N += 4;
+    Expr[N++] = 'O', Expr[N++] = 0, Expr[N++] = 'N', Expr[N++] = 0, Expr[N++] = 'O', Expr[N++] = 0;
+    Expr[N++] = CONDITIONAL_TOKEN_EQUALS;
+    Expr[N++] = CONDITIONAL_TOKEN_AND;
+    while (N & 3)
+        Expr[N++] = 0;
+
+    static SID World = { SID_REVISION, 1, SECURITY_WORLD_SID_AUTHORITY, { SECURITY_WORLD_RID } };
+    static SID System = { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_LOCAL_SYSTEM_RID } };
+    uint8_t DaclBuffer[256];
+    ACL *Dacl = (ACL *)DaclBuffer;
+    RtlCreateAcl(Dacl, sizeof(DaclBuffer), ACL_REVISION);
+    ACCESS_ALLOWED_ACE *Ace = (ACCESS_ALLOWED_ACE *)(Dacl + 1);
+    Ace->Header.AceType = ACCESS_ALLOWED_CALLBACK_ACE_TYPE;
+    Ace->Header.AceFlags = 0;
+    Ace->Header.AceSize = (uint16_t)(8 + RtlLengthSid(&World) + N);
+    Ace->Mask = EVENT_QUERY_STATE;
+    memcpy(&Ace->SidStart, &World, RtlLengthSid(&World));
+    memcpy((uint8_t *)&Ace->SidStart + RtlLengthSid(&World), Expr, N);
+    Dacl->AceCount = 1;
+    if (!RtlValidAcl(Dacl))
+        TEST_FAIL("a conditional ACE is a valid ACE");
+    SECURITY_DESCRIPTOR Sd;
+    RtlCreateSecurityDescriptor(&Sd, SECURITY_DESCRIPTOR_REVISION);
+    RtlSetOwnerSecurityDescriptor(&Sd, &System, false);
+    RtlSetGroupSecurityDescriptor(&Sd, &System, false);
+    RtlSetDaclSecurityDescriptor(&Sd, true, Dacl, false);
+
+    HANDLE WithClaims, Without;
+    SECURITY_QUALITY_OF_SERVICE Qos = { sizeof(Qos), SecurityIdentification, SECURITY_STATIC_TRACKING, false, 0 };
+    OBJECT_ATTRIBUTES Oa;
+    InitializeObjectAttributes(&Oa, NULL, 0, NULL, NULL);
+    Oa.SecurityQualityOfService = &Qos;
+    if (!NT_SUCCESS(NtDuplicateToken(Copy, TOKEN_QUERY, &Oa, false, TokenImpersonation, &WithClaims)) ||
+        !NT_SUCCESS(NtOpenProcessToken(NtCurrentProcess(), TOKEN_DUPLICATE, &Token)) ||
+        !NT_SUCCESS(NtDuplicateToken(Token, TOKEN_QUERY, &Oa, false, TokenImpersonation, &Without)))
+        TEST_FAIL("client tokens for the conditional check");
+    NtClose(Token);
+    struct { PRIVILEGE_SET Set; LUID_AND_ATTRIBUTES More; } Privileges;
+    ULONG SetLength = sizeof(Privileges);
+    ACCESS_MASK Granted = 0;
+    NTSTATUS Result = 0;
+    if (!NT_SUCCESS(NtAccessCheck(&Sd, WithClaims, EVENT_QUERY_STATE, &EventMapping, &Privileges.Set, &SetLength,
+                                  &Granted, &Result)) || Result != STATUS_SUCCESS)
+        TEST_FAIL("conditional ACE grants when the expression is TRUE");
+    if (!NT_SUCCESS(NtAccessCheck(&Sd, Without, EVENT_QUERY_STATE, &EventMapping, &Privileges.Set, &SetLength,
+                                  &Granted, &Result)) || Result != STATUS_ACCESS_DENIED)
+        TEST_FAIL("conditional ACE does not grant without the attributes");
+
+    // An event protected by it keeps the ACE through the object manager.
+    HANDLE Event;
+    InitializeObjectAttributes(&Oa, NULL, 0, NULL, &Sd);
+    uint64_t SdBuffer[64];
+    if (!NT_SUCCESS(NtCreateEvent(&Event, EVENT_ALL_ACCESS, &Oa, NotificationEvent, false)) ||
+        !NT_SUCCESS(NtQuerySecurityObject(Event, DACL_SECURITY_INFORMATION, SdBuffer, sizeof(SdBuffer), &Length)))
+        TEST_FAIL("object with a conditional ACE");
+    BOOLEAN Present, Defaulted;
+    ACL *Kept = NULL;
+    void *First = NULL;
+    if (!NT_SUCCESS(RtlGetDaclSecurityDescriptor(SdBuffer, &Present, &Kept, &Defaulted)) || !Kept ||
+        !NT_SUCCESS(RtlGetAce(Kept, 0, &First)) || ((ACE_HEADER *)First)->AceType != ACCESS_ALLOWED_CALLBACK_ACE_TYPE ||
+        memcmp((uint8_t *)First + 8 + RtlLengthSid(&World), Expr, N) != 0)
+        TEST_FAIL("the kernel keeps the conditional expression");
+
+    NtClose(Event);
+    NtClose(Without);
+    NtClose(WithClaims);
+    NtClose(Copy);
+    return true;
+}

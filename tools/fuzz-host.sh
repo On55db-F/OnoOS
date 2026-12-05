@@ -50,10 +50,11 @@ build() {   # target sources...
     "$CC" $SAN -fsanitize=fuzzer "${objs[@]}" -o "$OUT/$target"
 }
 
-build fuzz_security tests/fuzz/fuzz_security.c tests/fuzz/host_stubs.c \
-    kernel/se/access.c kernel/se/sd.c dll/ntdll/rtlsec.c
-build fuzz_rtlsec tests/fuzz/fuzz_rtlsec.c tests/fuzz/host_stubs.c \
-    kernel/se/access.c kernel/se/sd.c dll/ntdll/rtlsec.c
+SE_SOURCES="kernel/se/access.c kernel/se/sd.c kernel/se/condexpr.c kernel/se/claims.c dll/ntdll/rtlsec.c"
+build fuzz_security tests/fuzz/fuzz_security.c tests/fuzz/host_stubs.c $SE_SOURCES
+build fuzz_rtlsec tests/fuzz/fuzz_rtlsec.c tests/fuzz/host_stubs.c $SE_SOURCES
+# Conditional expressions, token security attributes, resource attributes.
+build fuzz_condexpr tests/fuzz/fuzz_condexpr.c tests/fuzz/host_stubs.c $SE_SOURCES
 
 # Image signature verifier, with the real crypto provider.
 "$CC" $COMMON -fsanitize=fuzzer-no-link -Wno-unused-parameter -c tools/common/crenv_host.c -o "$OUT/crenv_host.o"
@@ -83,7 +84,7 @@ build_crypto fuzz_hbs tests/fuzz/fuzz_hbs.c lib/crypto/crcore.c lib/crypto/crpk.
 
 if [ "$SECONDS_PER_TARGET" = 0 ]; then echo "fuzz-host: built in $OUT"; exit 0; fi
 
-TARGETS="fuzz_security fuzz_rtlsec fuzz_imgsig fuzz_volhdr fuzz_hbs"
+TARGETS="fuzz_security fuzz_rtlsec fuzz_condexpr fuzz_imgsig fuzz_volhdr fuzz_hbs"
 CORPUS="$PWD/tests/fuzz/corpus"
 export ASAN_OPTIONS=detect_leaks=1:abort_on_error=0
 

@@ -14,6 +14,7 @@
 
 #include <onoos/se.h>
 #include <onoos/ps.h>
+#include "sep.h"
 
 #define TOKEN_TAG   POOL_TAG('S', 'e', 'T', 'k')
 #define DACL_TAG    POOL_TAG('S', 'e', 'D', 'a')
@@ -112,6 +113,7 @@ static void TokenDelete(void *Object)
     if (Linked && Held)
         ObDereferenceObject(Linked);
     SepDereferenceLogonSession(Token->LogonSession);
+    SepReleaseClaims(Token->Claims);
     if (Token->Storage)
         ExFreePoolWithTag(Token->Storage, TOKEN_TAG);
     if (Token->DefaultDacl)
@@ -520,6 +522,8 @@ static NTSTATUS SepCopyToken(TOKEN *Source, TOKEN_TYPE Type, SECURITY_IMPERSONAT
     }
     uint32_t Policy = Source->MandatoryPolicy;
     TOKEN_ELEVATION_TYPE Elevation = Source->ElevationType;
+    SEP_CLAIMS *Claims = Source->Claims;            // shared, immutable
+    SepReferenceClaims(Claims);
     KeReleaseSpinLock(&Source->Lock, Old);
 
     // An owner or primary group that was dropped falls back to the user.
@@ -528,8 +532,11 @@ static NTSTATUS SepCopyToken(TOKEN *Source, TOKEN_TYPE Type, SECURITY_IMPERSONAT
     ExFreePoolWithTag(Snapshot, TOKEN_TAG);
     if (Dacl)
         ExFreePoolWithTag(Dacl, DACL_TAG);
-    if (!NT_SUCCESS(Status))
+    if (!NT_SUCCESS(Status)) {
+        SepReleaseClaims(Claims);
         return Status;
+    }
+    Token->Claims = Claims;
     Token->MandatoryPolicy = Policy;
     Token->ElevationType = (Filter && (Filter->Flags & LUA_TOKEN)) ? TokenElevationTypeLimited : Elevation;
     *NewToken = Token;
