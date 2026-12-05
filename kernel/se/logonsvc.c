@@ -269,3 +269,37 @@ NTSTATUS NtCompareTokens(HANDLE FirstTokenHandle, HANDLE SecondTokenHandle, BOOL
     ObDereferenceObject(A);
     return MmCopyToUser(Equal, &Result, sizeof(Result));
 }
+
+// --- Logon sessions for the LSA ------------------------------------------------------
+//
+// OnoOS services (no NT equivalent is documented: on Windows the LSA owns
+// logon sessions inside its own process). The OnoOS LSA runs in user mode
+// and asks the kernel for a session before it builds the session's tokens
+// with NtCreateToken. Both need SeTcbPrivilege ("act as part of the
+// operating system").
+
+NTSTATUS NtCreateLogonSession(LUID *LogonId)
+{
+    NTSTATUS Status = MmProbeForWrite(LogonId, sizeof(LUID), 4);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (!SeSinglePrivilegeCheck(SeLuid(SE_TCB_PRIVILEGE), UserMode))
+        return STATUS_PRIVILEGE_NOT_HELD;
+    LUID Id;
+    if (!NT_SUCCESS(Status = SeCreateLogonSession(&Id)))
+        return Status;
+    if (!NT_SUCCESS(Status = MmCopyToUser(LogonId, &Id, sizeof(Id))))
+        SeDeleteLogonSession(Id);
+    return Status;
+}
+
+NTSTATUS NtDeleteLogonSession(const LUID *UserLogonId)
+{
+    LUID Id;
+    NTSTATUS Status = MmCopyFromUser(&Id, UserLogonId, sizeof(Id));
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (!SeSinglePrivilegeCheck(SeLuid(SE_TCB_PRIVILEGE), UserMode))
+        return STATUS_PRIVILEGE_NOT_HELD;
+    return SeDeleteLogonSession(Id);            // the well-known sessions cannot end
+}

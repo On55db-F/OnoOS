@@ -23,8 +23,13 @@ typedef struct SEP_LOGON_SESSION {
     bool Deleted;               // SeDeleteLogonSession was called
 } SEP_LOGON_SESSION;
 
+// At most this many sessions made by SeCreateLogonSession exist at once,
+// so that a caller cannot exhaust pool by creating sessions it never ends.
+#define SEP_MAX_LOGON_SESSIONS 4096
+
 static KSPIN_LOCK SepLogonLock;
 static SEP_LOGON_SESSION *SepLogonSessions;
+static uint32_t SepCreatedSessions;
 static SEP_LOGON_SESSION SepWellKnownSessions[4];
 
 static bool SameLuid(LUID A, LUID B)
@@ -47,6 +52,7 @@ static void Unlink(SEP_LOGON_SESSION *S)
     for (SEP_LOGON_SESSION **P = &SepLogonSessions; *P; P = &(*P)->Next) {
         if (*P == S) {
             *P = S->Next;
+            SepCreatedSessions--;
             break;
         }
     }
@@ -106,6 +112,12 @@ NTSTATUS SeCreateLogonSession(LUID *LogonId)
     S->LogonId = SeAllocateLuid();
     KIRQL Old;
     KeAcquireSpinLock(&SepLogonLock, &Old);
+    if (SepCreatedSessions >= SEP_MAX_LOGON_SESSIONS) {
+        KeReleaseSpinLock(&SepLogonLock, Old);
+        ExFreePoolWithTag(S, LOGON_TAG);
+        return STATUS_QUOTA_EXCEEDED;
+    }
+    SepCreatedSessions++;
     S->Next = SepLogonSessions;
     SepLogonSessions = S;
     KeReleaseSpinLock(&SepLogonLock, Old);

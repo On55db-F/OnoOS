@@ -197,6 +197,9 @@ void KiInterruptDispatch(KTRAP_FRAME *Frame)
         return;
     }
 
+#ifdef ONOOS_DEBUG_LAZY_SELF_IPI
+    HalFlushLazySelfIpis();     // the "VM exit" at which held-back self-IPIs go out
+#endif
     if (Vector == KI_CLOCK_VECTOR) {
         KiClockInterrupt(Frame);
     } else if (Vector == KI_IPI_VECTOR) {

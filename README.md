@@ -7,7 +7,7 @@
 ## Goals
 
 - **Windows compatibility.** Run 64-bit applications built for Windows 10/11 (Win32, and progressively newer APIs) natively, with no emulation layer for the user to manage. Long-term goal: support Windows drivers through an NT-compatible driver model.
-- **64-bit only.** OnoOS targets x86-64 only. 32-bit Windows applications will come later through a WoW64-like layer, which is out of scope for now. See [Target platform](#target-platform).
+- **64-bit only.** OnoOS targets x86-64 only. 32-bit and 16-bit Windows applications will never be supported (decision of 2026-12-05: a WoW64-like layer adds a second ABI and a large attack surface for little gain). See [Target platform](#target-platform).
 - **Privacy by design.** No telemetry, no automated diagnostics sent anywhere, no advertising ID, no mandatory online account, no background tracking. Anything that talks to the network must be visible and opt-in.
 - **Performance.** Aim to be faster and lighter than Windows 11 for applications, games, and office work, by shipping only what is needed and keeping background services to a minimum. Claims will be backed by published, reproducible benchmarks.
 - **Modest hardware.** Usable on older or low-end machines (low RAM, no TPM requirement, HDDs and older CPUs).
@@ -20,7 +20,7 @@
 | CPU | **x86-64 only** (Intel 64 / AMD64). Minimum: NX/XD, `CMPXCHG16B`, `LAHF`/`SAHF` in long mode, the same baseline as 64-bit Windows 10, so older and modest CPUs are supported. |
 | Firmware | **UEFI only** (no legacy BIOS boot). Secure Boot must be off for now. |
 | First test target | Virtual machines: QEMU with OVMF, VirtualBox (EFI enabled), VMware (UEFI), Hyper-V Generation 2. |
-| Applications | **64-bit (x64) Windows applications.** 32-bit applications: later, through a WoW64-like layer (not started). 16-bit programs: not planned. |
+| Applications | **64-bit (x64) Windows applications** only. 32-bit and 16-bit programs: never (cancelled for security, 2026-12-05). |
 
 Why 64-bit only: it is much less work, it gives a single, clean ABI (the Microsoft x64 calling convention and 64-bit pointers everywhere), and every supported CPU has the NX/XD bit, so hardware no-execute protection is always on.
 

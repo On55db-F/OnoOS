@@ -43,7 +43,49 @@
 #define PE_DIR_EXPORT    0
 #define PE_DIR_IMPORT    1
 #define PE_DIR_BASERELOC 5
+#define PE_DIR_LOAD_CONFIG 10
 #define PE_DIR_IAT       12
+
+// Load configuration directory (PE/COFF specification), up to the stack
+// cookie: the fields after it are optional and not used yet.
+typedef struct {
+    uint32_t Size;
+    uint32_t TimeDateStamp;
+    uint16_t MajorVersion;
+    uint16_t MinorVersion;
+    uint32_t GlobalFlagsClear;
+    uint32_t GlobalFlagsSet;
+    uint32_t CriticalSectionDefaultTimeout;
+    uint64_t DeCommitFreeBlockThreshold;
+    uint64_t DeCommitTotalFreeThreshold;
+    uint64_t LockPrefixTable;
+    uint64_t MaximumAllocationSize;
+    uint64_t VirtualMemoryThreshold;
+    uint64_t ProcessAffinityMask;
+    uint32_t ProcessHeapFlags;
+    uint16_t CSDVersion;
+    uint16_t DependentLoadFlags;
+    uint64_t EditList;
+    uint64_t SecurityCookie;            // VA of the image's /GS cookie
+} PE_LOAD_CONFIG_DIRECTORY64;
+
+_Static_assert(__builtin_offsetof(PE_LOAD_CONFIG_DIRECTORY64, SecurityCookie) == 0x58,
+               "SecurityCookie is at offset 0x58 in the 64-bit load configuration");
+
+// Control-flow guard fields of the 64-bit load configuration (offsets: the
+// structure above stops at SecurityCookie).
+#define PE_LOAD_CONFIG_GUARD_CHECK_FUNCTION    0x70   // VA of the check function pointer
+#define PE_LOAD_CONFIG_GUARD_DISPATCH_FUNCTION 0x78   // VA of the dispatch function pointer
+#define PE_LOAD_CONFIG_GUARD_FUNCTION_TABLE    0x80   // VA of the valid call targets (RVAs)
+#define PE_LOAD_CONFIG_GUARD_FUNCTION_COUNT    0x88
+#define PE_LOAD_CONFIG_GUARD_FLAGS             0x90
+#define PE_LOAD_CONFIG_GUARD_END               0x94
+#define PE_GUARD_CF_INSTRUMENTED               0x00000100u
+#define PE_GUARD_CF_FUNCTION_TABLE_PRESENT     0x00000400u
+#define PE_GUARD_CF_FUNCTION_TABLE_SIZE_SHIFT  28   // extra bytes per table entry, in the top 4 bits
+
+// The value a /GS cookie has in the file, before the loader replaces it.
+#define PE_DEFAULT_SECURITY_COOKIE 0x00002B992DDFA232ULL
 
 #define PE_REL_BASED_ABSOLUTE 0
 #define PE_REL_BASED_DIR64    10

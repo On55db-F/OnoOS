@@ -27,6 +27,8 @@ find_ovmf() {
 }
 
 # Prints the QEMU arguments shared by interactive runs and the smoke test.
+# ONOOS_QEMU_MACHINE (default q35; "pc" = i440FX + PIIX IDE, like a default
+# VirtualBox VM), ONOOS_QEMU_CPU, ONOOS_QEMU_SMP and ONOOS_QEMU_MEMORY override the defaults.
 # $1 = ISO, $2 = writable copy of the OVMF variable store.
 qemu_base_args() {
     local accel="tcg"

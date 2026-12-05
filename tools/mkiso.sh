@@ -6,7 +6,7 @@
 #
 # Layout:
 #   ISO 9660 + Joliet, El Torito UEFI boot entry -> efiboot.img (FAT ESP)
-#   efiboot.img:  EFI/BOOT/BOOTX64.EFI, EFI/BOOT/BOOTIA32.EFI (notice only), ONOOS/SYSTEM/ONOKRNL.EXE,
+#   efiboot.img:  EFI/BOOT/BOOTX64.EFI (boot shim), EFI/ONOOS/ONOLDR.EFI (signed loader), EFI/BOOT/BOOTIA32.EFI (notice only), ONOOS/SYSTEM/ONOKRNL.EXE,
 #                 ONOOS/SYSTEM/<each --system-file> (NTDLL.DLL, ONOINIT.EXE, ...),
 #                 ONOOS/SYSTEM/DRIVERS/<each --driver> (signed .sys images), WARNING.txt
 #   ISO root:     WARNING.txt, efiboot.img
@@ -18,16 +18,17 @@
 set -euo pipefail
 
 usage() {
-    echo "usage: $0 --loader BOOTX64.EFI [--ia32-notice BOOTIA32.EFI] --kernel ONOKRNL.EXE [--system-file FILE]... [--driver FILE.SYS]... --warning WARNING.txt" \
+    echo "usage: $0 --shim BOOTX64.EFI --loader ONOLDR.EFI [--ia32-notice BOOTIA32.EFI] --kernel ONOKRNL.EXE [--system-file FILE]... [--driver FILE.SYS]... --warning WARNING.txt" \
          "--version X.Y.Z --work DIR --output FILE.iso" >&2
     exit 2
 }
 
-LOADER= IA32= KERNEL= WARNING= VERSION= WORK= OUTPUT=
+SHIM= LOADER= IA32= KERNEL= WARNING= VERSION= WORK= OUTPUT=
 SYSTEM_FILES=()
 DRIVERS=()
 while [ $# -gt 0 ]; do
     case "$1" in
+        --shim)    SHIM=$2; shift 2 ;;
         --loader)  LOADER=$2; shift 2 ;;
         --ia32-notice) IA32=$2; shift 2 ;;
         --kernel)  KERNEL=$2; shift 2 ;;
@@ -40,7 +41,7 @@ while [ $# -gt 0 ]; do
         *) usage ;;
     esac
 done
-[ -n "$LOADER" ] && [ -n "$KERNEL" ] && [ -n "$WARNING" ] && [ -n "$VERSION" ] &&
+[ -n "$SHIM" ] && [ -n "$LOADER" ] && [ -n "$KERNEL" ] && [ -n "$WARNING" ] && [ -n "$VERSION" ] &&
     [ -n "$WORK" ] && [ -n "$OUTPUT" ] || usage
 
 for tool in mformat mmd mcopy mkfs.fat xorriso; do
@@ -56,7 +57,7 @@ mkdir -p "$WORK/root"
 ESP="$WORK/root/efiboot.img"
 
 # FAT ESP image: size = payload + 1 MiB of slack, at least 4 MiB.
-payload_bytes=$(( $(stat -c %s "$LOADER") + ${IA32:+$(stat -c %s "$IA32") +} $(stat -c %s "$KERNEL") + $(stat -c %s "$WARNING") ))
+payload_bytes=$(( $(stat -c %s "$SHIM") + $(stat -c %s "$LOADER") + ${IA32:+$(stat -c %s "$IA32") +} $(stat -c %s "$KERNEL") + $(stat -c %s "$WARNING") ))
 for f in "${SYSTEM_FILES[@]}" "${DRIVERS[@]}"; do
     payload_bytes=$(( payload_bytes + $(stat -c %s "$f") ))
 done
@@ -66,8 +67,11 @@ esp_kib=$(( payload_kib + 1024 ))
 
 truncate -s "${esp_kib}K" "$ESP"
 mkfs.fat -F 12 -n "ONOOS_ESP" -i 4F4E4F4F --invariant "$ESP" >/dev/null
-mmd   -i "$ESP" ::/EFI ::/EFI/BOOT ::/ONOOS ::/ONOOS/SYSTEM
-mcopy -i "$ESP" -m "$LOADER"  ::/EFI/BOOT/BOOTX64.EFI
+mmd   -i "$ESP" ::/EFI ::/EFI/BOOT ::/EFI/ONOOS ::/ONOOS ::/ONOOS/SYSTEM
+# The firmware starts the shim; the shim verifies the ONOSIGv2 (Ed25519 +
+# ML-DSA-65) signature of the loader before running it (docs/SECURE-BOOT.md).
+mcopy -i "$ESP" -m "$SHIM"    ::/EFI/BOOT/BOOTX64.EFI
+mcopy -i "$ESP" -m "$LOADER"  ::/EFI/ONOOS/ONOLDR.EFI
 if [ -n "$IA32" ]; then
     mcopy -i "$ESP" -m "$IA32" ::/EFI/BOOT/BOOTIA32.EFI
 fi

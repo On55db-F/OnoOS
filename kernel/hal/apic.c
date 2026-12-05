@@ -10,6 +10,7 @@
 #include <onoos/hal.h>
 #include <onoos/mm.h>
 #include <onoos/amd64.h>
+#include <onoos/ke.h>
 
 #define APIC_ID          0x020
 #define APIC_VERSION     0x030
@@ -100,7 +101,41 @@ static void ApicSendIcr(uint32_t Destination, uint32_t Low)
     KeRestoreInterrupts(Enabled);
 }
 
+#ifdef ONOOS_DEBUG_LAZY_SELF_IPI
+// Test kernels only (cmake -DONOOS_DEBUG_LAZY_SELF_IPI=ON): DISPATCH_LEVEL
+// and APC_LEVEL self-IPIs are only sent at the next interrupt of this
+// processor, like VirtualBox on Hyper-V, which notices a lower task priority
+// only at its next VM exit. The kernel must not depend on prompter delivery
+// (KiDeliverPendingSoftwareInterrupts).
+static volatile uint8_t LazySelfIpis[MAXIMUM_PROCESSORS];
+static void ApicSendSelfIpi(uint8_t Vector);
+
+void HalFlushLazySelfIpis(void)
+{
+    uint32_t Cpu = KeGetCurrentProcessorNumber();
+    uint8_t Pending = LazySelfIpis[Cpu];
+    LazySelfIpis[Cpu] = 0;
+    if (Pending & 1)
+        ApicSendSelfIpi(KI_DISPATCH_VECTOR);
+    if (Pending & 2)
+        ApicSendSelfIpi(KI_APC_VECTOR);
+}
+
 void HalApicSelfIpi(uint8_t Vector)
+{
+    if (Vector == KI_DISPATCH_VECTOR || Vector == KI_APC_VECTOR) {
+        bool Enabled = KeDisableInterruptsSave();
+        LazySelfIpis[KeGetCurrentProcessorNumber()] |= Vector == KI_DISPATCH_VECTOR ? 1 : 2;
+        KeRestoreInterrupts(Enabled);
+        return;
+    }
+    ApicSendSelfIpi(Vector);
+}
+
+static void ApicSendSelfIpi(uint8_t Vector)
+#else
+void HalApicSelfIpi(uint8_t Vector)
+#endif
 {
     if (X2Apic) {
         KeWriteMsr(X2APIC_SELF_IPI, Vector);

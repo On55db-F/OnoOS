@@ -94,6 +94,7 @@ NORETURN void KeHaltSystem(void);
 #define KE_STOP_SECURITY_CHECK_FAILURE 0x00000139  // a mitigation caught an exploit attempt or a bug
 // KE_STOP_SECURITY_CHECK_FAILURE parameter 1:
 #define KE_SECURITY_CHECK_STACK_COOKIE  2          // stack buffer overrun (stack protector)
+#define KE_SECURITY_CHECK_GUARD_ICALL   10         // indirect call to an invalid target (control-flow guard)
 #define KE_SECURITY_CHECK_CR4           11         // CR0.WP or a protected CR4 bit (SMEP, SMAP, UMIP) was cleared
 
 // mm

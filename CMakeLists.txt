@@ -53,12 +53,21 @@ set(ONOOS_FREESTANDING_FLAGS
 #     random cookie per boot (kernel/ke/gs.c);
 #   - every local variable zeroed when not initialised: no kernel stack
 #     contents can leak through padding or forgotten fields.
+#   - no function may use more than 2 KiB of kernel stack (build error):
+#     large buffers go to the pool, so deep call chains cannot overflow the
+#     kernel stack (recursion is bounded by hand: see docs/HARDENING.md).
+#   - control-flow guard (-cfguard, linked with /guard:cf): every indirect
+#     call goes through KiGuardDispatch, which accepts only the valid call
+#     targets of the kernel and of the loaded drivers (ke/guard.c).
 # Not KCFI (-fsanitize=kcfi): its checks need a type hash in front of every
 # called function, which drivers built elsewhere (Windows drivers) never
 # have, and the kernel calls driver code through many callbacks.
 set(ONOOS_KERNEL_MITIGATION_FLAGS
     -fstack-protector-strong
     -ftrivial-auto-var-init=zero
+    -Wframe-larger-than=2048
+    -Werror=frame-larger-than
+    "SHELL:-Xclang -cfguard"
 )
 
 # Flags for user-mode images (ntdll, system DLLs, system programs). Unlike the
@@ -67,7 +76,7 @@ set(ONOOS_USER_FLAGS
     -ffreestanding
     -nostdlibinc
     -fno-builtin
-    -fno-stack-protector
+    -fstack-protector-strong
     -fno-strict-aliasing
     -mno-stack-arg-probe
     -Wall -Wextra -Werror=implicit-function-declaration
@@ -97,8 +106,12 @@ include_directories(
 
 configure_file(include/onoos/version.h.in ${CMAKE_BINARY_DIR}/include/onoos/version.h @ONLY)
 
+# Crypto provider (post-quantum signatures and KEMs, AES, Argon2id).
+include(cmake/crypto.cmake)
+
 # Code integrity: onosign, signing key, trust list, onoos_sign_image().
 include(cmake/signing.cmake)
+include(cmake/volume.cmake)
 
 add_subdirectory(boot)
 add_subdirectory(kernel)
@@ -121,6 +134,7 @@ endif()
 add_custom_command(
     OUTPUT ${ONOOS_ISO}
     COMMAND ${CMAKE_SOURCE_DIR}/tools/mkiso.sh
+            --shim $<TARGET_FILE:onoshim>
             --loader $<TARGET_FILE:osloader>
             --ia32-notice $<TARGET_FILE:ia32notice>
             --kernel $<TARGET_FILE:onokrnl>
@@ -131,7 +145,7 @@ add_custom_command(
             --version ${PROJECT_VERSION}
             --work ${CMAKE_BINARY_DIR}/iso
             --output ${ONOOS_ISO}
-    DEPENDS osloader onokrnl ia32notice ntdll onoinit onotest
+    DEPENDS onoshim osloader onokrnl ia32notice ntdll onoinit onotest
             ${CMAKE_SOURCE_DIR}/tools/mkiso.sh
             ${CMAKE_SOURCE_DIR}/tools/iso/WARNING.txt
     COMMENT "Building ${ONOOS_ISO_NAME}"
@@ -146,6 +160,7 @@ set(ONOOS_FUZZ_ISO ${CMAKE_BINARY_DIR}/${ONOOS_FUZZ_ISO_NAME})
 add_custom_command(
     OUTPUT ${ONOOS_FUZZ_ISO}
     COMMAND ${CMAKE_SOURCE_DIR}/tools/mkiso.sh
+            --shim $<TARGET_FILE:onoshim>
             --loader $<TARGET_FILE:osloader>
             --ia32-notice $<TARGET_FILE:ia32notice>
             --kernel $<TARGET_FILE:onokrnl>
@@ -157,7 +172,7 @@ add_custom_command(
             --version ${PROJECT_VERSION}
             --work ${CMAKE_BINARY_DIR}/iso-fuzz
             --output ${ONOOS_FUZZ_ISO}
-    DEPENDS osloader onokrnl ia32notice ntdll onoinit onofuzz onotest
+    DEPENDS onoshim osloader onokrnl ia32notice ntdll onoinit onofuzz onotest
             ${CMAKE_SOURCE_DIR}/tools/mkiso.sh
             ${CMAKE_SOURCE_DIR}/tools/iso/WARNING.txt
     COMMENT "Building ${ONOOS_FUZZ_ISO_NAME}"

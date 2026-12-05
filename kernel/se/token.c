@@ -519,8 +519,80 @@ static void UnlinkLocked(TOKEN *T, TOKEN **Drop, int *N)
     T->LinkHeld = false;
 }
 
-void SeLinkTokens(TOKEN *Full, TOKEN *Limited)
+// Both token locks held.
+static bool HasSid(const SID_AND_ATTRIBUTES *List, uint32_t Count, PSID Sid, bool SkipIntegrity)
 {
+    for (uint32_t i = 0; i < Count; i++)
+        if (!(SkipIntegrity && (List[i].Attributes & SE_GROUP_INTEGRITY)) && RtlEqualSid(List[i].Sid, Sid))
+            return true;
+    return false;
+}
+
+static bool SubsetLocked(TOKEN *Small, TOKEN *Large)
+{
+    if (!RtlEqualSid(Small->UserAndGroups[0].Sid, Large->UserAndGroups[0].Sid))
+        return false;
+    // Groups: whatever Small can use (enabled, or able to be enabled) must
+    // exist in Large; deny-only groups only take rights away.
+    for (uint32_t i = 1; i < Small->UserAndGroupCount; i++) {
+        uint32_t A = Small->UserAndGroups[i].Attributes;
+        if ((A & SE_GROUP_INTEGRITY) || (A & SE_GROUP_USE_FOR_DENY_ONLY))
+            continue;
+        if (!HasSid(Large->UserAndGroups + 1, Large->UserAndGroupCount - 1, Small->UserAndGroups[i].Sid, true))
+            return false;
+    }
+    for (uint32_t i = 0; i < Small->PrivilegeCount; i++) {
+        if (Small->Privileges[i].Attributes & SE_PRIVILEGE_REMOVED)
+            continue;
+        bool Found = false;
+        for (uint32_t j = 0; j < Large->PrivilegeCount && !Found; j++)
+            Found = !(Large->Privileges[j].Attributes & SE_PRIVILEGE_REMOVED) &&
+                    Large->Privileges[j].Luid.LowPart == Small->Privileges[i].Luid.LowPart &&
+                    Large->Privileges[j].Luid.HighPart == Small->Privileges[i].Luid.HighPart;
+        if (!Found)
+            return false;
+    }
+    uint32_t SmallRid = Small->IntegrityLevelIndex == UINT32_MAX
+                            ? 0
+                            : ((SID *)Small->UserAndGroups[Small->IntegrityLevelIndex].Sid)->SubAuthority[0];
+    uint32_t LargeRid = Large->IntegrityLevelIndex == UINT32_MAX
+                            ? 0
+                            : ((SID *)Large->UserAndGroups[Large->IntegrityLevelIndex].Sid)->SubAuthority[0];
+    if (SmallRid > LargeRid)
+        return false;
+    if (Large->RestrictedSidCount) {
+        if (!Small->RestrictedSidCount)
+            return false;
+        for (uint32_t i = 0; i < Small->RestrictedSidCount; i++)
+            if (!HasSid(Large->RestrictedSids, Large->RestrictedSidCount, Small->RestrictedSids[i].Sid, false))
+                return false;
+    }
+    return true;
+}
+
+bool SeTokenIsSubset(TOKEN *Small, TOKEN *Large)
+{
+    if (Small == Large)
+        return true;
+    // Two token locks: always in address order.
+    TOKEN *First = Small < Large ? Small : Large, *Second = Small < Large ? Large : Small;
+    KIRQL Old1, Old2;
+    KeAcquireSpinLock(&First->Lock, &Old1);
+    KeAcquireSpinLock(&Second->Lock, &Old2);
+    bool Subset = SubsetLocked(Small, Large);
+    KeReleaseSpinLock(&Second->Lock, Old2);
+    KeReleaseSpinLock(&First->Lock, Old1);
+    return Subset;
+}
+
+NTSTATUS SeLinkTokens(TOKEN *Full, TOKEN *Limited)
+{
+    // Only a reduction of Full may be linked to it: otherwise a caller
+    // could make TokenLinkedToken hand out a stronger token than the one it
+    // was given. The reference goes one way only (limited -> full), so no
+    // cycle can keep both alive.
+    if (Full == Limited || !SeTokenIsSubset(Limited, Full))
+        return STATUS_INVALID_PARAMETER;
     TOKEN *Drop[4];
     int N = 0;
     ObReferenceObject(Full);                    // held by the limited token
@@ -542,6 +614,17 @@ void SeLinkTokens(TOKEN *Full, TOKEN *Limited)
     KeAcquireSpinLock(&Limited->Lock, &Old);
     Limited->ElevationType = TokenElevationTypeLimited;
     KeReleaseSpinLock(&Limited->Lock, Old);
+    return STATUS_SUCCESS;
+}
+
+// True if Token is the limited half of a pair (its link points up).
+bool SepTokenLinkPointsUp(TOKEN *Token)
+{
+    KIRQL Old;
+    KeAcquireSpinLock(&SepLinkLock, &Old);
+    bool Up = Token->LinkedToken && Token->LinkHeld;
+    KeReleaseSpinLock(&SepLinkLock, Old);
+    return Up;
 }
 
 TOKEN *SeReferenceLinkedToken(TOKEN *Token)

@@ -74,6 +74,52 @@ static bool IsBootVolume(DEVICE_OBJECT *Volume, const LOADER_BLOCK *Lb)
 // Reads the whole kernel file and checks that every section's file data
 // matches what the loader placed in memory (read-only sections only: data
 // sections are modified at run time).
+//
+// KASLR: the loader moved the kernel and applied its relocations (the
+// headers keep the file's ImageBase), so the same fixups are applied to the
+// file copy before comparing. Returns false if a fixup is malformed.
+static bool RelocateFileCopy(uint8_t *Data, uint64_t Size, const uint8_t *Image, const PE_NT_HEADERS64 *Nt,
+                             uint64_t Delta)
+{
+    if (!Delta)
+        return true;
+    if (Nt->OptionalHeader.NumberOfRvaAndSizes <= PE_DIR_BASERELOC)
+        return false;
+    const PE_DATA_DIRECTORY *Dir = &Nt->OptionalHeader.DataDirectory[PE_DIR_BASERELOC];
+    if ((uint64_t)Dir->VirtualAddress + Dir->Size > Nt->OptionalHeader.SizeOfImage)
+        return false;
+    const uint8_t *Block = Image + Dir->VirtualAddress, *End = Block + Dir->Size;
+    while (Block + sizeof(PE_BASE_RELOCATION_BLOCK) <= End) {
+        const PE_BASE_RELOCATION_BLOCK *Header = (const PE_BASE_RELOCATION_BLOCK *)Block;
+        if (Header->BlockSize < sizeof(*Header) || Header->BlockSize > (uint64_t)(End - Block))
+            return false;
+        const uint16_t *Entry = (const uint16_t *)(Header + 1);
+        uint32_t Count = (Header->BlockSize - sizeof(*Header)) / 2;
+        for (uint32_t i = 0; i < Count; i++) {
+            if (Entry[i] >> 12 == PE_REL_BASED_ABSOLUTE)
+                continue;
+            if (Entry[i] >> 12 != PE_REL_BASED_DIR64)
+                return false;
+            uint64_t Rva = (uint64_t)Header->PageRva + (Entry[i] & 0xFFF);
+            const PE_SECTION_HEADER *Sec = PeFirstSection((PE_NT_HEADERS64 *)Nt);
+            for (unsigned s = 0; s < Nt->FileHeader.NumberOfSections; s++, Sec++) {
+                if (Rva < Sec->VirtualAddress || Rva + 8 > (uint64_t)Sec->VirtualAddress + Sec->SizeOfRawData)
+                    continue;
+                uint64_t Offset = Sec->PointerToRawData + (Rva - Sec->VirtualAddress);
+                if (Offset + 8 <= Size) {
+                    uint64_t Value;
+                    memcpy(&Value, Data + Offset, 8);
+                    Value += Delta;
+                    memcpy(Data + Offset, &Value, 8);
+                }
+                break;
+            }
+        }
+        Block += Header->BlockSize;
+    }
+    return true;
+}
+
 static bool VerifyKernelFile(const LOADER_BLOCK *Lb, uint64_t *SizeOut)
 {
     void *Data;
@@ -86,7 +132,7 @@ static bool VerifyKernelFile(const LOADER_BLOCK *Lb, uint64_t *SizeOut)
     const PE_DOS_HEADER *Dos = (const PE_DOS_HEADER *)Image;
     PE_NT_HEADERS64 *Nt = (PE_NT_HEADERS64 *)(Image + Dos->PeHeaderOffset);
     PE_SECTION_HEADER *Sec = PeFirstSection(Nt);
-    bool Ok = true;
+    bool Ok = RelocateFileCopy(Data, Size, Image, Nt, Lb->KernelVirtualBase - Nt->OptionalHeader.ImageBase);
     unsigned Checked = 0;
     for (unsigned i = 0; i < Nt->FileHeader.NumberOfSections; i++, Sec++) {
         if (Sec->Characteristics & PE_SCN_MEM_WRITE)
@@ -127,11 +173,26 @@ static void PrintTestFiles(DEVICE_OBJECT *Volume)
         KdPrint("io: %s (%llu bytes): %s\n", Path, Size, Line);
         ExFreePoolWithTag(Data, IO_FILE_TAG);
     }
+    // Encrypted volumes: a write through the XTS layer, checked on the disk
+    // image afterwards by tools/fde-test.sh.
+    if (IopIsEncryptedVolumeDevice(Volume)) {
+        char Path[IO_DEVICE_NAME_MAX + 32];
+        RtlFormatString(Path, sizeof(Path), "%s\\ONOWRITE.TXT", Volume->Name);
+        IO_FILE *File;
+        if (NT_SUCCESS(IoOpenFile(Path, &File))) {
+            static const char Text[] = "encrypted write ok\r\n";
+            uint32_t Wrote = 0;
+            NTSTATUS St = IoWriteFile(File, 0, Text, sizeof(Text) - 1, &Wrote);
+            IoCloseFile(File);
+            KdPrint("io: %s: write %s\n", Path, NT_SUCCESS(St) && Wrote == sizeof(Text) - 1 ? "ok" : "FAILED");
+        }
+    }
 }
 
 void IoInitSystem(LOADER_BLOCK *Lb)
 {
     KdPrint("\nio: starting the I/O system\n");
+    IopTakeVolumeKeys(Lb);
     IopInitializeFileLock();
     IopInitializeFileObjects();
     HalAcpiInitialize(Lb);
@@ -154,11 +215,26 @@ void IoInitSystem(LOADER_BLOCK *Lb)
             Whole[WholeCount++] = D;
     }
 
-    unsigned Volumes = 0;
+    // Encrypted volumes (keys from the loader): a decrypting device is stacked
+    // on each unlocked one; the encrypted device itself is never mounted.
+    DEVICE_OBJECT *Encrypted[16];
+    unsigned EncryptedCount = 0;
     for (DEVICE_OBJECT *D = IoGetNextDevice(NULL); D; D = IoGetNextDevice(D)) {
         bool Candidate = IsStorage(D) && IsPartitionDevice(D);
         for (unsigned i = 0; i < WholeCount; i++)
             Candidate |= Whole[i] == D;
+        if (Candidate && EncryptedCount < ARRAY_SIZE(Encrypted) && IopAttachEncryptedVolume(D))
+            Encrypted[EncryptedCount++] = D;
+    }
+    IopWipeUnusedVolumeKeys();
+
+    unsigned Volumes = 0;
+    for (DEVICE_OBJECT *D = IoGetNextDevice(NULL); D; D = IoGetNextDevice(D)) {
+        bool Candidate = IsStorage(D) && (IsPartitionDevice(D) || IopIsEncryptedVolumeDevice(D));
+        for (unsigned i = 0; i < WholeCount; i++)
+            Candidate |= Whole[i] == D;
+        for (unsigned i = 0; i < EncryptedCount; i++)
+            Candidate &= Encrypted[i] != D;
         if (!Candidate || !NT_SUCCESS(IopMountVolume(D)))
             continue;
         VPB *V = D->Vpb;

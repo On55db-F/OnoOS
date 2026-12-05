@@ -369,6 +369,49 @@ void KiSwapThread(void)
     KiSwitchTo(Old, New);
 }
 
+// Software interrupts that are due once the IRQL drops to NewIrql, run here
+// instead of waiting for the local APIC to deliver the self-IPI.
+//
+// The DISPATCH_LEVEL and APC_LEVEL self-IPIs are held pending in the APIC
+// while CR8 masks them, and real processors deliver them on the instruction
+// that lowers CR8. Hypervisors do not all do so: VirtualBox running on
+// Hyper-V (its "NEM" mode, the default on Windows 11 hosts with Hyper-V or
+// VBS enabled) only notices the lower task priority at its next VM exit,
+// typically the next clock tick, so a DPC or a preemption could be late by a
+// millisecond and the boot self-test "dpc: ... run on lowering" failed.
+// Checking the per-processor state in software makes the delivery
+// independent of how the hypervisor virtualises CR8, as on Windows, whose
+// HAL keeps software interrupt requests in the processor block. A self-IPI
+// that the APIC delivers afterwards finds nothing left to do.
+//
+// Only with interrupts enabled: the DPC loop enables them, and a caller that
+// disabled them gets the hardware delivery once it enables them again.
+void KiDeliverPendingSoftwareInterrupts(KIRQL NewIrql)
+{
+    if (!KiSchedulerReady || NewIrql >= DISPATCH_LEVEL || !KeAreInterruptsEnabled())
+        return;
+    // Bounded: each round retires work that a DPC or a newly readied thread
+    // may only have re-queued; leftovers are delivered by the APIC.
+    for (int Round = 0; Round < 16; Round++) {
+        KPCR *Pcr = KeGetPcr();     // re-read: a switch may resume this thread elsewhere
+        if (!Pcr->QuantumEnd && !Pcr->ReschedulePending && !Pcr->TimerExpiryPending &&
+            IsListEmpty(&Pcr->DpcListHead))
+            break;
+        KiSetIrql(DISPATCH_LEVEL);
+        KiDispatchInterrupt();
+        KiSetIrql(NewIrql);
+    }
+    if (NewIrql >= APC_LEVEL)
+        return;
+    KTHREAD *Thread = KeGetCurrentThread();
+    if (Thread && Thread->KernelApcPending && !Thread->SpecialApcDisable &&
+        Thread->ActiveProcess == Thread->Process && Thread != KeGetPcr()->IdleThread) {
+        KiSetIrql(APC_LEVEL);
+        KiDeliverApc(KernelMode, NULL);
+        KiSetIrql(NewIrql);
+    }
+}
+
 // DISPATCH_LEVEL software interrupt: DPCs, expired timers, then
 // rescheduling (quantum end or a higher-priority thread became ready).
 void KiDispatchInterrupt(void)

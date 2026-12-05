@@ -21,6 +21,12 @@ uint32_t IopScanPartitions(DEVICE_OBJECT *Disk);   // returns the partition coun
 
 void IopSetBootDevice(DEVICE_OBJECT *Device);
 
+// Encrypted volumes (volcrypt.c, docs/DISK-ENCRYPTION.md).
+void IopTakeVolumeKeys(LOADER_BLOCK *Lb);
+bool IopAttachEncryptedVolume(DEVICE_OBJECT *Device);
+bool IopIsEncryptedVolumeDevice(DEVICE_OBJECT *Device);
+void IopWipeUnusedVolumeKeys(void);
+
 // Mounts the file system on a storage device if not already done.
 NTSTATUS IopMountVolume(DEVICE_OBJECT *RealDevice);
 void IopInitializeFileLock(void);

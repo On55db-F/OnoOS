@@ -58,6 +58,7 @@ void PsInitialize(LOADER_BLOCK *Lb);
 // &Thread->Tcb (or &Process->Pcb), then PsDeleteProcess drops them.
 NTSTATUS PsCreateUserProcess(const char *ImageName, EPROCESS **Process, ETHREAD **Thread);
 void PsDeleteProcess(EPROCESS *Process, ETHREAD *Thread);
+NTSTATUS PsRunSystemPrograms(const char *ImageName, uint32_t Count, NTSTATUS *Statuses);
 // Starts onoinit and waits for it. Returns its exit status.
 NTSTATUS PsRunInitialProcess(void);
 NTSTATUS PsRunSystemProgram(const char *ImageName);

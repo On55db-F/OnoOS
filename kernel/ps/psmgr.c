@@ -98,6 +98,8 @@ NORETURN void PspExitThread(NTSTATUS ExitStatus)
         Process->ExitStatus = ExitStatus;
         Process->Exiting = true;
     }
+    // A dead thread keeps no client identity (handles to it may outlive it).
+    SeRevertThreadImpersonation(PsGetCurrentThread());
     // The last thread closes the process's handles, in the process's context.
     if (Process->Pcb.ThreadCount <= 1)
         ObKillProcess(&Process->Pcb);
@@ -125,6 +127,37 @@ NTSTATUS PsRunSystemProgram(const char *ImageName)
             Process->UniqueProcessId, (unsigned)Status);
     PsDeleteProcess(Process, Thread);
     return Status;
+}
+
+// Runs Count copies of a system program at the same time (at most 4) and
+// waits for all of them: the syscall fuzzer uses it so that its instances
+// race with each other on several processors. Statuses[i] receives the exit
+// status of copy i, or why it could not start.
+NTSTATUS PsRunSystemPrograms(const char *ImageName, uint32_t Count, NTSTATUS *Statuses)
+{
+    EPROCESS *Processes[4];
+    ETHREAD *Threads[4];
+    if (!Count || Count > 4)
+        return STATUS_INVALID_PARAMETER;
+    NTSTATUS First = STATUS_SUCCESS;
+    for (uint32_t i = 0; i < Count; i++) {
+        Statuses[i] = PsCreateUserProcess(ImageName, &Processes[i], &Threads[i]);
+        if (!NT_SUCCESS(Statuses[i])) {
+            Processes[i] = NULL;
+            if (NT_SUCCESS(First))
+                First = Statuses[i];
+        }
+    }
+    for (uint32_t i = 0; i < Count; i++) {
+        if (!Processes[i])
+            continue;
+        KeWaitForSingleObject(&Threads[i]->Tcb, Executive, KernelMode, false, NULL);
+        Statuses[i] = Processes[i]->ExitStatus;
+        KdPrint("ps: process %s (pid %llu) exited with status 0x%08x\n", Processes[i]->ImageFileName,
+                Processes[i]->UniqueProcessId, (unsigned)Statuses[i]);
+        PsDeleteProcess(Processes[i], Threads[i]);
+    }
+    return First;
 }
 
 // --- System services ----------------------------------------------------------

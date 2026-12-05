@@ -69,8 +69,63 @@ static inline uint32_t KiIndexNoSpeculation(uint32_t Index, uint32_t Size)
     return Index & (uint32_t)Mask;
 }
 
+// The last system calls made on each processor, printed by the bug check
+// screen: with the fuzzer's seed this tells which calls, from which threads
+// and in which order, led to a crash, including one that depends on a race
+// between processors. A few stores per call.
+#define KI_TRACE_DEPTH 16
+
+typedef struct {
+    uint64_t Tsc;
+    uint64_t Arguments[4];
+    uint64_t ProcessId, ThreadId;
+    uint32_t Number;
+} KI_SYSCALL_TRACE;
+
+static KI_SYSCALL_TRACE KiSyscallTrace[MAXIMUM_PROCESSORS][KI_TRACE_DEPTH];
+static uint32_t KiSyscallTraceNext[MAXIMUM_PROCESSORS];
+
+static inline void KiTraceSystemCall(const KTRAP_FRAME *Frame)
+{
+    uint32_t Cpu = KeGetPcr()->Number;
+    if (Cpu >= MAXIMUM_PROCESSORS)
+        return;
+    ETHREAD *Thread = PsGetCurrentThread();
+    KI_SYSCALL_TRACE *T = &KiSyscallTrace[Cpu][KiSyscallTraceNext[Cpu]++ % KI_TRACE_DEPTH];
+    T->Tsc = __builtin_ia32_rdtsc();
+    T->Number = (uint32_t)Frame->Rax;
+    T->Arguments[0] = Frame->R10;
+    T->Arguments[1] = Frame->Rdx;
+    T->Arguments[2] = Frame->R8;
+    T->Arguments[3] = Frame->R9;
+    T->ProcessId = (uint64_t)Thread->Cid.UniqueProcess;
+    T->ThreadId = (uint64_t)Thread->Cid.UniqueThread;
+}
+
+// Called by KeBugCheck with the other processors frozen.
+void KiDumpSystemCallTrace(void)
+{
+    for (uint32_t Cpu = 0; Cpu < MAXIMUM_PROCESSORS; Cpu++) {
+        uint32_t Next = KiSyscallTraceNext[Cpu];
+        if (!Next)
+            continue;
+        KdPrint("Last system calls on processor %u (oldest first):\n", Cpu);
+        uint32_t Count = Next < KI_TRACE_DEPTH ? Next : KI_TRACE_DEPTH;
+        for (uint32_t i = Next - Count; i != Next; i++) {
+            const KI_SYSCALL_TRACE *T = &KiSyscallTrace[Cpu][i % KI_TRACE_DEPTH];
+            const char *Name = T->Number < ONOOS_SYSTEM_SERVICE_COUNT && KiServiceTable[T->Number].Name
+                                   ? KiServiceTable[T->Number].Name : "(invalid)";
+            KdPrint("  %016llx p%llu t%llu 0x%03x %-28s %p %p %p %p\n", (unsigned long long)T->Tsc,
+                    (unsigned long long)T->ProcessId, (unsigned long long)T->ThreadId, T->Number, Name,
+                    (void *)T->Arguments[0], (void *)T->Arguments[1], (void *)T->Arguments[2],
+                    (void *)T->Arguments[3]);
+        }
+    }
+}
+
 void KiSystemServiceDispatch(KTRAP_FRAME *Frame)
 {
+    KiTraceSystemCall(Frame);
     uint32_t Number = (uint32_t)Frame->Rax;
     if (Number >= ONOOS_SYSTEM_SERVICE_COUNT || !KiServiceTable[Number].Routine) {
         Frame->Rax = (uint64_t)(int64_t)STATUS_INVALID_SYSTEM_SERVICE;

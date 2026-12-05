@@ -98,36 +98,103 @@ static SECURITY_IMPERSONATION_LEVEL AllowedLevel(TOKEN *Token, KPROCESSOR_MODE M
     return Ok ? Level : SecurityIdentification;
 }
 
-NTSTATUS SeImpersonateClient(ETHREAD *Thread, TOKEN *Token, bool EffectiveOnly, KPROCESSOR_MODE Mode)
+// Prepares the token Thread will hold to impersonate Token: Token itself
+// (referenced) or a copy at the level the caller is allowed. *New is NULL
+// for Token == NULL (revert).
+static NTSTATUS PrepareToken(TOKEN *Token, bool EffectiveOnly, KPROCESSOR_MODE Mode, TOKEN **New)
 {
-    TOKEN *New = NULL;
-    if (Token) {
-        if (Token->TokenType != TokenImpersonation)
-            return STATUS_BAD_TOKEN_TYPE;
-        SECURITY_IMPERSONATION_LEVEL Level = AllowedLevel(Token, Mode);
-        if (Level != Token->ImpersonationLevel || EffectiveOnly) {
-            // A copy: at the reduced level, or without what is disabled.
-            NTSTATUS Status = SeDuplicateToken(Token, TokenImpersonation, Level, EffectiveOnly, &New);
-            if (!NT_SUCCESS(Status))
-                return Status;
-            if (!NT_SUCCESS(Status = ObAssignObjectSecurity(New, NULL, Token, KernelMode))) {
-                ObDereferenceObject(New);
-                return Status;
-            }
-        } else {
-            ObReferenceObject(Token);
-            New = Token;
-        }
+    *New = NULL;
+    if (!Token)
+        return STATUS_SUCCESS;
+    if (Token->TokenType != TokenImpersonation)
+        return STATUS_BAD_TOKEN_TYPE;
+    SECURITY_IMPERSONATION_LEVEL Level = AllowedLevel(Token, Mode);
+    if (Level == Token->ImpersonationLevel && !EffectiveOnly) {
+        ObReferenceObject(Token);
+        *New = Token;
+        return STATUS_SUCCESS;
     }
+    // A copy: at the reduced level, or without what is disabled.
+    TOKEN *Copy;
+    NTSTATUS Status = SeDuplicateToken(Token, TokenImpersonation, Level, EffectiveOnly, &Copy);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (!NT_SUCCESS(Status = ObAssignObjectSecurity(Copy, NULL, Token, KernelMode))) {
+        ObDereferenceObject(Copy);
+        return Status;
+    }
+    *New = Copy;
+    return STATUS_SUCCESS;
+}
+
+// Swaps Thread's impersonation token for New (whose reference it takes
+// over). Returns the previous token, still referenced, and its flag.
+static TOKEN *SwapToken(ETHREAD *Thread, TOKEN *New, bool EffectiveOnly, bool *PreviousEffectiveOnly)
+{
     KIRQL Old;
     KeAcquireSpinLock(&Thread->SecurityLock, &Old);
     TOKEN *Previous = Thread->ImpersonationToken;
+    if (PreviousEffectiveOnly)
+        *PreviousEffectiveOnly = Thread->ImpersonationEffectiveOnly;
     Thread->ImpersonationToken = New;
     Thread->ImpersonationEffectiveOnly = New && EffectiveOnly;
     KeReleaseSpinLock(&Thread->SecurityLock, Old);
+    return Previous;
+}
+
+NTSTATUS SeImpersonateClient(ETHREAD *Thread, TOKEN *Token, bool EffectiveOnly, KPROCESSOR_MODE Mode)
+{
+    TOKEN *New;
+    NTSTATUS Status = PrepareToken(Token, EffectiveOnly, Mode, &New);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    TOKEN *Previous = SwapToken(Thread, New, EffectiveOnly, NULL);
     if (Previous)
         ObDereferenceObject(Previous);
     return STATUS_SUCCESS;
+}
+
+// --- Scoped impersonation -------------------------------------------------------------
+
+// SeBeginImpersonation on a given thread (self-tests).
+NTSTATUS SepBeginImpersonationOn(SE_IMPERSONATION_SCOPE *Scope, ETHREAD *Thread, TOKEN *Client,
+                                 KPROCESSOR_MODE Mode)
+{
+    memset(Scope, 0, sizeof(*Scope));
+    if (!Thread)
+        return STATUS_INVALID_PARAMETER;       // system threads never impersonate
+    TOKEN *New;
+    NTSTATUS Status = PrepareToken(Client, false, Mode, &New);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Scope->Thread = Thread;
+    Scope->Previous = SwapToken(Thread, New, false, &Scope->PreviousEffectiveOnly);
+    Scope->Active = true;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS SeBeginImpersonation(SE_IMPERSONATION_SCOPE *Scope, TOKEN *Client, KPROCESSOR_MODE Mode)
+{
+    return SepBeginImpersonationOn(Scope, CurrentEThread(), Client, Mode);
+}
+
+void SeEndImpersonation(SE_IMPERSONATION_SCOPE *Scope)
+{
+    if (!Scope->Active)
+        return;
+    Scope->Active = false;
+    // Put back exactly what the thread had before the scope began.
+    TOKEN *Client = SwapToken(Scope->Thread, Scope->Previous, Scope->PreviousEffectiveOnly, NULL);
+    Scope->Previous = NULL;
+    if (Client)
+        ObDereferenceObject(Client);
+}
+
+void SeRevertThreadImpersonation(ETHREAD *Thread)
+{
+    TOKEN *Previous = SwapToken(Thread, NULL, false, NULL);
+    if (Previous)
+        ObDereferenceObject(Previous);
 }
 
 void SeReleaseThreadSecurity(ETHREAD *Thread)

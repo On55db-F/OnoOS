@@ -710,6 +710,7 @@ void KiInitializeInterrupts(void);
 void KiInitializeScheduler(void);
 void KiInitializeClock(void);
 void KiDispatchInterrupt(void);
+void KiDeliverPendingSoftwareInterrupts(KIRQL NewIrql);
 void KiClockInterrupt(KTRAP_FRAME *Frame);
 void KiRequestDispatchInterrupt(void);
 void KiSetKernelStack(uint64_t InitialStack);
@@ -731,5 +732,13 @@ void KeInitializeRandom(uint64_t BootEntropy);
 uint64_t KeGetRandom64(void);
 bool KeHasHardwareRandom(void);
 void KiInitializeSecurityCookie(void);
+// Control-flow guard (ke/guard.c).
+void KiGuardInitialize(void);
+NTSTATUS KiGuardRegisterImage(uint8_t *Base, uint64_t Size);
+void KiGuardUnregisterImage(uint8_t *Base);
+void KiGuardSelfTest(void (*Check)(bool Ok, const char *What));
+// Self-tests only: calls Target without the guard check (NX and paging
+// tests that must reach the page fault, not the guard).
+void KiCallUnchecked(void *Target);
 
 #endif

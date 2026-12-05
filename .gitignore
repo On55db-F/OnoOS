@@ -39,3 +39,4 @@ Thumbs.db
 *.pem
 *.pfx
 *.p12
+build-*/

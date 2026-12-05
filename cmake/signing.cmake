@@ -14,26 +14,25 @@ find_program(ONOOS_HOST_CC NAMES cc clang gcc clang${ONOOS_LLVM_SUFFIX} REQUIRED
              DOC "Host C compiler for build tools (tools/onosign)")
 
 set(ONOOS_SIGNING_KEY "" CACHE FILEPATH
-    "onosign secret key for kernel and drivers. Empty: test-signing with a key generated in the build tree.")
+    "onosign v2 signer secret key (Ed25519 + ML-DSA-65) for the boot loader, kernel and drivers. Empty: test-signing with a signer generated in the build tree.")
 set(ONOOS_EXTRA_TRUSTED_KEYS "" CACHE STRING
     "Extra onosign public keys (.pub) the kernel and loader trust, ;-separated (e.g. a vendor driver key)")
 
 set(ONOSIGN ${CMAKE_BINARY_DIR}/host/onosign)
 set(_onosign_sources
     ${CMAKE_SOURCE_DIR}/tools/onosign/onosign.c
+    ${CMAKE_SOURCE_DIR}/tools/common/crenv_host.c
     ${CMAKE_SOURCE_DIR}/kernel/rtl/imgverify.c
-    ${CMAKE_SOURCE_DIR}/kernel/rtl/ed25519.c
-    ${CMAKE_SOURCE_DIR}/kernel/rtl/sha2.c)
+    ${ONOOS_CRYPTO_SOURCES})
 add_custom_command(
     OUTPUT ${ONOSIGN}
     COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/host
-    COMMAND ${ONOOS_HOST_CC} -O2 -std=c11 -Wall -Wextra -DONOOS_CRYPTO_SIGNING
-            -I${CMAKE_SOURCE_DIR}/include -I${CMAKE_SOURCE_DIR}/kernel/include
+    COMMAND ${ONOOS_HOST_CC} -O2 -std=c11 -Wall -Wextra -Wno-unused-parameter -DONOOS_CRYPTO_SIGNING
+            -I${CMAKE_SOURCE_DIR}/include -I${CMAKE_SOURCE_DIR}/kernel/include ${ONOOS_CRYPTO_HOST_FLAGS}
             -o ${ONOSIGN} ${_onosign_sources}
-    DEPENDS ${_onosign_sources}
+    DEPENDS ${_onosign_sources} ${ONOOS_CRYPTO_HEADERS}
             ${CMAKE_SOURCE_DIR}/include/onoos/imagesig.h
             ${CMAKE_SOURCE_DIR}/kernel/include/onoos/imgverify.h
-            ${CMAKE_SOURCE_DIR}/kernel/include/onoos/crypto.h
     COMMENT "Building host tool onosign"
     VERBATIM)
 add_custom_target(onosign DEPENDS ${ONOSIGN})

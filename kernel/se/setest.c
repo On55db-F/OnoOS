@@ -10,6 +10,7 @@
 
 #include <onoos/se.h>
 #include <onoos/ex.h>
+#include <onoos/ps.h>
 
 void KiSelfTestCheck(bool Ok, const char *What);
 #define Check KiSelfTestCheck
@@ -464,7 +465,11 @@ static void TestRestricted(TOKEN *User)
     // Link an elevated copy and its limited token.
     TOKEN *Full = NULL;
     if (M && NT_SUCCESS(SeDuplicateToken(SeSystemToken, TokenPrimary, SecurityAnonymous, false, &Full))) {
-        SeLinkTokens(Full, M);
+        Check(SeLinkTokens(M, Full) == STATUS_INVALID_PARAMETER,
+              "se: a token cannot be linked as the limited half of a weaker one");
+        int64_t Before = ObpHeader(Full)->PointerCount;
+        Check(NT_SUCCESS(SeLinkTokens(Full, M)) && ObpHeader(Full)->PointerCount == Before + 1,
+              "se: link a full token and its limited token (one reference, limited -> full)");
         TOKEN *A = SeReferenceLinkedToken(M), *Bk = SeReferenceLinkedToken(Full);
         Check(A == Full && Bk == M && Full->ElevationType == TokenElevationTypeFull,
               "se: linked tokens point at each other");
@@ -474,6 +479,7 @@ static void TestRestricted(TOKEN *User)
             ObDereferenceObject(Bk);
         ObDereferenceObject(M);                     // the limited token goes away
         M = NULL;
+        Check(ObpHeader(Full)->PointerCount == Before, "se: deleting the limited token releases the full token");
         TOKEN *Gone = SeReferenceLinkedToken(Full);
         Check(!Gone, "se: link is cut when the limited token is deleted");
         if (Gone)
@@ -581,6 +587,83 @@ static void TestObjectAces(TOKEN *User)
     SeReleaseSecurityDescriptor(Parent);
 }
 
+// --- Scoped impersonation ----------------------------------------------------------
+
+NTSTATUS SepBeginImpersonationOn(SE_IMPERSONATION_SCOPE *Scope, ETHREAD *Thread, TOKEN *Client,
+                                 KPROCESSOR_MODE Mode);
+static ETHREAD TestThread;                      // only its security fields are used
+
+// Leaves through an error path in the middle of the scope.
+static NTSTATUS WorkAsClient(TOKEN *Client, bool Fail, TOKEN **Seen)
+{
+    SE_SCOPED_IMPERSONATION(Scope);
+    NTSTATUS Status = SepBeginImpersonationOn(&Scope, &TestThread, Client, KernelMode);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    *Seen = TestThread.ImpersonationToken;
+    if (Fail)
+        return STATUS_UNSUCCESSFUL;             // the scope still reverts
+    return STATUS_SUCCESS;
+}
+
+static void TestImpersonationScope(TOKEN *User)
+{
+    TOKEN *Client = NULL, *Other = NULL, *Seen = NULL;
+    if (!NT_SUCCESS(SeDuplicateToken(User, TokenImpersonation, SecurityImpersonation, false, &Client)) ||
+        !NT_SUCCESS(SeDuplicateToken(SeSystemToken, TokenImpersonation, SecurityImpersonation, false, &Other))) {
+        Check(false, "se: impersonation tokens for the scope tests");
+        return;
+    }
+    KeInitializeSpinLock(&TestThread.SecurityLock);
+    int64_t Before = ObpHeader(Client)->PointerCount;
+    Check(WorkAsClient(Client, true, &Seen) == STATUS_UNSUCCESSFUL && Seen == Client &&
+              !TestThread.ImpersonationToken && ObpHeader(Client)->PointerCount == Before,
+          "se: an error path out of an impersonation scope reverts and leaks nothing");
+
+    // A scope inside a thread that already impersonates gives its token back.
+    SeImpersonateClient(&TestThread, Other, false, KernelMode);
+    Check(NT_SUCCESS(WorkAsClient(Client, false, &Seen)) && Seen == Client && TestThread.ImpersonationToken == Other,
+          "se: a scope restores the token the thread had before");
+    {
+        SE_SCOPED_IMPERSONATION(Outer);
+        SepBeginImpersonationOn(&Outer, &TestThread, Client, KernelMode);
+        SeEndImpersonation(&Outer);
+        SeEndImpersonation(&Outer);             // twice: harmless
+        Check(TestThread.ImpersonationToken == Other, "se: ending a scope twice is harmless");
+    }
+    Check(WorkAsClient(SeSystemToken, false, &Seen) == STATUS_BAD_TOKEN_TYPE && TestThread.ImpersonationToken == Other,
+          "se: a primary token cannot be impersonated; the thread keeps its token");
+    SeRevertThreadImpersonation(&TestThread);
+    Check(!TestThread.ImpersonationToken, "se: revert at thread exit drops the client's token");
+    ObDereferenceObject(Other);
+    ObDereferenceObject(Client);
+}
+
+// --- Restricted tokens never climb ----------------------------------------------------
+
+static void TestNoClimb(TOKEN *User)
+{
+    SID_AND_ATTRIBUTES Users = { SeAliasUsersSid, 0 };
+    TOKEN *R = NULL, *Copy = NULL, *R2 = NULL;
+    if (!NT_SUCCESS(SeFilterToken(User, 0, 1, &Users, 0, NULL, 1, &Users, &R)))
+        return Check(false, "se: filtered token for the climb tests");
+    Check(SeTokenIsSubset(R, User) && !SeTokenIsSubset(User, R), "se: a filtered token is a subset of its source");
+    Check(NT_SUCCESS(SeDuplicateToken(R, TokenPrimary, SecurityAnonymous, false, &Copy)) && Copy->RestrictedSidCount == 1 &&
+              !Copy->LinkedToken,
+          "se: a duplicate of a restricted token stays restricted and unlinked");
+    // Filtering again can only narrow the restricting SIDs.
+    SID_AND_ATTRIBUTES World = { SeWorldSid, 0 };
+    Check(NT_SUCCESS(SeFilterToken(R, 0, 0, NULL, 0, NULL, 1, &World, &R2)) && R2->RestrictedSidCount == 1 &&
+              !RtlEqualSid(R2->RestrictedSids[0].Sid, SeWorldSid),
+          "se: filtering a restricted token cannot add restricting SIDs");
+    Check(SeLinkTokens(R, User) == STATUS_INVALID_PARAMETER, "se: a restricted token cannot be the full half of a link");
+    if (R2)
+        ObDereferenceObject(R2);
+    if (Copy)
+        ObDereferenceObject(Copy);
+    ObDereferenceObject(R);
+}
+
 void SeRunSelfTests(void)
 {
     if (!NT_SUCCESS(SeCreateLogonSession(&TestLogon))) {
@@ -598,6 +681,8 @@ void SeRunSelfTests(void)
     TestLogonSessions(User);
     TestRestricted(User);
     TestObjectAces(User);
+    TestImpersonationScope(User);
+    TestNoClimb(User);
     ObDereferenceObject(Low);
     ObDereferenceObject(User);
     SeDeleteLogonSession(TestLogon);

@@ -152,6 +152,11 @@ NTSYSAPI NTSTATUS NtAccessCheckByTypeResultList(PSECURITY_DESCRIPTOR SecurityDes
                                                 ULONG *PrivilegeSetLength, ACCESS_MASK *GrantedAccessList,
                                                 NTSTATUS *AccessStatusList);
 
+// OnoOS logon sessions, for the LSA (SeTcbPrivilege): a new session for
+// NtCreateToken, and its end (it goes away with its last token).
+NTSYSAPI NTSTATUS NtCreateLogonSession(LUID *LogonId);
+NTSYSAPI NTSTATUS NtDeleteLogonSession(const LUID *LogonId);
+
 // Impersonation. NtSetInformationThread supports ThreadImpersonationToken
 // (a token handle, or NULL to stop impersonating).
 NTSYSAPI NTSTATUS NtSetInformationThread(HANDLE ThreadHandle, ULONG ThreadInformationClass,

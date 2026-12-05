@@ -91,6 +91,7 @@ static const char *StopCodeName(uint32_t Code)
 }
 
 void KiDumpLastTrapFrame(void);
+void KiDumpSystemCallTrace(void);
 
 void KiFreezeOtherProcessors(void);
 
@@ -110,8 +111,18 @@ NORETURN void KeBugCheck(uint32_t Code, uint64_t P1, uint64_t P2, uint64_t P3, u
     KdPrint("    Parameters: %p %p\n                %p %p\n", (void *)P1, (void *)P2, (void *)P3, (void *)P4);
     if (KiPcrReady)
         KdPrint("    Processor %u of %u\n", KeGetCurrentProcessorNumber(), KeNumberProcessors);
+    // The STOP screen clears the boot log: name the failed check on it.
+    if (Code == KE_STOP_SELF_TEST_FAILED && P1 >= 0xFFFF800000000000ull)
+        KdPrint("    Failed check #%llu: %s\n", P2, (const char *)P1);
+    {
+        // KASLR: addresses above minus this base are offsets in ONOKRNL.EXE.
+        extern const uint8_t __ImageBase[];
+        KdPrint("    Kernel image at %p\n", (const void *)__ImageBase);
+    }
     KdPrint("\n");
     KiDumpLastTrapFrame();
+    KdPrint("\n");
+    KiDumpSystemCallTrace();
     KdPrint("\n");
     KdPrint("The system has been halted. This is a development build for virtual\n"
             "machines only. Please report the message above with the serial log.\n");

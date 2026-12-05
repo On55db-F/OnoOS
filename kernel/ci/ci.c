@@ -37,7 +37,8 @@ bool CiIsTestSigning(void)
 
 void CiInitialize(void)
 {
-    KdPrint("ci: kernel-mode code integrity enforced: only signed drivers load (%u trusted key%s)\n",
+    KdPrint("ci: kernel-mode code integrity enforced: only drivers with a hybrid signature load "
+            "(%u trusted signer%s, classical AND post-quantum signatures required)\n",
             (unsigned)ARRAY_SIZE(OnoTrustedKeys), ARRAY_SIZE(OnoTrustedKeys) == 1 ? "" : "s");
     for (unsigned i = 0; i < ARRAY_SIZE(OnoTrustedKeys); i++)
         KdPrint("ci:   %s%s\n", OnoTrustedKeys[i].Name,
@@ -71,6 +72,9 @@ static NTSTATUS Validate(const char *Name, const void *File, uint64_t Size, uint
         memcpy(Info->Digest, R.Digest, sizeof(R.Digest));
         Info->Signer = R.Key ? R.Key->Name : NULL;
         Info->TestSigned = R.Key && (R.Key->Flags & IMGSIG_KEY_TEST);
+        Info->RecordCount = R.RecordCount;
+        memcpy(Info->RecordAlgorithm, R.RecordAlgorithm, sizeof(R.RecordAlgorithm));
+        memcpy(Info->RecordOffset, R.RecordOffset, sizeof(R.RecordOffset));
     }
     if (!Quiet && S != IMGSIG_OK) {
         VidSetColor(VID_COLOR_WARNING, VID_COLOR_BG);
@@ -165,11 +169,29 @@ static void DriverTests(void)
     Validate("tampered copy", Copy, Size, ONOSIG_USAGE_DRIVER, NULL, 0, &V, true);
     KiSelfTestCheck(V.Status == IMGSIG_DIGEST_MISMATCH, "ci: one bit changed in a signed driver is detected");
 
-    // One flipped bit in the signature itself.
+    // One flipped bit in each signature: the classical one and the
+    // post-quantum one must each be checked on their own.
+    Validate("signed copy", File, Size, ONOSIG_USAGE_DRIVER, NULL, 0, &V, true);
+    CI_VALIDATION Good = V;
+    bool EachChecked = Good.Status == IMGSIG_OK && Good.RecordCount >= 2;
+    for (uint32_t r = 0; r < Good.RecordCount && EachChecked; r++) {
+        memcpy(Copy, File, Size);
+        Copy[Good.RecordOffset[r] + 10] ^= 0x01;
+        Validate("forged copy", Copy, Size, ONOSIG_USAGE_DRIVER, NULL, 0, &V, true);
+        EachChecked = V.Status == IMGSIG_BAD_SIGNATURE;
+    }
+    KiSelfTestCheck(EachChecked, "ci: a forged Ed25519 or ML-DSA-65 signature is refused (each checked)");
+
+    // The signed header names its algorithms: removing the post-quantum
+    // record (attack on the hybrid) breaks the format or the signature.
     memcpy(Copy, File, Size);
-    Copy[Size - 1] ^= 0x01;
-    Validate("forged copy", Copy, Size, ONOSIG_USAGE_DRIVER, NULL, 0, &V, true);
-    KiSelfTestCheck(V.Status == IMGSIG_BAD_SIGNATURE, "ci: a forged signature is refused");
+    if (Good.RecordCount >= 2) {
+        uint8_t *Sig = Copy + Good.RecordOffset[0] - 24 - sizeof(ONOOS_IMAGE_SIGNATURE_HEADER);
+        Sig[__builtin_offsetof(ONOOS_IMAGE_SIGNATURE_HEADER, SignatureCount)] = 1;
+    }
+    Validate("downgraded copy", Copy, Size, ONOSIG_USAGE_DRIVER, NULL, 0, &V, true);
+    KiSelfTestCheck(V.Status == IMGSIG_BAD_FORMAT || V.Status == IMGSIG_BAD_SIGNATURE,
+                    "ci: a signature downgraded to one algorithm is refused");
 
     // Signature stripped (certificate table directory cleared).
     memcpy(Copy, File, Size);

@@ -12,4 +12,5 @@ target_sources(onokrnl PRIVATE
 )
 
 # Loadable driver images (.sys), each signed after linking.
+add_subdirectory(lib/guard)
 add_subdirectory(sample/onotest)

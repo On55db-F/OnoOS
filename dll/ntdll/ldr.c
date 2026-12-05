@@ -261,12 +261,71 @@ static NORETURN void Fail(const char *What, NTSTATUS Status)
         ;
 }
 
-NORETURN void LdrInitializeThunk(ONOOS_START_INFO *Info)
+// --- Stack cookies (/GS) -------------------------------------------------------
+
+// 64 random bits: RDRAND when the processor has it, mixed with the time
+// stamp counter and this process's random stack address (ASLR).
+__attribute__((no_stack_protector)) static uint64_t LdrpRandom64(void)
+{
+    static uint64_t State;
+    uint32_t Eax, Ebx, Ecx, Edx;
+    __asm__ volatile("cpuid" : "=a"(Eax), "=b"(Ebx), "=c"(Ecx), "=d"(Edx) : "a"(1), "c"(0));
+    uint64_t Hardware = 0;
+    if (Ecx & (1u << 30)) {
+        for (int Try = 0; Try < 10; Try++) {
+            unsigned char Ok;
+            __asm__ volatile("rdrand %0; setc %1" : "=r"(Hardware), "=qm"(Ok) : : "cc");
+            if (Ok)
+                break;
+        }
+    }
+    State += 0x9E3779B97F4A7C15ULL ^ __builtin_ia32_rdtsc() ^ (uint64_t)__builtin_frame_address(0);
+    uint64_t Z = State ^ Hardware;
+    Z = (Z ^ (Z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    Z = (Z ^ (Z >> 27)) * 0x94D049BB133111EBULL;
+    return Z ^ (Z >> 31);
+}
+
+// Gives the /GS cookie of a module (published in its load configuration) a
+// random value for this process, before any of the module's code runs.
+// Images without a load configuration, or whose cookie is not the linker's
+// default, are left alone.
+__attribute__((no_stack_protector)) static void LdrpInitializeSecurityCookie(const ONOOS_START_MODULE *Module)
+{
+    uint8_t *Base = (uint8_t *)Module->Base;
+    uint32_t Size = 0;
+    const PE_LOAD_CONFIG_DIRECTORY64 *Config = ImageDirectory(Base, PE_DIR_LOAD_CONFIG, &Size);
+    if (!Config || Size < __builtin_offsetof(PE_LOAD_CONFIG_DIRECTORY64, SecurityCookie) + 8 ||
+        (uint64_t)((const uint8_t *)Config - Base) + __builtin_offsetof(PE_LOAD_CONFIG_DIRECTORY64, SecurityCookie) + 8 >
+            Module->Size ||
+        Config->Size < __builtin_offsetof(PE_LOAD_CONFIG_DIRECTORY64, SecurityCookie) + 8)
+        return;
+    uint64_t CookieVa = Config->SecurityCookie;
+    if (!CookieVa || CookieVa < (uint64_t)Base || CookieVa - (uint64_t)Base > Module->Size - 8 || (CookieVa & 7))
+        return;
+    uint64_t *Cookie = (uint64_t *)CookieVa;
+    if (*Cookie != PE_DEFAULT_SECURITY_COOKIE)
+        return;
+    uint64_t Value;
+    do {
+        // The top 16 bits zero, as other NT systems do.
+        Value = LdrpRandom64() & 0x0000FFFFFFFFFFFFULL;
+    } while (!Value || Value == PE_DEFAULT_SECURITY_COOKIE);
+    *Cookie = Value;
+}
+
+// The first code of every process. It runs on the default cookie of ntdll
+// and replaces it, so it carries no stack check itself.
+__attribute__((no_stack_protector)) NORETURN void LdrInitializeThunk(ONOOS_START_INFO *Info)
 {
     if (!Info || Info->Version != ONOOS_START_INFO_VERSION || !Info->ModuleCount ||
         Info->ModuleCount > ONOOS_START_MAX_MODULES || Info->ExecutableIndex >= Info->ModuleCount)
         Fail("bad start information", STATUS_INVALID_PARAMETER);
     LdrpStartInfo = Info;
+
+    // Stack cookies before any other code of the modules runs.
+    for (uint32_t i = 0; i < Info->ModuleCount; i++)
+        LdrpInitializeSecurityCookie(&Info->Modules[i]);
 
     // Imports first, for every module (ntdll itself imports nothing).
     for (uint32_t i = 0; i < Info->ModuleCount; i++) {

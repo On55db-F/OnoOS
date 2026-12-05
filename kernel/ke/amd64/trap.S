@@ -79,9 +79,6 @@ KiTrapCommon:
     jz      3f
     swapgs
     lfence                            // no speculative GS-relative load with the wrong base (Spectre v1, SWAPGS)
-    pushfq                            // SMAP: never inherit RFLAGS.AC from user mode
-    andq    $~0x40000, (%rsp)
-    popfq
     jmp     1f
 3:  // From kernel mode. NMI, #DF and #MC can arrive between the SWAPGS and
     // the stack switch of the SYSCALL entry, or between the SWAPGS and the
@@ -110,7 +107,12 @@ KiTrapCommon:
     popq    %rcx
     popq    %rax
     lfence
-1:
+1:  // SMAP: never inherit RFLAGS.AC, neither from user mode nor from a
+    // kernel user-memory copy that was interrupted (its AC comes back with
+    // the IRETQ). IF is 0 here, so POPFQ keeps interrupts off.
+    pushfq
+    andq    $~0x40000, (%rsp)
+    popfq
     pushq   %rax
     pushq   %rbx
     pushq   %rcx

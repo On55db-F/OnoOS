@@ -356,6 +356,22 @@ static void ProtectImage(LOAD_CONTEXT *C)
     KeFlushTlbRange(NULL, (uint64_t)C->Base, Pages);
 }
 
+// Makes kernel pages (image or non-paged memory, 4 KiB mappings) read-only
+// or writable again, on every processor. Used for the control-flow guard
+// state and bitmaps (ke/guard.c).
+void MmSetKernelPagesWritable(void *Va, size_t Size, bool Writable)
+{
+    uint64_t Start = ALIGN_DOWN((uint64_t)Va, PAGE_SIZE);
+    uint64_t Pages = (ALIGN_UP((uint64_t)Va + Size, PAGE_SIZE) - Start) / PAGE_SIZE;
+    for (uint64_t P = 0; P < Pages; P++) {
+        uint64_t *Pte = MiGetPte(0, Start + P * PAGE_SIZE, false);
+        if (!Pte || !(*Pte & PTE_PRESENT) || (*Pte & PTE_LARGE))
+            KeBugCheck(KE_STOP_SECURITY_CHECK_FAILURE, KE_SECURITY_CHECK_GUARD_ICALL, Start + P * PAGE_SIZE, 1, 0);
+        *Pte = Writable ? (*Pte | PTE_WRITE) : (*Pte & ~PTE_WRITE);
+    }
+    KeFlushTlbRange(NULL, Start, Pages);
+}
+
 NTSTATUS MmLoadSystemImage(const char *Path, LDR_MODULE **Out)
 {
     *Out = NULL;
@@ -397,6 +413,10 @@ NTSTATUS MmLoadSystemImage(const char *Path, LDR_MODULE **Out)
         Status = Relocate(&C);
         if (NT_SUCCESS(Status))
             Status = ResolveImports(&C);
+        // Control-flow guard: its valid call targets, and its guard
+        // pointers aimed at the kernel's checks (before they turn read-only).
+        if (NT_SUCCESS(Status))
+            Status = KiGuardRegisterImage(C.Base, C.ImageSize);
     }
     if (!NT_SUCCESS(Status)) {
         if (C.Base)
@@ -429,6 +449,7 @@ NTSTATUS MmLoadSystemImage(const char *Path, LDR_MODULE **Out)
 
 void MmUnloadSystemImage(LDR_MODULE *M)
 {
+    KiGuardUnregisterImage(M->Base);
     KIRQL Old;
     KeAcquireSpinLock(&MmLoadedModuleLock, &Old);
     RemoveEntryList(&M->Links);

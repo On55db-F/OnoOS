@@ -75,6 +75,8 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends clang-18 libclang-rt-18-dev
+      - name: Crypto provider known-answer tests (ASan, UBSan)
+        run: tools/crypto-test.sh build-crypto-test
       - name: Fuzz (2 minutes per target)
         run: tools/fuzz-host.sh 120 build-fuzz
       - name: Upload crash inputs
@@ -112,7 +114,9 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends \
             clang-18 lld-18 cmake ninja-build mtools dosfstools xorriso \
-            qemu-system-x86 ovmf python3
+            qemu-system-x86 ovmf python3 sbsigntool openssl python3-pip
+          pip3 install --user --quiet virt-firmware
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Configure
         run: |
@@ -145,6 +149,21 @@ jobs:
           SCREENSHOT: build/smp4-screen.ppm
         run: tools/smoke-test.sh build/onoos-*-x86_64-vm-test-only.iso 240
 
+      # VirtualBox on Hyper-V delivers the DISPATCH_LEVEL / APC_LEVEL
+      # self-IPIs late (STOP 0xE2 seen there): boot a kernel that holds them
+      # back until the next interrupt, so nothing relies on prompt delivery.
+      - name: Boot test, late software interrupts (VirtualBox on Hyper-V), 1 and 2 processors
+        env:
+          SERIAL_LOG: build-lazy/lazy-serial.log
+          SCREENSHOT: build-lazy/lazy-screen.ppm
+        run: |
+          cmake -S . -B build-lazy -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-x86_64-onoos.cmake \
+            -DONOOS_LLVM_SUFFIX=-18 -DONOOS_DEBUG_LAZY_SELF_IPI=ON
+          cmake --build build-lazy --target iso
+          ONOOS_QEMU_SMP=1 tools/smoke-test.sh build-lazy/onoos-*-x86_64-vm-test-only.iso 180
+          ONOOS_QEMU_SMP=2 SERIAL_LOG=build-lazy/lazy-smp2-serial.log tools/smoke-test.sh build-lazy/onoos-*-x86_64-vm-test-only.iso 180
+
       - name: System call fuzzing (onofuzz, 2 processors)
         env:
           ONOOS_QEMU_SMP: 2
@@ -156,14 +175,20 @@ jobs:
       - name: Storage and keyboard test (AHCI, IDE, FAT, PS/2)
         run: tools/io-test.sh build/onoos-*-x86_64-vm-test-only.iso 180
 
-      - name: Code integrity test (unsigned, tampered and foreign kernels refused)
+      - name: Code integrity test (bad loaders refused by the shim, bad kernels by the loader)
         run: tools/signing-test.sh build 90
+
+      - name: UEFI Secure Boot test (enrolled keys, signed and unsigned shim, tampered loader)
+        run: tools/secureboot-test.sh build 240
+
+      - name: Disk encryption test (key file, passphrase, recovery code, wrong passphrase)
+        run: FDE_TEST_LOGS=build tools/fde-test.sh build 300
 
       - name: Checksums
         if: always()
         run: |
           cd build
-          sha256sum *.iso boot/BOOTX64.EFI kernel/ONOKRNL.EXE drivers/sample/onotest/ONOTEST.SYS > SHA256SUMS 2>/dev/null || true
+          sha256sum *.iso boot/BOOTX64.EFI boot/ONOLDR.EFI kernel/ONOKRNL.EXE drivers/sample/onotest/ONOTEST.SYS > SHA256SUMS 2>/dev/null || true
           cat SHA256SUMS || true
 
       - name: Upload ISO (VM / test only)
@@ -186,7 +211,9 @@ jobs:
             build/*-serial.log
             build/*-screen.ppm
             build/io-test-*.log
+            build/fde-test-*.log
             build/syscall-fuzz-serial.log
+            build-lazy/*-serial.log
           if-no-files-found: ignore
           retention-days: 14
 

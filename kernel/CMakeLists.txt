@@ -24,6 +24,8 @@ add_executable(onokrnl
     ke/smptest.c
     ke/random.c
     ke/gs.c
+    ke/guard.c
+    ke/amd64/guard.S
     hal/serial.c
     hal/pic.c
     hal/apic.c
@@ -69,16 +71,30 @@ add_executable(onokrnl
     ps/psapc.c
     rtl/string.c
     rtl/print.c
-    rtl/sha2.c
-    rtl/ed25519.c
     rtl/imgverify.c
     ci/ci.c
+    crypto/crenv.c
     mm/sysload.c
     io/ioload.c
     vid/fbcon.c
     vid/font.c
 )
+onoos_add_crypto(onokrnl)
+# The vendored post-quantum and Argon2 code keeps some large temporaries on
+# the stack (up to ~5 KiB, unchanged upstream sources). It runs on ordinary
+# 32 KiB kernel stacks, so it gets a higher frame limit than the 2 KiB of
+# the rest of the kernel (ONOOS_KERNEL_MITIGATION_FLAGS).
+set_source_files_properties(${ONOOS_CRYPTO_SOURCES} PROPERTIES COMPILE_OPTIONS "-Wframe-larger-than=8192")
 set_target_properties(onokrnl PROPERTIES OUTPUT_NAME "ONOKRNL" SUFFIX ".EXE")
+
+# Test build only: the local APIC's DISPATCH_LEVEL and APC_LEVEL self-IPIs
+# are held back until the next interrupt, the way VirtualBox on Hyper-V
+# delivers them late. CI boots such a kernel so that no code relies on the
+# hypervisor delivering them the moment the IRQL drops.
+option(ONOOS_DEBUG_LAZY_SELF_IPI "Test kernel: deliver software interrupts late, like some hypervisors" OFF)
+if(ONOOS_DEBUG_LAZY_SELF_IPI)
+    target_compile_definitions(onokrnl PRIVATE ONOOS_DEBUG_LAZY_SELF_IPI=1)
+endif()
 target_include_directories(onokrnl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(onokrnl PRIVATE $<$<COMPILE_LANGUAGE:C>:${ONOOS_FREESTANDING_FLAGS} ${ONOOS_KERNEL_MITIGATION_FLAGS}>)
 target_link_options(onokrnl PRIVATE
@@ -87,6 +103,7 @@ target_link_options(onokrnl PRIVATE
     -Wl,/entry:KiSystemStartup
     -Wl,/base:0xFFFFF80000000000
     -Wl,/dynamicbase:no
+    -Wl,/guard:cf
     -Wl,/def:${CMAKE_CURRENT_SOURCE_DIR}/onokrnl.def
     -Wl,/implib:${CMAKE_CURRENT_BINARY_DIR}/ONOKRNL.lib
 )
@@ -105,6 +122,7 @@ target_sources(onokrnl PRIVATE
     hal/pci.c
     io/iomgr.c
     io/partition.c
+    io/volcrypt.c
     io/file.c
     io/filesvc.c
     io/console.c

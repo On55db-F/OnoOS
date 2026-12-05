@@ -29,6 +29,9 @@ void KiRunMultiprocessorSelfTests(void);
 void ObRunSelfTests(void);
 void SeInitSystem(void);
 void SeRunSelfTests(void);
+const char *CrRunSelfTests(void (*Report)(bool Ok, const char *What));
+void CrSetBootEntropy(const uint8_t *Seed, size_t Length);   // crypto/crenv.c
+void CrZeroize(void *Buffer, size_t Length);
 
 // System call fuzzing (test ISO only, see tools/syscall-fuzz.sh): when the
 // system files hold ONOFUZZ.EXE, it is run KI_FUZZ_ROUNDS times, each run a
@@ -36,6 +39,8 @@ void SeRunSelfTests(void);
 // only a kernel STOP, a hang or kernel pool that the rounds leave behind
 // counts as a failure. Regular ISOs do not ship ONOFUZZ.EXE.
 #define KI_FUZZ_ROUNDS 6
+#define KI_FUZZ_INSTANCES 2
+
 static void KiRunSyscallFuzzer(void)
 {
     uint64_t InUseBefore = 0, InUseAfter = 0, Reserved, Count;
@@ -46,10 +51,15 @@ static void KiRunSyscallFuzzer(void)
             ExGetPoolStatistics(&InUseBefore, &Reserved, &Count);
             TagCount = ExGetPoolTagStatistics(Tags, ARRAY_SIZE(Tags));
         }
-        NTSTATUS Status = PsRunSystemProgram("ONOFUZZ.EXE");
+        // Two instances at once: they share a few object names, so their
+        // calls race with each other on different processors.
+        NTSTATUS Statuses[KI_FUZZ_INSTANCES];
+        NTSTATUS Status = PsRunSystemPrograms("ONOFUZZ.EXE", KI_FUZZ_INSTANCES, Statuses);
         if (Status == STATUS_OBJECT_NAME_NOT_FOUND)
             return;   // not a fuzzing ISO
-        KdPrint("fuzz: round %d of %d ended with status 0x%08x\n", Round + 1, KI_FUZZ_ROUNDS, (unsigned)Status);
+        for (int i = 0; i < KI_FUZZ_INSTANCES; i++)
+            KdPrint("fuzz: round %d of %d, instance %d ended with status 0x%08x\n", Round + 1, KI_FUZZ_ROUNDS, i + 1,
+                    (unsigned)Statuses[i]);
     }
     ExGetPoolStatistics(&InUseAfter, &Reserved, &Count);
     uint32_t AfterCount = ExGetPoolTagStatistics(TagsAfter, ARRAY_SIZE(TagsAfter));
@@ -76,14 +86,23 @@ static void KiRunSyscallFuzzer(void)
 
 static void KiPhase1Initialize(LOADER_BLOCK *Lb);
 
-void KiSelfTestCheck(bool Ok, const char *What)
+// STOP 0xE2 parameters: 1 = the check's description (printed on the STOP
+// screen), 2 = its number counted from 1 in boot order (a good boot's serial
+// log lists the checks in the same order), 3 = the address of the code that
+// made it, 4 = the kernel image base (3 - 4 = offset in ONOKRNL.EXE).
+extern const uint8_t __ImageBase[];   // the kernel's own image (lld-link)
+static uint32_t KiSelfTestNumber;
+
+__attribute__((noinline)) void KiSelfTestCheck(bool Ok, const char *What)
 {
+    uint32_t Number = ++KiSelfTestNumber;
     VidSetColor(Ok ? VID_COLOR_OK : VID_COLOR_WARNING, VID_COLOR_BG);
     KdPrint("  [%s] ", Ok ? " OK " : "FAIL");
     VidSetColor(VID_COLOR_TEXT, VID_COLOR_BG);
     KdPrint("%s\n", What);
     if (!Ok)
-        KeBugCheck(KE_STOP_SELF_TEST_FAILED, 0, 0, 0, 0);
+        KeBugCheck(KE_STOP_SELF_TEST_FAILED, (uint64_t)What, Number, (uint64_t)__builtin_return_address(0),
+                   (uint64_t)__ImageBase);
 }
 #define Check KiSelfTestCheck
 
@@ -112,9 +131,15 @@ static void TestInterrupts(void)
     Check(Deferred && DpcRuns == 1 && DpcIrql == DISPATCH_LEVEL,
           "dpc: deferred while at DISPATCH_LEVEL, run at DISPATCH_LEVEL on lowering");
 
+    // At least 5 ticks within a 20 ms stall measured by the TSC, waiting up
+    // to 500 ms more: on a loaded host or under a hypervisor that delivers
+    // timer interrupts late (VirtualBox on Hyper-V) the two clocks drift,
+    // which is not what this check is about.
     uint64_t T0 = KeTickCount;
     uint64_t C0 = KeQueryPerformanceCounter(NULL);
     KeStallExecutionProcessor(20000);
+    for (int Ms = 0; Ms < 500 && KeTickCount - T0 < 5; Ms++)
+        KeStallExecutionProcessor(1000);
     uint64_t Ticks = KeTickCount - T0;
     uint64_t Us = (KeQueryPerformanceCounter(NULL) - C0) * 1000000 / HalTscFrequency();
     KdPrint("  (20 ms stall: %llu clock ticks, %llu us by TSC)\n", Ticks, Us);
@@ -129,7 +154,7 @@ static void TestSystemVa(void)
     memset((void *)Limit, 0x5A, KE_KERNEL_STACK_SIZE);
     KiFaultProbe.Faulted = false;
     KiFaultProbe.Armed = true;
-    ((void (*)(void))(Limit - 8))();     // the guard page must not be mapped
+    KiCallUnchecked((void *)(Limit - 8));     // the guard page must not be mapped
     KiFaultProbe.Armed = false;
     Check(KiFaultProbe.Faulted && !(KiFaultProbe.ErrorCode & 1), "mm: kernel stack guard page");
     MmDeleteKernelStack(Top, KE_KERNEL_STACK_SIZE);
@@ -161,7 +186,7 @@ static void RunSelfTests(void)
     Data[0] = 0xC3;   // RET
     KiFaultProbe.Faulted = false;
     KiFaultProbe.Armed = true;
-    ((void (*)(void))Data)();
+    KiCallUnchecked(Data);
     KiFaultProbe.Armed = false;
     Check(KiFaultProbe.Faulted && (KiFaultProbe.ErrorCode & 0x10) &&
           KiFaultProbe.Address == (uint64_t)Data,
@@ -170,7 +195,7 @@ static void RunSelfTests(void)
     // Identity map gone: the lower half must be unmapped.
     KiFaultProbe.Faulted = false;
     KiFaultProbe.Armed = true;
-    ((void (*)(void))0x100000)();
+    KiCallUnchecked((void *)0x100000);
     KiFaultProbe.Armed = false;
     Check(KiFaultProbe.Faulted && !(KiFaultProbe.ErrorCode & 1),
           "paging: lower half (identity map) is not mapped");
@@ -214,6 +239,8 @@ static void RunSelfTests(void)
     KiRunMultiprocessorSelfTests();
     ObRunSelfTests();
     SeRunSelfTests();
+    KdPrint("Control-flow guard self-tests:\n");
+    KiGuardSelfTest(KiSelfTestCheck);
 }
 
 // Never returns, and is live while the stack cookie changes: no stack
@@ -257,6 +284,7 @@ __attribute__((no_stack_protector)) void KiInitializeKernel(uint64_t LoaderBlock
     MmInitialize(Lb);
     ExInitializePool();
     KdPrint("ex: pool ready\n");
+    KiGuardInitialize();            // indirect calls are checked from here on
 
     // Threads: the boot code becomes the first thread of the system process.
     KiInitializeScheduler();
@@ -291,6 +319,16 @@ static void KiPhase1Initialize(LOADER_BLOCK *Lb)
     MmInitSystemPhase1();   // section objects, working-set manager
 
     RunSelfTests();
+
+    // Crypto provider known-answer tests (docs/CRYPTOGRAPHY.md): code
+    // integrity and disk encryption rely on it, so a wrong answer is fatal.
+    // Before the I/O system: encrypted volumes use it.
+    if (Lb->BootFlags & LB_BOOT_ENTROPY)
+        CrSetBootEntropy(Lb->BootEntropy, sizeof(Lb->BootEntropy));
+    CrZeroize(Lb->BootEntropy, sizeof(Lb->BootEntropy));
+    KdPrint("\n");
+    CrRunSelfTests(KiSelfTestCheck);
+    KdPrint("ke: firmware Secure Boot %s\n", Lb->BootFlags & LB_BOOT_SECURE_BOOT ? "enforced" : "off");
 
     // ACPI, PCI, storage, file systems, keyboard.
     IoInitSystem(Lb);

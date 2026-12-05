@@ -1048,6 +1048,8 @@ NTSTATUS MmMapViewOfSection(SECTION *Section, KPROCESS *Process, void **BaseAddr
             return STATUS_INVALID_VIEW_SIZE;
         if (!Size)
             Size = SectionBytes - Aligned;
+        else if (Size > SectionBytes)
+            return STATUS_INVALID_VIEW_SIZE;  // checked before the additions below can wrap
         else
             Size += Offset - Aligned;
         Size = ALIGN_UP(Size, PAGE_SIZE);

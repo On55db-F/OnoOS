@@ -3,4 +3,5 @@
 
 # User-mode system DLLs. Only include/ and dll/ headers are visible here,
 # never kernel/include (docs/LICENSING.md, section 3).
+add_subdirectory(gs)
 add_subdirectory(ntdll)

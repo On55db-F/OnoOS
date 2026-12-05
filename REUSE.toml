@@ -17,3 +17,41 @@ path = [".editorconfig", ".gitignore", ".github/**", "tools/iso/WARNING.txt"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 OnoOS contributors"
 SPDX-License-Identifier = "GPL-2.0-or-later"
+
+[[annotations]]
+path = ["tests/fuzz/corpus/**"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 OnoOS contributors"
+SPDX-License-Identifier = "GPL-2.0-or-later"
+
+# Third-party components (docs/LICENSING.md section 6). Their source files
+# keep their own SPDX headers; these entries cover the files without one.
+[[annotations]]
+path = ["third_party/mldsa-native/LICENSE"]
+precedence = "override"
+SPDX-FileCopyrightText = "The mldsa-native project authors"
+SPDX-License-Identifier = "Apache-2.0 OR ISC OR MIT"
+
+[[annotations]]
+path = ["third_party/mldsa-native/mldsa/**/*.md"]
+precedence = "override"
+SPDX-FileCopyrightText = "The mldsa-native project authors"
+SPDX-License-Identifier = "CC-BY-4.0"
+
+[[annotations]]
+path = ["third_party/mlkem-native/LICENSE"]
+precedence = "override"
+SPDX-FileCopyrightText = "The mlkem-native project authors"
+SPDX-License-Identifier = "Apache-2.0 OR ISC OR MIT"
+
+[[annotations]]
+path = ["third_party/mlkem-native/mlkem/**/*.md"]
+precedence = "override"
+SPDX-FileCopyrightText = "The mlkem-native project authors"
+SPDX-License-Identifier = "CC-BY-4.0"
+
+[[annotations]]
+path = ["third_party/monocypher/LICENCE.md"]
+precedence = "override"
+SPDX-FileCopyrightText = "2017-2023 Loup Vaillant, Michael Savage, Fabio Scotoni"
+SPDX-License-Identifier = "BSD-2-Clause OR CC0-1.0"

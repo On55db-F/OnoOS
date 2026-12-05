@@ -34,6 +34,9 @@ typedef uint64_t EFI_VIRTUAL_ADDRESS;
 #define EFI_BUFFER_TOO_SMALL (EFI_ERROR_BIT | 5)
 #define EFI_OUT_OF_RESOURCES (EFI_ERROR_BIT | 9)
 #define EFI_NOT_FOUND        (EFI_ERROR_BIT | 14)
+#ifndef EFI_NOT_READY
+#define EFI_NOT_READY        (EFI_ERROR_BIT | 6)
+#endif
 #define EFI_SECURITY_VIOLATION (EFI_ERROR_BIT | 26)
 
 typedef struct {
@@ -155,7 +158,8 @@ typedef struct {
     EFI_STATUS (EFIAPI *SetWatchdogTimer)(UINTN Timeout, uint64_t WatchdogCode,
                                           UINTN DataSize, CHAR16 *WatchdogData);
 
-    void *ConnectController;
+    EFI_STATUS (EFIAPI *ConnectController)(EFI_HANDLE Controller, EFI_HANDLE *DriverImage,
+                                           void *RemainingDevicePath, uint8_t Recursive);
     void *DisconnectController;
 
     void *OpenProtocol;
@@ -163,7 +167,8 @@ typedef struct {
     void *OpenProtocolInformation;
 
     void *ProtocolsPerHandle;
-    void *LocateHandleBuffer;
+    EFI_STATUS (EFIAPI *LocateHandleBuffer)(int SearchType, const EFI_GUID *Protocol, void *SearchKey,
+                                            UINTN *NoHandles, EFI_HANDLE **Buffer);
     EFI_STATUS (EFIAPI *LocateProtocol)(const EFI_GUID *Protocol, void *Registration, void **Interface);
     void *InstallMultipleProtocolInterfaces;
     void *UninstallMultipleProtocolInterfaces;
@@ -186,12 +191,12 @@ typedef struct {
     CHAR16                          *FirmwareVendor;
     uint32_t                         FirmwareRevision;
     EFI_HANDLE                       ConsoleInHandle;
-    void                            *ConIn;
+    struct EFI_SIMPLE_TEXT_INPUT_PROTOCOL *ConIn;
     EFI_HANDLE                       ConsoleOutHandle;
     EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *ConOut;
     EFI_HANDLE                       StandardErrorHandle;
     EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *StdErr;
-    void                            *RuntimeServices;
+    struct EFI_RUNTIME_SERVICES     *RuntimeServices;
     EFI_BOOT_SERVICES               *BootServices;
     UINTN                            NumberOfTableEntries;
     EFI_CONFIGURATION_TABLE         *ConfigurationTable;
@@ -249,6 +254,49 @@ struct EFI_SIMPLE_FILE_SYSTEM_PROTOCOL {
     EFI_STATUS (EFIAPI *OpenVolume)(EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *This, EFI_FILE_PROTOCOL **Root);
 };
 
+// --- Console input (UEFI 2.10 section 12.3) --------------------------------
+
+typedef struct {
+    uint16_t ScanCode;
+    CHAR16   UnicodeChar;
+} EFI_INPUT_KEY;
+
+typedef struct EFI_SIMPLE_TEXT_INPUT_PROTOCOL {
+    EFI_STATUS (EFIAPI *Reset)(struct EFI_SIMPLE_TEXT_INPUT_PROTOCOL *This, uint8_t ExtendedVerification);
+    EFI_STATUS (EFIAPI *ReadKeyStroke)(struct EFI_SIMPLE_TEXT_INPUT_PROTOCOL *This, EFI_INPUT_KEY *Key);
+    void *WaitForKey;
+} EFI_SIMPLE_TEXT_INPUT_PROTOCOL;
+
+#define EFI_LOCATE_ALL_HANDLES 0
+#define EFI_LOCATE_BY_PROTOCOL 2
+
+// --- Block I/O (UEFI 2.10 section 13.9) ---------------------------------------
+
+#define EFI_BLOCK_IO_PROTOCOL_GUID \
+    { 0x964E5B21, 0x6459, 0x11D2, { 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B } }
+
+typedef struct {
+    uint32_t MediaId;
+    uint8_t  RemovableMedia;
+    uint8_t  MediaPresent;
+    uint8_t  LogicalPartition;
+    uint8_t  ReadOnly;
+    uint8_t  WriteCaching;
+    uint32_t BlockSize;
+    uint32_t IoAlign;
+    uint64_t LastBlock;
+} EFI_BLOCK_IO_MEDIA;
+
+typedef struct EFI_BLOCK_IO_PROTOCOL {
+    uint64_t            Revision;
+    EFI_BLOCK_IO_MEDIA *Media;
+    void               *Reset;
+    EFI_STATUS (EFIAPI *ReadBlocks)(struct EFI_BLOCK_IO_PROTOCOL *This, uint32_t MediaId, uint64_t Lba,
+                                    UINTN BufferSize, void *Buffer);
+    void *WriteBlocks;
+    void *FlushBlocks;
+} EFI_BLOCK_IO_PROTOCOL;
+
 // --- Graphics output --------------------------------------------------------
 
 #define EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID \
@@ -293,6 +341,35 @@ typedef struct {
     void *Blt;
     EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE *Mode;
 } EFI_GRAPHICS_OUTPUT_PROTOCOL;
+
+// --- Runtime services (only the variable services are used) ----------------
+
+typedef struct EFI_RUNTIME_SERVICES {
+    EFI_TABLE_HEADER Hdr;
+    void *GetTime;
+    void *SetTime;
+    void *GetWakeupTime;
+    void *SetWakeupTime;
+    void *SetVirtualAddressMap;
+    void *ConvertPointer;
+    EFI_STATUS (EFIAPI *GetVariable)(const CHAR16 *Name, const EFI_GUID *Vendor, uint32_t *Attributes,
+                                     UINTN *DataSize, void *Data);
+    void *GetNextVariableName;
+    void *SetVariable;
+} EFI_RUNTIME_SERVICES;
+
+#define EFI_GLOBAL_VARIABLE_GUID \
+    { 0x8BE4DF61, 0x93CA, 0x11D2, { 0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C } }
+
+// --- Random number generator (UEFI 2.x, section 37.5) ------------------------
+
+#define EFI_RNG_PROTOCOL_GUID \
+    { 0x3152BCA5, 0xEADE, 0x433D, { 0x86, 0x2E, 0xC0, 0x1C, 0xDC, 0x29, 0x1F, 0x44 } }
+
+typedef struct EFI_RNG_PROTOCOL {
+    EFI_STATUS (EFIAPI *GetInfo)(struct EFI_RNG_PROTOCOL *This, UINTN *ListSize, EFI_GUID *List);
+    EFI_STATUS (EFIAPI *GetRNG)(struct EFI_RNG_PROTOCOL *This, EFI_GUID *Algorithm, UINTN Length, uint8_t *Value);
+} EFI_RNG_PROTOCOL;
 
 // --- Configuration table GUIDs ----------------------------------------------
 
