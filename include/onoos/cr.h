@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 OnoOS contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later
 //
-// OnoOS crypto provider (kernel/crypto, docs/CRYPTOGRAPHY.md).
+// OnoOS crypto provider (lib/crypto, docs/CRYPTOGRAPHY.md).
 //
 // One crypto-agile interface for the boot shim, the loader, the kernel and the
 // host tools. Callers name algorithms with ONO_ALG_* identifiers

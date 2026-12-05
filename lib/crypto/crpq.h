@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 OnoOS contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later
 //
 // Private: public API of the vendored ML-DSA / ML-KEM builds (mldsa.c,
 // mlkem.c), one copy of each upstream header per parameter set.

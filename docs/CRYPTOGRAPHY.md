@@ -41,7 +41,7 @@ boot), to protect data at rest (disk encryption) and, later, data in transit
 
 ## 2. The crypto provider
 
-[`kernel/include/onoos/cr.h`](../kernel/include/onoos/cr.h) is the only
+[`include/onoos/cr.h`](../include/onoos/cr.h) is the only
 interface callers use. The same sources are linked into the boot shim, the
 loader, the kernel and the host tools (`onosign`, `onovol`), so a signature
 `onosign` makes is checked by exactly the code that checks it at boot.
@@ -67,7 +67,7 @@ Large ML-DSA/ML-KEM intermediate values are allocated from the heap, not the
 
 ## 3. Tests
 
-- `kernel/crypto/crtest.c`: known-answer tests from FIPS 197, IEEE 1619,
+- `lib/crypto/crtest.c`: known-answer tests from FIPS 197, IEEE 1619,
   RFC 3394, RFC 4231, RFC 5869, RFC 7748, RFC 9106 and the upstream
   ML-DSA/ML-KEM vectors; negative tests (forged signature, other context,
   wrong lengths, modified ciphertext, tampered key wrap, XTS with K1 = K2).

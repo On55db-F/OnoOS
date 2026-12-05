@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 OnoOS contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later
 //
 // Ed25519 (RFC 8032, "Edwards-Curve Digital Signature Algorithm"), written
 // from the RFC. Field elements of GF(2^255 - 19) are five 51-bit limbs;

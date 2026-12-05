@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 OnoOS contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later
 //
 // ML-KEM-768 and ML-KEM-1024 (FIPS 203) from third_party/mlkem-native, built as a
 // two-level monolithic unit (upstream examples/monolithic_build_multilevel).

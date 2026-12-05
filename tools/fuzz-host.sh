@@ -63,19 +63,19 @@ build_crypto() {   # target sources...
     for src in "$@"; do
         local obj="$OUT/$(echo "$src" | tr '/' '_').o"
         "$CC" $KFLAGS -DONOOS_CRYPTO_SIGNING -DMLD_CONFIG_FILE='"onoos_mldsa_config.h"' \
-            -DMLK_CONFIG_FILE='"onoos_mlkem_config.h"' -Ikernel/crypto -Ithird_party/mldsa-native/mldsa \
+            -DMLK_CONFIG_FILE='"onoos_mlkem_config.h"' -Ilib/crypto -Ithird_party/mldsa-native/mldsa \
             -Ithird_party/mlkem-native/mlkem -Ithird_party/monocypher/src -c "$src" -o "$obj"
         objs+=("$obj")
     done
     "$CC" $SAN -fsanitize=fuzzer "${objs[@]}" -o "$OUT/$target"
 }
-build_crypto fuzz_imgsig tests/fuzz/fuzz_imgsig.c kernel/rtl/imgverify.c kernel/crypto/crcore.c \
-    kernel/crypto/crpk.c kernel/crypto/craes.c kernel/crypto/mldsa.c kernel/crypto/mlkem.c \
-    kernel/rtl/sha2.c kernel/rtl/ed25519.c third_party/monocypher/src/monocypher.c
+build_crypto fuzz_imgsig tests/fuzz/fuzz_imgsig.c kernel/rtl/imgverify.c lib/crypto/crcore.c \
+    lib/crypto/crpk.c lib/crypto/craes.c lib/crypto/mldsa.c lib/crypto/mlkem.c \
+    lib/crypto/sha2.c lib/crypto/ed25519.c third_party/monocypher/src/monocypher.c
 # Encrypted volume header parser and unlock (key file and recovery slots).
-build_crypto fuzz_volhdr tests/fuzz/fuzz_volhdr.c kernel/crypto/crvol.c kernel/crypto/crcore.c \
-    kernel/crypto/crpk.c kernel/crypto/craes.c kernel/crypto/mldsa.c kernel/crypto/mlkem.c \
-    kernel/rtl/sha2.c kernel/rtl/ed25519.c third_party/monocypher/src/monocypher.c
+build_crypto fuzz_volhdr tests/fuzz/fuzz_volhdr.c kernel/crypto/crvol.c lib/crypto/crcore.c \
+    lib/crypto/crpk.c lib/crypto/craes.c lib/crypto/mldsa.c lib/crypto/mlkem.c \
+    lib/crypto/sha2.c lib/crypto/ed25519.c third_party/monocypher/src/monocypher.c
 
 if [ "$SECONDS_PER_TARGET" = 0 ]; then echo "fuzz-host: built in $OUT"; exit 0; fi
 

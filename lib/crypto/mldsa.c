@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 OnoOS contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later
 //
 // ML-DSA-65 and ML-DSA-87 (FIPS 204) from third_party/mldsa-native, built as a
 // two-level monolithic unit (upstream examples/monolithic_build_multilevel).

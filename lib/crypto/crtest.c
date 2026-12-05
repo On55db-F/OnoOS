@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 OnoOS contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later
 //
 // Known-answer tests of the crypto provider. The kernel runs them at every
 // boot (a provider that gives wrong answers must not protect anything), the

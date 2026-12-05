@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 OnoOS contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later
 //
 // AES-256 with the AES-NI instructions only (FIPS 197; Intel "Advanced
 // Encryption Standard (AES) New Instructions Set" white paper for the

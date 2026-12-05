@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 OnoOS contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later
 //
 // Public-key algorithms behind one dispatch: signatures (Ed25519, ML-DSA-65,
 // ML-DSA-87) and key encapsulation (ML-KEM-768, ML-KEM-1024, X25519MLKEM768, X25519MLKEM1024).

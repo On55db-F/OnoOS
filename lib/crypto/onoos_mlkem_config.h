@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: 2026 OnoOS contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later
 //
 // mlkem-native configuration for OnoOS (selected with -DMLK_CONFIG_FILE).
 // Portable C backend only: the kernel is built without SSE/AVX, and the
 // same code must give the same results in the shim, the loader, the kernel
 // and the host tools. Memory, randomness and zeroisation come from the OnoOS
-// crypto provider (kernel/include/onoos/cr.h).
+// crypto provider (include/onoos/cr.h).
 
 #ifndef ONOOS_MLK_CONFIG_H
 #define ONOOS_MLK_CONFIG_H

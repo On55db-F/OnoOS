@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 OnoOS contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later
 //
 // Cryptographic primitives used by code integrity: SHA-256 and SHA-512
 // (FIPS 180-4) and Ed25519 signatures (RFC 8032). Written from the public

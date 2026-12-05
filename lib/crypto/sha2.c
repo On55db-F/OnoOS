@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 OnoOS contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later
 //
 // SHA-256 and SHA-512, written from FIPS 180-4 ("Secure Hash Standard").
 // The round constants are the first bits of the fractional parts of the cube
