@@ -597,6 +597,22 @@ static bool CheckImpersonation(void)
         Level != SecurityImpersonation)
         SECURITY_FAIL("NtImpersonateThread");
     NtSetInformationThread(NtCurrentThread(), ThreadImpersonationToken, &None, sizeof(None));
+
+    // Dynamic tracking: the thread acts with its process's live primary
+    // token; opening the thread token gives an impersonation copy instead.
+    Qos.ContextTrackingMode = SECURITY_DYNAMIC_TRACKING;
+    TOKEN_TYPE Type = TokenPrimary;
+    ULONG Got;
+    if (!NT_SUCCESS(NtImpersonateThread(NtCurrentThread(), NtCurrentThread(), &Qos)) ||
+        !NT_SUCCESS(NtOpenThreadToken(NtCurrentThread(), TOKEN_QUERY, true, &T)))
+        SECURITY_FAIL("NtImpersonateThread with dynamic tracking");
+    Status = NtQueryInformationToken(T, TokenType, &Type, sizeof(Type), &Got);
+    NtClose(T);
+    if (!NT_SUCCESS(Status) || Type != TokenImpersonation || !ThreadTokenLevel(&Level) ||
+        Level != SecurityImpersonation || !NT_SUCCESS(NtOpenEvent(&Opened, SYNCHRONIZE, &Oa)))
+        SECURITY_FAIL("a dynamically tracked token is handed out as a copy");
+    NtClose(Opened);
+    NtSetInformationThread(NtCurrentThread(), ThreadImpersonationToken, &None, sizeof(None));
     NtClose(Event);
     return true;
 }

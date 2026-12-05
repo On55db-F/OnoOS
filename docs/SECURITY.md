@@ -53,7 +53,11 @@ A thread impersonates by holding an impersonation token (`NtSetInformationThread
 - Anonymous and identification-level tokens can always be set. They only tell a server who its client is: **opening an object with one fails** with `STATUS_BAD_IMPERSONATION_LEVEL`, and `NtOpenThreadToken` refuses an anonymous-level token (`STATUS_CANT_OPEN_ANONYMOUS`).
 - An impersonation- or delegation-level token is used at its level only if the caller holds `SeImpersonatePrivilege` **or** the token's user is the caller's own user. Otherwise the thread gets an identification-level copy (as documented for `ImpersonateLoggedOnUser`).
 - OnoOS also reduces to identification, **even with `SeImpersonatePrivilege`**: a token above the caller's integrity level, and an unrestricted token for a restricted caller. A sandboxed or low-integrity process can therefore never act with more rights than it has by impersonating.
-- `NtImpersonateThread` gives the server a static copy of the client's effective token, never above the client's own impersonation level.
+- **Client contexts and tracking modes** (`SeCreateClientSecurity`, `SeImpersonateClientEx`, `SeBeginClientImpersonation`, used by `NtImpersonateThread` and by servers such as ports). They follow the client's `SECURITY_QUALITY_OF_SERVICE`:
+  - *static tracking*: a copy of the client's effective token at the requested level is taken when the context is created; later changes on the client side are not seen;
+  - *dynamic tracking*: the context follows the client thread, and each impersonation uses the token the client acts with at that moment — its own live token object, so privileges or groups it enables or disables later are seen, and a client that starts impersonating someone else is followed. The level is never above the requested one nor above the level the client itself impersonates at, and the rules above still apply at each impersonation;
+  - `EffectiveOnly` needs a copy without what is disabled, so it always tracks statically; an anonymous-level context holds the anonymous token and passes on no identity at all.
+- The level a thread acts at is kept **on the thread**, next to the token (a dynamically tracked live token may be a primary token, or allowed at a lower level than its own). Access checks use the thread's level. `NtOpenThreadToken` never hands out a client's live token: for a dynamically tracked thread it returns a new impersonation token at the thread's level, under the live token's descriptor.
 - `NtOpenThreadToken(OpenAsSelf)` checks access with the process token instead of the impersonated one.
 - **Impersonation always ends.** Kernel code that acts for a client uses a scope guard: `SE_SCOPED_IMPERSONATION(Scope)` then `SeBeginImpersonation(&Scope, Client, Mode)`; when the block is left, by any `return`, `break` or `goto`, the thread gets back exactly the token (and effective-only flag) it had before, so nested scopes restore their outer one. `SeEndImpersonation` may also be called early and is idempotent. A thread that exits drops its impersonation token before its process's handles are closed (`PspExitThread`), so a dead thread never keeps a client's identity.
 
@@ -168,4 +172,4 @@ Kernel-mode images (the kernel and every driver) must be signed; see
 
 ## Not done yet
 
-A credential store and a real verifier for the LSA (with the crypto work), calling the LSA from other processes (LPC/ALPC), UAC consent prompts on top of linked tokens, dynamic context tracking for impersonation (copies are always static), auditing (deliberately absent).
+A credential store and a real verifier for the LSA (with the crypto work), calling the LSA from other processes (LPC/ALPC), UAC consent prompts on top of linked tokens, auditing (deliberately absent).

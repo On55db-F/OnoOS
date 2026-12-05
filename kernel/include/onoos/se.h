@@ -236,12 +236,48 @@ typedef struct {
     PETHREAD_OPAQUE Thread;
     TOKEN *Previous;                    // referenced while the scope is active
     bool PreviousEffectiveOnly;
+    bool PreviousDynamic;
+    SECURITY_IMPERSONATION_LEVEL PreviousLevel;
     bool Active;
 } SE_IMPERSONATION_SCOPE;
 NTSTATUS SeBeginImpersonation(SE_IMPERSONATION_SCOPE *Scope, TOKEN *Client, KPROCESSOR_MODE Mode);
 void SeEndImpersonation(SE_IMPERSONATION_SCOPE *Scope);
 #define SE_SCOPED_IMPERSONATION(Name) \
     SE_IMPERSONATION_SCOPE Name __attribute__((cleanup(SeEndImpersonation))) = { 0 }
+
+// --- Client security contexts (servers: ports, NtImpersonateThread) -------------
+//
+// What a server may later impersonate of a client, from the client's
+// SECURITY_QUALITY_OF_SERVICE (Microsoft Learn "SECURITY_QUALITY_OF_SERVICE",
+// "Client Impersonation", SeCreateClientSecurity):
+//   - static tracking: a copy of the client's effective token at the
+//     requested level is taken now; later changes on the client side are
+//     not seen;
+//   - dynamic tracking: the context follows the client thread; every
+//     impersonation uses the token the client acts with at that moment
+//     (its own live token object, so privileges it enables or disables
+//     later are seen), never above the requested level nor above the
+//     client's own impersonation level. EffectiveOnly needs a copy without
+//     what is disabled, so it always tracks statically.
+// The rules on what the server may impersonate (SeImpersonateClient) apply
+// at each impersonation.
+typedef struct {
+    SECURITY_IMPERSONATION_LEVEL Level; // requested
+    bool Dynamic;
+    bool EffectiveOnly;
+    PETHREAD_OPAQUE ClientThread;       // dynamic: referenced
+    TOKEN *Token;                       // static: referenced copy
+} SE_CLIENT_CONTEXT;
+NTSTATUS SeCreateClientSecurity(PETHREAD_OPAQUE ClientThread, const SECURITY_QUALITY_OF_SERVICE *Qos,
+                                SE_CLIENT_CONTEXT *Context);
+void SeDeleteClientSecurity(SE_CLIENT_CONTEXT *Context);
+// Server starts impersonating the client.
+NTSTATUS SeImpersonateClientEx(SE_CLIENT_CONTEXT *Context, PETHREAD_OPAQUE Server, KPROCESSOR_MODE Mode);
+// The same as a scope on the current thread (see SE_SCOPED_IMPERSONATION).
+NTSTATUS SeBeginClientImpersonation(SE_IMPERSONATION_SCOPE *Scope, SE_CLIENT_CONTEXT *Context, KPROCESSOR_MODE Mode);
+// The thread's impersonation token (referenced, or NULL), the level it acts
+// at and whether it is a client's live token (dynamic tracking).
+TOKEN *SeReferenceThreadTokenEx(PETHREAD_OPAQUE Thread, SECURITY_IMPERSONATION_LEVEL *Level, bool *Dynamic);
 // The anonymous logon token (S-1-5-7), referenced.
 TOKEN *SeReferenceAnonymousToken(void);
 // Integrity RID of the token (SECURITY_MANDATORY_*_RID).

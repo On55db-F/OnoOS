@@ -43,6 +43,11 @@ typedef struct ETHREAD {
     KSPIN_LOCK SecurityLock;
     struct TOKEN *ImpersonationToken;   // referenced, or NULL
     bool ImpersonationEffectiveOnly;
+    // The level the thread acts at (the token's own level, or below it
+    // for a dynamically tracked client), and whether ImpersonationToken is
+    // a client's live token (dynamic tracking) rather than the thread's own.
+    int ImpersonationLevel;             // SECURITY_IMPERSONATION_LEVEL
+    bool ImpersonationDynamic;
 } ETHREAD;
 
 static inline ETHREAD *PsGetCurrentThread(void)

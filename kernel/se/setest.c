@@ -640,6 +640,95 @@ static void TestImpersonationScope(TOKEN *User)
     ObDereferenceObject(Client);
 }
 
+// --- Client security contexts (static and dynamic tracking) ---------------------------
+
+NTSTATUS SepBeginClientImpersonationOn(SE_IMPERSONATION_SCOPE *Scope, ETHREAD *Thread, SE_CLIENT_CONTEXT *Context,
+                                       KPROCESSOR_MODE Mode);
+static ETHREAD TestClient;                      // security fields and Process only
+static EPROCESS TestClientProcess;              // Token only
+
+static void TestClientContexts(TOKEN *User)
+{
+    TOKEN *Primary = NULL, *Ident = NULL;
+    if (!NT_SUCCESS(SeDuplicateToken(User, TokenPrimary, SecurityAnonymous, false, &Primary)) ||
+        !NT_SUCCESS(SeDuplicateToken(SeSystemToken, TokenImpersonation, SecurityIdentification, false, &Ident))) {
+        Check(false, "se: tokens for the client context tests");
+        return;
+    }
+    KeInitializeSpinLock(&TestClient.SecurityLock);
+    KeInitializeSpinLock(&TestThread.SecurityLock);
+    TestClientProcess.Token = Primary;
+    TestClient.Process = &TestClientProcess;
+
+    SECURITY_QUALITY_OF_SERVICE Qos = { .Length = sizeof(Qos), .ImpersonationLevel = SecurityImpersonation };
+    SE_CLIENT_CONTEXT Static;
+    NTSTATUS S = SeCreateClientSecurity(&TestClient, &Qos, &Static);
+    Check(NT_SUCCESS(S) && !Static.Dynamic && Static.Token && Static.Token != Primary &&
+              Static.Token->TokenType == TokenImpersonation && Static.Token->ImpersonationLevel == SecurityImpersonation,
+          "se: static tracking captures a copy of the client's token");
+    if (!NT_SUCCESS(S))
+        goto Out;
+
+    // Dynamic tracking (filled in by hand: the fake client thread is not an
+    // object SeCreateClientSecurity could reference).
+    SE_CLIENT_CONTEXT Dynamic = { SecurityImpersonation, true, false, &TestClient, NULL };
+    {
+        SE_SCOPED_IMPERSONATION(Scope);
+        S = SepBeginClientImpersonationOn(&Scope, &TestThread, &Dynamic, KernelMode);
+        Check(NT_SUCCESS(S) && TestThread.ImpersonationToken == Primary && TestThread.ImpersonationDynamic &&
+                  TestThread.ImpersonationLevel == SecurityImpersonation,
+              "se: dynamic tracking acts with the client's live token");
+    }
+    Check(!TestThread.ImpersonationToken && !TestThread.ImpersonationDynamic,
+          "se: the end of a client scope reverts the server thread");
+
+    // The client now impersonates someone else, at identification level.
+    SeImpersonateClient(&TestClient, Ident, false, KernelMode);
+    {
+        SE_SCOPED_IMPERSONATION(Scope);
+        S = SepBeginClientImpersonationOn(&Scope, &TestThread, &Dynamic, KernelMode);
+        Check(NT_SUCCESS(S) && TestThread.ImpersonationToken == Ident &&
+                  TestThread.ImpersonationLevel == SecurityIdentification,
+              "se: dynamic tracking follows the client, never above the client's own level");
+    }
+    {
+        SE_SCOPED_IMPERSONATION(Scope);
+        S = SepBeginClientImpersonationOn(&Scope, &TestThread, &Static, KernelMode);
+        Check(NT_SUCCESS(S) && TestThread.ImpersonationToken == Static.Token && !TestThread.ImpersonationDynamic,
+              "se: static tracking does not see the client's later changes");
+    }
+    SE_CLIENT_CONTEXT Later;
+    S = SeCreateClientSecurity(&TestClient, &Qos, &Later);
+    Check(NT_SUCCESS(S) && Later.Token && Later.Token->ImpersonationLevel == SecurityIdentification,
+          "se: a static capture is never above the client's own level");
+    if (NT_SUCCESS(S))
+        SeDeleteClientSecurity(&Later);
+    SeRevertThreadImpersonation(&TestClient);
+
+    // EffectiveOnly needs a copy; anonymous passes on no identity.
+    Qos.ContextTrackingMode = SECURITY_DYNAMIC_TRACKING;
+    Qos.EffectiveOnly = true;
+    S = SeCreateClientSecurity(&TestClient, &Qos, &Later);
+    Check(NT_SUCCESS(S) && !Later.Dynamic && Later.Token, "se: EffectiveOnly always tracks statically");
+    if (NT_SUCCESS(S))
+        SeDeleteClientSecurity(&Later);
+    Qos.ImpersonationLevel = SecurityAnonymous;
+    S = SeCreateClientSecurity(&TestClient, &Qos, &Later);
+    TOKEN *Anonymous = SeReferenceAnonymousToken();
+    Check(NT_SUCCESS(S) && Later.Token == Anonymous, "se: an anonymous client context holds the anonymous token");
+    ObDereferenceObject(Anonymous);
+    if (NT_SUCCESS(S))
+        SeDeleteClientSecurity(&Later);
+    Qos.ContextTrackingMode = 7;
+    Check(SeCreateClientSecurity(&TestClient, &Qos, &Later) == STATUS_BAD_IMPERSONATION_LEVEL,
+          "se: an unknown tracking mode is refused");
+    SeDeleteClientSecurity(&Static);
+Out:
+    TestClientProcess.Token = NULL;
+    ObDereferenceObject(Ident);
+    ObDereferenceObject(Primary);
+}
+
 // --- Restricted tokens never climb ----------------------------------------------------
 
 static void TestNoClimb(TOKEN *User)
@@ -1210,6 +1299,7 @@ void SeRunSelfTests(void)
     TestRestricted(User);
     TestObjectAces(User);
     TestImpersonationScope(User);
+    TestClientContexts(User);
     TestNoClimb(User);
     TestAppContainer(User);
     TestConditionalAces(User);

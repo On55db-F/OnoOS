@@ -183,13 +183,28 @@ NTSTATUS NtOpenThreadTokenEx(HANDLE ThreadHandle, ACCESS_MASK DesiredAccess, BOO
                                        (void **)&Thread, NULL);
     if (!NT_SUCCESS(Status))
         return Status;
-    TOKEN *Token = SeReferenceThreadToken(Thread, NULL);
+    SECURITY_IMPERSONATION_LEVEL Level;
+    bool Dynamic;
+    TOKEN *Token = SeReferenceThreadTokenEx(Thread, &Level, &Dynamic);
     ObDereferenceObject(Thread);
     if (!Token)
         return STATUS_NO_TOKEN;
-    if (Token->ImpersonationLevel == SecurityAnonymous) {
+    if (Level == SecurityAnonymous) {
         ObDereferenceObject(Token);
         return STATUS_CANT_OPEN_ANONYMOUS;
+    }
+    if (Dynamic) {
+        // A dynamically tracked client's live token is never handed out:
+        // the caller gets a copy at the level the thread acts at, under the
+        // live token's own descriptor.
+        TOKEN *Copy;
+        Status = SeDuplicateToken(Token, TokenImpersonation, Level, false, &Copy);
+        if (NT_SUCCESS(Status))
+            ObSetObjectSecurity(Copy, ObGetObjectSecurity(Token));
+        ObDereferenceObject(Token);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        Token = Copy;
     }
     // OpenAsSelf: the check is made with the process's own token, not with
     // the client's the thread may be impersonating.
