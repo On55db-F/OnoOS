@@ -10,7 +10,10 @@
 // guard: unless it is committed, its handles are closed and the session it
 // made is ended, whatever the step that failed.
 
+#include <onoos/cr.h>
+
 #include "lsa.h"
+#include "credstore.h"
 
 #define LSA_SOURCE_NAME "OnoLsa"
 
@@ -29,14 +32,27 @@ typedef struct {
     LSA_KIND Kind;
     uint32_t Rid;                 // service: S-1-5-Rid; others: S-1-5-21-0-0-0-Rid
     LUID Session;                 // service: its well-known logon session
+    bool HasCredential;           // users and administrators: a password is set
+    LSA_CREDENTIAL Credential;
 } LSA_ACCOUNT;
 
 static LSA_ACCOUNT LsapAccounts[LSA_MAX_ACCOUNTS] = {
-    { "LocalService", LsaKindService, SECURITY_LOCAL_SERVICE_RID, LOCALSERVICE_LUID },
-    { "NetworkService", LsaKindService, SECURITY_NETWORK_SERVICE_RID, NETWORKSERVICE_LUID },
+    { .Name = "LocalService", .Kind = LsaKindService, .Rid = SECURITY_LOCAL_SERVICE_RID,
+      .Session = LOCALSERVICE_LUID },
+    { .Name = "NetworkService", .Kind = LsaKindService, .Rid = SECURITY_NETWORK_SERVICE_RID,
+      .Session = NETWORKSERVICE_LUID },
 };
 static uint32_t LsapAccountCount = 2;
-static LSA_VERIFY_CREDENTIALS *LsapVerifier;
+
+// Sessions made by logons and not yet ended (LsaLogoff ends only these),
+// with an administrator's full token: what an approved elevation hands out.
+#define LSA_MAX_SESSIONS 64
+typedef struct {
+    LUID Id;
+    HANDLE Full;                  // NULL unless an administrator's
+} LSA_SESSION;
+static LSA_SESSION LsapSessions[LSA_MAX_SESSIONS];
+static uint32_t LsapSessionCount;
 
 // Self-tests: make a logon fail after a given step, and remember the
 // session it abandoned, to show that nothing is left behind.
@@ -288,15 +304,17 @@ static NTSTATUS CreateToken(const LSA_ACCOUNT *Account, LUID Session, LUID Logon
 
 // --- Public interface ---------------------------------------------------------------
 
-void LsaSetCredentialVerifier(LSA_VERIFY_CREDENTIALS *Verifier)
+static bool SameLuid(LUID A, LUID B)
 {
-    LsapVerifier = Verifier;
+    return A.LowPart == B.LowPart && A.HighPart == B.HighPart;
 }
 
-NTSTATUS LsaAddAccount(const char *Name, uint32_t Rid, LSA_ACCOUNT_KIND Kind)
+NTSTATUS LsaAddAccount(const char *Name, uint32_t Rid, LSA_ACCOUNT_KIND Kind, const void *Secret,
+                       size_t SecretLength)
 {
     size_t Length = NameLength(Name);
-    if (!Length || Rid < 1000 || (Kind != LsaAccountUser && Kind != LsaAccountAdministrator))
+    if (!Length || Rid < 1000 || (Kind != LsaAccountUser && Kind != LsaAccountAdministrator) ||
+        SecretLength > LSA_MAX_SECRET || (SecretLength && !Secret))
         return STATUS_INVALID_PARAMETER;
     if (FindAccount(Name))
         return STATUS_USER_EXISTS;
@@ -310,8 +328,46 @@ NTSTATUS LsaAddAccount(const char *Name, uint32_t Rid, LSA_ACCOUNT_KIND Kind)
     memcpy(A->Name, Name, Length);
     A->Kind = Kind == LsaAccountAdministrator ? LsaKindAdministrator : LsaKindUser;
     A->Rid = Rid;
+    if (SecretLength) {
+        NTSTATUS Status = LsaCredentialCreate(A->Name, Rid, Secret, SecretLength, NULL, &A->Credential);
+        if (!NT_SUCCESS(Status)) {
+            CrZeroize(A, sizeof(*A));
+            return Status;
+        }
+        A->HasCredential = true;
+    }
     LsapAccountCount++;
     return STATUS_SUCCESS;
+}
+
+NTSTATUS LsaSetPassword(const char *Account, const void *Current, size_t CurrentLength, const void *New,
+                        size_t NewLength)
+{
+    if (!NameLength(Account) || CurrentLength > LSA_MAX_SECRET || !NewLength || NewLength > LSA_MAX_SECRET || !New ||
+        (CurrentLength && !Current))
+        return STATUS_INVALID_PARAMETER;
+    LSA_ACCOUNT *A = FindAccount(Account);
+    if (!A || A->Kind == LsaKindService)
+        return Current ? STATUS_LOGON_FAILURE : STATUS_NO_SUCH_USER;
+    uint8_t Master[LSA_MASTER_KEY_SIZE];
+    NTSTATUS Status = STATUS_SUCCESS;
+    if (Current) {
+        // A change: the current password must open the record; the same
+        // master key is sealed under the new one.
+        Status = A->HasCredential
+                     ? LsaCredentialVerify(&A->Credential, A->Name, A->Rid, Current, CurrentLength, Master)
+                     : STATUS_LOGON_FAILURE;
+    }
+    LSA_CREDENTIAL New_;
+    if (NT_SUCCESS(Status))
+        Status = LsaCredentialCreate(A->Name, A->Rid, New, NewLength, Current ? Master : NULL, &New_);
+    if (NT_SUCCESS(Status)) {
+        A->Credential = New_;
+        A->HasCredential = true;
+    }
+    CrZeroize(Master, sizeof(Master));
+    CrZeroize(&New_, sizeof(New_));
+    return Status;
 }
 
 NTSTATUS LsaLogonUser(const char *Account, LSA_LOGON_TYPE Type, const void *Secret, size_t SecretLength,
@@ -337,8 +393,11 @@ NTSTATUS LsaLogonUser(const char *Account, LSA_LOGON_TYPE Type, const void *Secr
     } else {
         if (Type != LsaLogonInteractive)
             return STATUS_LOGON_TYPE_NOT_GRANTED;
-        if (!LsapVerifier || !NT_SUCCESS(LsapVerifier(A->Name, A->Rid, Secret, SecretLength)))
+        if (!A->HasCredential)
             return STATUS_LOGON_FAILURE;
+        NTSTATUS Check = LsaCredentialVerify(&A->Credential, A->Name, A->Rid, Secret, SecretLength, NULL);
+        if (!NT_SUCCESS(Check))
+            return Check == STATUS_NO_MEMORY ? Check : STATUS_LOGON_FAILURE;
     }
 
     // The logon itself: undone on every failure.
@@ -351,6 +410,8 @@ NTSTATUS LsaLogonUser(const char *Account, LSA_LOGON_TYPE Type, const void *Secr
         if (A->Kind == LsaKindService) {
             Logon.Session = A->Session;
         } else {
+            if (LsapSessionCount >= LSA_MAX_SESSIONS)
+                return STATUS_QUOTA_EXCEEDED;
             if (!NT_SUCCESS(Status = NtCreateLogonSession(&Logon.Session)))
                 return Status;
             Logon.OwnsSession = true;
@@ -384,22 +445,52 @@ NTSTATUS LsaLogonUser(const char *Account, LSA_LOGON_TYPE Type, const void *Secr
     Result->LogonId = Logon.Session;
     Result->Token = Logon.Token;
     Result->OwnsSession = Logon.OwnsSession;
+    if (Logon.OwnsSession) {
+        LsapSessions[LsapSessionCount++] = (LSA_SESSION){ Logon.Session, Logon.Full };
+        Logon.Full = NULL;        // kept for elevation, closed at logoff
+    }
     Logon.Committed = true;
     return STATUS_SUCCESS;
 }
 
-NTSTATUS LsaLogoff(LSA_LOGON_RESULT *Result)
+NTSTATUS LsaLogoff(LUID LogonId)
 {
-    if (!Result || !Result->Token)
-        return STATUS_INVALID_PARAMETER;
-    NtClose(Result->Token);
-    Result->Token = NULL;
-    NTSTATUS Status = STATUS_SUCCESS;
-    if (Result->OwnsSession) {
+    for (uint32_t i = 0; i < LsapSessionCount; i++) {
+        if (!SameLuid(LsapSessions[i].Id, LogonId))
+            continue;
+        if (LsapSessions[i].Full)
+            NtClose(LsapSessions[i].Full);
+        LsapSessions[i] = LsapSessions[--LsapSessionCount];
+        NTSTATUS Status;
         LSA_SCOPED_PRIVILEGE(Tcb, SE_TCB_PRIVILEGE, &Status);
         if (NT_SUCCESS(Status))
-            Status = NtDeleteLogonSession(&Result->LogonId);
-        Result->OwnsSession = false;
+            Status = NtDeleteLogonSession(&LogonId);
+        return Status;
     }
-    return Status;
+    return STATUS_NO_SUCH_LOGON_SESSION;
+}
+
+NTSTATUS LsaElevatedToken(LUID LogonId, HANDLE *Token)
+{
+    *Token = NULL;
+    for (uint32_t i = 0; i < LsapSessionCount; i++) {
+        if (!SameLuid(LsapSessions[i].Id, LogonId))
+            continue;
+        if (!LsapSessions[i].Full)
+            return STATUS_NO_SUCH_LOGON_SESSION;
+        // A primary copy the requester may query, copy or start a program
+        // with; never the LSA's own handle (TOKEN_ALL_ACCESS).
+        return NtDuplicateToken(LsapSessions[i].Full, TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY, NULL,
+                                false, TokenPrimary, Token);
+    }
+    return STATUS_NO_SUCH_LOGON_SESSION;
+}
+
+NTSTATUS LsaSecurePrompt(HANDLE Port, PORT_MESSAGE *Request, ONO_SECURE_PROMPT *Prompt)
+{
+    NTSTATUS Status;
+    LSA_SCOPED_PRIVILEGE(Tcb, SE_TCB_PRIVILEGE, &Status);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    return NtSecurePrompt(Port, Request, Prompt);
 }

@@ -38,6 +38,15 @@ static const KBD_LAYOUT LayoutFr = {
 static const KBD_LAYOUT *Layout = &LayoutFr;
 static DEVICE_OBJECT *Keyboard;
 static KEVENT InputEvent;
+
+// The secure prompt (kernel/se/prompt.c) owns the keyboard and the screen
+// while it asks the person at the console: ReadLock makes "is a prompt
+// active?" and the read that follows one step, so no key typed during a
+// prompt reaches anyone else; ConsoleFree holds back NtDisplayString.
+static KMUTEX ReadLock;
+static KMUTEX SecureConsoleLock;
+static KEVENT ConsoleFree;
+static volatile bool SecurePromptActive;
 static bool ShiftL, ShiftR, Ctrl, AltGr, CapsLock;
 
 void IopConsoleInitialize(const char *CommandLine)
@@ -49,6 +58,9 @@ void IopConsoleInitialize(const char *CommandLine)
             Layout = &LayoutFr;
     }
     KeInitializeEvent(&InputEvent, SynchronizationEvent, false);
+    KeInitializeMutex(&ReadLock, 0);
+    KeInitializeMutex(&SecureConsoleLock, 0);
+    KeInitializeEvent(&ConsoleFree, NotificationEvent, true);
     Keyboard = IoGetDeviceByName("\\Device\\KeyboardClass0");
     if (Keyboard)
         KdPrint("io: console input from %s, layout \"%s\" (kbd=us / kbd=fr on the command line)\n",
@@ -125,26 +137,91 @@ static int Translate(const KEYBOARD_INPUT_DATA *K)
     return (unsigned char)C;
 }
 
+// One key from the keyboard, or 0. Secure: the caller owns the console.
+static int ReadOne(bool Secure)
+{
+    int C = 0;
+    KeWaitForSingleObject(&ReadLock, Executive, KernelMode, false, NULL);
+    if (Secure || !SecurePromptActive) {
+        for (;;) {
+            KEYBOARD_INPUT_DATA K;
+            uint32_t Got = 0;
+            if (!NT_SUCCESS(IoSynchronousRead(Keyboard, &K, sizeof(K), 0, &Got)) || Got != sizeof(K))
+                break;
+            if ((C = Translate(&K)) != 0)
+                break;
+        }
+    }
+    KeReleaseMutex(&ReadLock, false);
+    return C;
+}
+
+static void WaitForInput(uint64_t Milliseconds)
+{
+    // Woken by the keyboard DPC; the timeout covers polled keyboards.
+    LARGE_INTEGER Timeout;
+    Timeout.QuadPart = -(int64_t)Milliseconds * 10000LL;
+    KeWaitForSingleObject(&InputEvent, Executive, KernelMode, false, &Timeout);
+}
+
 int IoConsoleReadChar(bool Wait)
 {
     if (!Keyboard)
         return 0;
     for (;;) {
-        KEYBOARD_INPUT_DATA K;
-        uint32_t Got = 0;
-        if (NT_SUCCESS(IoSynchronousRead(Keyboard, &K, sizeof(K), 0, &Got)) && Got == sizeof(K)) {
-            int C = Translate(&K);
-            if (C)
-                return C;
-            continue;
-        }
+        int C = ReadOne(false);
+        if (C)
+            return C;
         if (!Wait)
             return 0;
-        // Woken by the keyboard DPC; the timeout covers polled keyboards.
-        LARGE_INTEGER Timeout;
-        Timeout.QuadPart = -20 * 10000LL;   // 20 ms
-        KeWaitForSingleObject(&InputEvent, Executive, KernelMode, false, &Timeout);
+        WaitForInput(20);
     }
+}
+
+bool IoAcquireSecureConsole(void)
+{
+    if (!Keyboard)
+        return false;
+    KeWaitForSingleObject(&SecureConsoleLock, Executive, KernelMode, false, NULL);
+    KeWaitForSingleObject(&ReadLock, Executive, KernelMode, false, NULL);
+    SecurePromptActive = true;
+    KeResetEvent(&ConsoleFree);
+    KeReleaseMutex(&ReadLock, false);
+    // Keys typed before the prompt appeared never answer it.
+    while (ReadOne(true))
+        ;
+    return true;
+}
+
+void IoReleaseSecureConsole(void)
+{
+    while (ReadOne(true))
+        ;
+    KeWaitForSingleObject(&ReadLock, Executive, KernelMode, false, NULL);
+    SecurePromptActive = false;
+    KeSetEvent(&ConsoleFree, 0, false);
+    KeReleaseMutex(&ReadLock, false);
+    KeReleaseMutex(&SecureConsoleLock, false);
+}
+
+int IoSecureConsoleReadChar(uint64_t Deadline)
+{
+    for (;;) {
+        int C = ReadOne(true);
+        if (C)
+            return C;
+        uint64_t Now = KeQueryInterruptTime();
+        if (Now >= Deadline)
+            return 0;
+        uint64_t Left = (Deadline - Now) / 10000;
+        WaitForInput(Left < 20 ? (Left ? Left : 1) : 20);
+    }
+}
+
+void IoWaitForConsole(void)
+{
+    if (SecurePromptActive)
+        KeWaitForSingleObject(&ConsoleFree, Executive, KernelMode, false, NULL);
 }
 
 void IopNotifyConsoleInput(void)

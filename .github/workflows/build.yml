@@ -191,6 +191,9 @@ jobs:
       - name: Storage and keyboard test (AHCI, IDE, FAT, PS/2)
         run: tools/io-test.sh build/onoos-*-x86_64-vm-test-only.iso 180
 
+      - name: User Account Control test (secure consent and credential prompts answered on the keyboard)
+        run: tools/uac-test.sh build/onoos-*-x86_64-vm-test-only.iso 240
+
       - name: Code integrity test (bad loaders refused by the shim, bad kernels by the loader)
         run: tools/signing-test.sh build 90
 

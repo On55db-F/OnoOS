@@ -22,6 +22,14 @@ EXPORTS
     NtCreateSection
     NtCreateLogonSession
     NtCreateLowBoxToken
+    NtSecurePrompt
+    NtAlpcCreatePort
+    NtAlpcConnectPort
+    NtAlpcAcceptConnectPort
+    NtAlpcSendWaitReceivePort
+    NtAlpcImpersonateClientOfPort
+    NtAlpcDisconnectPort
+    NtGetRandomBytes
     NtCreateToken
     NtDelayExecution
     NtDeleteLogonSession
@@ -80,6 +88,13 @@ EXPORTS
     ZwContinue=NtContinue
     ZwCreateEvent=NtCreateEvent
     ZwCreateLowBoxToken=NtCreateLowBoxToken
+    ZwSecurePrompt=NtSecurePrompt
+    ZtAlpcCreatePort=NtAlpcCreatePort
+    ZtAlpcConnectPort=NtAlpcConnectPort
+    ZtAlpcAcceptConnectPort=NtAlpcAcceptConnectPort
+    ZtAlpcSendWaitReceivePort=NtAlpcSendWaitReceivePort
+    ZtAlpcImpersonateClientOfPort=NtAlpcImpersonateClientOfPort
+    ZtAlpcDisconnectPort=NtAlpcDisconnectPort
     ZwCreateFile=NtCreateFile
     ZwCreateSection=NtCreateSection
     ZwCreateLogonSession=NtCreateLogonSession

@@ -48,6 +48,9 @@ typedef struct ETHREAD {
     // a client's live token (dynamic tracking) rather than the thread's own.
     int ImpersonationLevel;             // SECURITY_IMPERSONATION_LEVEL
     bool ImpersonationDynamic;
+    // Ports (lpc/alpc.c): the request this thread waits a reply for, under
+    // the port lock.
+    struct ALPC_MESSAGE *AlpcWaitMessage;
 } ETHREAD;
 
 static inline ETHREAD *PsGetCurrentThread(void)
@@ -74,6 +77,10 @@ NTSTATUS PsCreateSandboxedProcess(const char *ImageName, struct SB_SANDBOX *Sand
 NTSTATUS PsRunSandboxedProgram(const char *ImageName, struct SB_SANDBOX *Sandbox);
 void PsDeleteProcess(EPROCESS *Process, ETHREAD *Thread);
 NTSTATUS PsRunSystemPrograms(const char *ImageName, uint32_t Count, NTSTATUS *Statuses);
+// A system program that runs beside the others (a service such as the
+// LSA): started, then stopped (terminated if still running) and deleted.
+NTSTATUS PsStartSystemProgram(const char *ImageName, EPROCESS **Process, ETHREAD **Thread);
+NTSTATUS PsStopSystemProgram(EPROCESS *Process, ETHREAD *Thread);
 // Starts onoinit and waits for it. Returns its exit status.
 NTSTATUS PsRunInitialProcess(void);
 NTSTATUS PsRunSystemProgram(const char *ImageName);

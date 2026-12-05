@@ -13,6 +13,7 @@
 #include <onoos/io.h>
 #include <onoos/ps.h>
 #include <onoos/ci.h>
+#include <onoos/alpc.h>
 
 
 static void PrintBanner(void)
@@ -323,6 +324,7 @@ static void KiPhase1Initialize(LOADER_BLOCK *Lb)
     ObInitSystem();
     SeInitSystem();
     SbInitSystem();
+    AlpcInitSystem();
     ExInitializeExecutiveObjects();
     MmInitSystemPhase1();   // section objects, working-set manager
 
@@ -354,12 +356,26 @@ static void KiPhase1Initialize(LOADER_BLOCK *Lb)
     KdPrint("\n");
     PsInitialize(Lb);
     MmRunSectionSelfTests();
+    // The LSA serves logons through its port (docs/SECURITY.md); it runs
+    // beside onoinit and the programs after it.
+    EPROCESS *Lsa = NULL;
+    ETHREAD *LsaThread = NULL;
+    NTSTATUS LsaStatus = PsStartSystemProgram("ONOLSA.EXE", &Lsa, &LsaThread);
+    if (!NT_SUCCESS(LsaStatus))
+        KdPrint("ke: the LSA (ONOLSA.EXE) did not start: 0x%08x\n", (unsigned)LsaStatus);
     NTSTATUS InitStatus = PsRunInitialProcess();
     if (!NT_SUCCESS(InitStatus))
         KeBugCheck(KE_STOP_SESSION_INIT_FAILED, (uint64_t)(uint32_t)InitStatus, 0, 0, 0);
     // App Sandbox: a strict app checks its confinement from user mode.
     SbRunSandboxedProgramTest();
     KiRunSyscallFuzzer();
+    if (Lsa) {
+        // The LSA must still be serving: it stops only when told to.
+        bool Running = LsaThread->Tcb.State != Terminated;
+        PsStopSystemProgram(Lsa, LsaThread);
+        if (!Running)
+            KeBugCheck(KE_STOP_SESSION_INIT_FAILED, STATUS_UNSUCCESSFUL, 1, 0, 0);
+    }
 
     uint64_t InUse, Reserved, Count;
     ExGetPoolStatistics(&InUse, &Reserved, &Count);

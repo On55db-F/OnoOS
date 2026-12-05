@@ -670,4 +670,38 @@ _Static_assert(sizeof(TOKEN_GROUPS) == 24, "x64 TOKEN_GROUPS layout");
 _Static_assert(sizeof(TOKEN_STATISTICS) == 56, "TOKEN_STATISTICS layout");
 _Static_assert(sizeof(TOKEN_SOURCE) == 16, "TOKEN_SOURCE layout");
 
+// --- Secure prompt (OnoOS) ---------------------------------------------------------------
+//
+// NtSecurePrompt: the kernel asks the person at the console, on the
+// kernel's own screen and keyboard (no program can read a key, and
+// NtDisplayString waits while a prompt shows). Only a caller holding
+// SeTcbPrivilege (the LSA) may ask, and only about a request still pending
+// on one of its ports: the kernel names that request's program itself.
+// See docs/SECURITY.md "Consent prompts".
+
+#define ONO_PROMPT_CONSENT          1   // allow / deny
+#define ONO_PROMPT_CREDENTIALS      2   // an administrator's name and password
+
+#define ONO_PROMPT_ALLOWED          1
+#define ONO_PROMPT_DENIED           2   // refused, or Esc
+#define ONO_PROMPT_TIMED_OUT        3   // denied: nobody answered in time
+
+#define ONO_PROMPT_DEFAULT_TIMEOUT  30000u   // milliseconds
+#define ONO_PROMPT_MAX_TIMEOUT      120000u
+#define ONO_PROMPT_REASON_LENGTH    96
+#define ONO_PROMPT_NAME_LENGTH      32
+#define ONO_PROMPT_SECRET_LENGTH    255
+
+typedef struct {
+    uint32_t Kind;                              // in: ONO_PROMPT_CONSENT or _CREDENTIALS
+    uint32_t TimeoutMs;                         // in: 0 = default; capped at the maximum
+    uint32_t Answer;                            // out: ONO_PROMPT_ALLOWED, _DENIED, _TIMED_OUT
+    uint32_t PasswordLength;                    // out (credentials)
+    char Reason[ONO_PROMPT_REASON_LENGTH];      // in: shown as one line (printable ASCII)
+    char UserName[ONO_PROMPT_NAME_LENGTH + 1];  // out (credentials), NUL-terminated
+    char Password[ONO_PROMPT_SECRET_LENGTH];    // out (credentials), not terminated
+} ONO_SECURE_PROMPT;
+
+_Static_assert(sizeof(ONO_SECURE_PROMPT) == 400, "ONO_SECURE_PROMPT layout");
+
 #endif

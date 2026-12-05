@@ -8,6 +8,7 @@
 #include <onoos/mm.h>
 #include <onoos/se.h>
 #include <onoos/sb.h>
+#include <onoos/alpc.h>
 
 #define PS_INITIAL_PROCESS "ONOINIT.EXE"
 
@@ -102,6 +103,8 @@ NORETURN void PspExitThread(NTSTATUS ExitStatus)
     }
     // A dead thread keeps no client identity (handles to it may outlive it).
     SeRevertThreadImpersonation(PsGetCurrentThread());
+    // Nor a request it was waiting on (lpc/alpc.c).
+    AlpcRundownThread(PsGetCurrentThread());
     // The last thread closes the process's handles, in the process's context.
     if (Process->Pcb.ThreadCount <= 1)
         ObKillProcess(&Process->Pcb);
@@ -166,6 +169,28 @@ NTSTATUS PsRunSystemPrograms(const char *ImageName, uint32_t Count, NTSTATUS *St
         PsDeleteProcess(Processes[i], Threads[i]);
     }
     return First;
+}
+
+NTSTATUS PsStartSystemProgram(const char *ImageName, EPROCESS **Process, ETHREAD **Thread)
+{
+    return PsCreateUserProcess(ImageName, Process, Thread);
+}
+
+NTSTATUS PsStopSystemProgram(EPROCESS *Process, ETHREAD *Thread)
+{
+    if (Thread->Tcb.State != Terminated) {
+        if (!Process->Exiting) {
+            Process->ExitStatus = STATUS_SUCCESS;
+            Process->Exiting = true;
+        }
+        PspTerminateThreadByApc(Thread, STATUS_SUCCESS);
+    }
+    KeWaitForSingleObject(&Thread->Tcb, Executive, KernelMode, false, NULL);
+    NTSTATUS Status = Process->ExitStatus;
+    KdPrint("ps: process %s (pid %llu) stopped with status 0x%08x\n", Process->ImageFileName,
+            Process->UniqueProcessId, (unsigned)Status);
+    PsDeleteProcess(Process, Thread);
+    return Status;
 }
 
 // --- System services ----------------------------------------------------------

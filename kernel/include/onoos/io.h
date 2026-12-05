@@ -291,6 +291,16 @@ void IoStartConsoleEcho(void);
 // Returns the next character typed, or 0 if none and Wait is false.
 // Special keys are returned as IO_KEY_* codes (>= 0x80).
 int IoConsoleReadChar(bool Wait);
+
+// The secure prompt's exclusive use of the console (kernel/se/prompt.c):
+// while it is held, no one else gets a key and NtDisplayString waits.
+// Acquire returns false when there is no keyboard. Keys typed before the
+// acquire are thrown away. ReadChar returns 0 once Deadline (interrupt
+// time, 100 ns units) has passed.
+bool IoAcquireSecureConsole(void);
+void IoReleaseSecureConsole(void);
+int IoSecureConsoleReadChar(uint64_t Deadline);
+void IoWaitForConsole(void);    // returns once no secure prompt is showing
 #define IO_KEY_UP     0x80
 #define IO_KEY_DOWN   0x81
 #define IO_KEY_LEFT   0x82

@@ -215,6 +215,14 @@ void ObpSecureNamespace(void)
         ObSetObjectSecurity(Bno, NamespaceDescriptor(DIRECTORY_CREATE_OBJECT | DIRECTORY_CREATE_SUBDIRECTORY));
         ObDereferenceObject(Bno);
     }
+    // \RPC Control: everyone may create named ports (not subdirectories).
+    UNICODE_STRING Rpc = RTL_CONSTANT_STRING(u"\\RPC Control");
+    void *RpcDir;
+    if (NT_SUCCESS(ObReferenceObjectByName(&Rpc, OBJ_CASE_INSENSITIVE, 0, ObpDirectoryObjectType, KernelMode, NULL,
+                                           &RpcDir))) {
+        ObSetObjectSecurity(RpcDir, NamespaceDescriptor(DIRECTORY_CREATE_OBJECT));
+        ObDereferenceObject(RpcDir);
+    }
     // Everything else: read-only for everyone.
     PSECURITY_DESCRIPTOR Sd = NamespaceDescriptor(0);
     SecureTree(ObpRootDirectoryObject, Sd, 0);

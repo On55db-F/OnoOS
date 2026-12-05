@@ -54,6 +54,7 @@ add_executable(onokrnl
     ob/obtest.c
     ob/obsec.c
     se/sd.c
+    se/prompt.c
     se/access.c
     se/token.c
     se/tokensvc.c
@@ -62,6 +63,7 @@ add_executable(onokrnl
     se/impsvc.c
     se/logonsvc.c
     se/appcontainer.c
+    lpc/alpc.c
     se/claims.c
     se/condexpr.c
     se/setest.c
@@ -81,6 +83,7 @@ add_executable(onokrnl
     rtl/imgverify.c
     ci/ci.c
     crypto/crenv.c
+    crypto/crsvc.c
     mm/sysload.c
     io/ioload.c
     vid/fbcon.c

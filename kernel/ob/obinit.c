@@ -830,7 +830,7 @@ void ObInitSystem(void)
 
     static const WCHAR *const Dirs[] = {
         u"\\BaseNamedObjects", u"\\Device", u"\\Driver", u"\\FileSystem", u"\\KernelObjects",
-        u"\\GLOBAL??", u"\\Sessions", u"\\Callback",
+        u"\\GLOBAL??", u"\\Sessions", u"\\Callback", u"\\RPC Control",
     };
     for (unsigned i = 0; i < ARRAY_SIZE(Dirs); i++)
         if (!NT_SUCCESS(ObCreateDirectory(Dirs[i], i == 0 ? &ObpBaseNamedObjectsDirectory : NULL)))

@@ -21,6 +21,7 @@
 #endif
 
 #include <onoos/rtlsec.h>
+#include <onoos/ntlpcapi.h>
 
 // System services (one SYSCALL each, see include/onoos/syscall.h).
 NTSYSAPI NTSTATUS NtTerminateProcess(HANDLE ProcessHandle, NTSTATUS ExitStatus);
@@ -156,6 +157,13 @@ NTSYSAPI NTSTATUS NtAccessCheckByTypeResultList(PSECURITY_DESCRIPTOR SecurityDes
 // NtCreateToken, and its end (it goes away with its last token).
 NTSYSAPI NTSTATUS NtCreateLogonSession(LUID *LogonId);
 NTSYSAPI NTSTATUS NtDeleteLogonSession(const LUID *LogonId);
+
+// Random bytes from the kernel's generator (at most 4096 per call).
+NTSYSAPI NTSTATUS NtGetRandomBytes(void *Buffer, ULONG Length);
+
+// Asks the person at the console about Request, still pending on
+// PortHandle (ntseapi.h ONO_SECURE_PROMPT). SeTcbPrivilege only.
+NTSYSAPI NTSTATUS NtSecurePrompt(HANDLE PortHandle, PORT_MESSAGE *Request, ONO_SECURE_PROMPT *Prompt);
 
 // AppContainers: a lowbox copy of ExistingTokenHandle confined to the
 // package PackageSid with the given capability SIDs (HandleCount must be 0

@@ -85,7 +85,15 @@
     X(0x003A, NtCreateLogonSession, 1)          \
     X(0x003B, NtDeleteLogonSession, 1)          \
     /* 0x50-0x6F: security, ALPC and the LSA (security thread). */ \
-    X(0x0050, NtCreateLowBoxToken, 9)
+    X(0x0050, NtCreateLowBoxToken, 9)          \
+    X(0x0051, NtAlpcCreatePort, 3)             \
+    X(0x0052, NtAlpcConnectPort, 11)           \
+    X(0x0053, NtAlpcAcceptConnectPort, 9)      \
+    X(0x0054, NtAlpcSendWaitReceivePort, 8)    \
+    X(0x0055, NtAlpcImpersonateClientOfPort, 3) \
+    X(0x0056, NtAlpcDisconnectPort, 2)         \
+    X(0x0057, NtGetRandomBytes, 2)             \
+    X(0x0058, NtSecurePrompt, 3)
 
 #define ONOOS_SYSTEM_SERVICE_COUNT 0x70
 

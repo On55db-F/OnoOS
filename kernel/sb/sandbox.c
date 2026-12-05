@@ -118,6 +118,8 @@ static const uint16_t SbStrictAllowed[] = {
     SB_SVC_NtAccessCheckByTypeResultList, SB_SVC_NtAllocateLocallyUniqueId, SB_SVC_NtCompareTokens,
     SB_SVC_NtAdjustGroupsToken, SB_SVC_NtCreateFile, SB_SVC_NtOpenFile, SB_SVC_NtReadFile, SB_SVC_NtWriteFile,
     SB_SVC_NtQueryInformationFile, SB_SVC_NtSetInformationFile, SB_SVC_NtFlushVirtualMemory,
+    SB_SVC_NtAlpcConnectPort, SB_SVC_NtAlpcSendWaitReceivePort, SB_SVC_NtAlpcDisconnectPort,
+    SB_SVC_NtGetRandomBytes,
 };
 // Never useful to an app, whatever its profile (they also need privileges
 // an app token never holds: defence in depth, and less kernel code reachable).

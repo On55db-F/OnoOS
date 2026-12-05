@@ -5,3 +5,4 @@
 add_subdirectory(onoinit)
 add_subdirectory(onofuzz)
 add_subdirectory(onosbtest)
+add_subdirectory(onolsa)

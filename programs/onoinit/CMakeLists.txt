@@ -3,7 +3,8 @@
 
 # onoinit.exe: the first user-mode process (native subsystem), started by the
 # kernel at the end of its initialisation.
-add_executable(onoinit onoinit.c lsa.c sectests.c)
+add_executable(onoinit onoinit.c lsaclient.c sectests.c)
+target_include_directories(onoinit PRIVATE ${CMAKE_SOURCE_DIR}/programs/onolsa)
 set_target_properties(onoinit PROPERTIES OUTPUT_NAME "ONOINIT" SUFFIX ".EXE")
 target_compile_options(onoinit PRIVATE ${ONOOS_USER_FLAGS})
 target_link_options(onoinit PRIVATE

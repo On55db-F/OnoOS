@@ -7,6 +7,7 @@
 
 #include <onoos/kernel.h>
 #include <onoos/mm.h>
+#include <onoos/io.h>
 
 #define DISPLAY_CHUNK 128   // characters copied per step (kernel stack use)
 
@@ -18,6 +19,7 @@ NTSTATUS NtDisplayString(const UNICODE_STRING *UserString)
         return Status;
     if (String.Length & 1)
         return STATUS_INVALID_PARAMETER;
+    IoWaitForConsole();     // nothing is drawn over a secure prompt
 
     uint32_t Chars = String.Length / sizeof(WCHAR);
     for (uint32_t Done = 0; Done < Chars;) {
