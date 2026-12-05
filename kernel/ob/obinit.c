@@ -6,6 +6,7 @@
 
 #include <onoos/ob.h>
 #include <onoos/ex.h>
+#include <onoos/se.h>
 
 #define OB_TAG      POOL_TAG('O', 'b', 'j', ' ')
 #define OB_NAME_TAG POOL_TAG('O', 'b', 'N', 'm')
@@ -623,6 +624,15 @@ NTSTATUS ObInsertObject(void *Object, ACCESS_MASK DesiredAccess, KPROCESSOR_MODE
     if (!Handle && !(H->Name.Length && (H->Attributes & OBJ_PERMANENT))) {
         ObDereferenceObject(Object);
         return STATUS_INVALID_PARAMETER;
+    }
+    // A permanent object outlives every handle: from user mode it needs
+    // SeCreatePermanentPrivilege (Microsoft Learn, "Privilege Constants"),
+    // else any program could fill kernel memory for good. Found by the
+    // system call fuzzer (pool left behind after its runs).
+    if ((H->Attributes & OBJ_PERMANENT) && AccessMode(Mode, H->Attributes) == UserMode &&
+        !SeSinglePrivilegeCheck(SeLuid(SE_CREATE_PERMANENT_PRIVILEGE), UserMode)) {
+        ObDereferenceObject(Object);
+        return STATUS_PRIVILEGE_NOT_HELD;
     }
     NTSTATUS NameStatus = STATUS_SUCCESS;
     KPROCESSOR_MODE CheckMode = AccessMode(Mode, H->Attributes);

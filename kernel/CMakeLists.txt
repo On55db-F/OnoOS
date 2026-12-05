@@ -22,6 +22,7 @@ add_executable(onokrnl
     ke/mp.c
     ke/apc.c
     ke/smptest.c
+    ke/random.c
     hal/serial.c
     hal/pic.c
     hal/apic.c

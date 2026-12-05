@@ -60,6 +60,7 @@ NTSTATUS PsCreateUserProcess(const char *ImageName, EPROCESS **Process, ETHREAD 
 void PsDeleteProcess(EPROCESS *Process, ETHREAD *Thread);
 // Starts onoinit and waits for it. Returns its exit status.
 NTSTATUS PsRunInitialProcess(void);
+NTSTATUS PsRunSystemProgram(const char *ImageName);
 
 // System-call MSRs (ke/syscall.c), set once per processor before user mode.
 void KiInitializeSystemCalls(void);

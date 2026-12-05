@@ -105,5 +105,12 @@ void *ExAllocatePoolWithTag(size_t Size, uint32_t Tag);   // nonpaged, IRQL <= D
 void *ExAllocatePoolZero(size_t Size, uint32_t Tag);
 void ExFreePoolWithTag(void *Block, uint32_t Tag);
 void ExGetPoolStatistics(uint64_t *BytesInUse, uint64_t *BytesReserved, uint64_t *Allocations);
+typedef struct {
+    uint32_t Tag;
+    int64_t Allocations;            // live blocks
+    int64_t Bytes;                  // live bytes, headers included
+} POOL_TAG_STATISTICS;
+// Copies up to Max per-tag counters; returns how many.
+uint32_t ExGetPoolTagStatistics(POOL_TAG_STATISTICS *Out, uint32_t Max);
 
 #endif

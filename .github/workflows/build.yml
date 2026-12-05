@@ -92,7 +92,7 @@ jobs:
   build:
     name: Build ISO and boot test
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       # The repository uses SHA-256 object IDs, which actions/checkout does
       # not support yet, so the shallow checkout is done with plain git.
@@ -145,6 +145,14 @@ jobs:
           SCREENSHOT: build/smp4-screen.ppm
         run: tools/smoke-test.sh build/onoos-*-x86_64-vm-test-only.iso 240
 
+      - name: System call fuzzing (onofuzz, 2 processors)
+        env:
+          ONOOS_QEMU_SMP: 2
+          SERIAL_LOG: build/syscall-fuzz-serial.log
+        run: |
+          cmake --build build --target fuzz-iso
+          tools/syscall-fuzz.sh build/onoos-*-x86_64-syscall-fuzz.iso 900
+
       - name: Storage and keyboard test (AHCI, IDE, FAT, PS/2)
         run: tools/io-test.sh build/onoos-*-x86_64-vm-test-only.iso 180
 
@@ -178,6 +186,7 @@ jobs:
             build/*-serial.log
             build/*-screen.ppm
             build/io-test-*.log
+            build/syscall-fuzz-serial.log
           if-no-files-found: ignore
           retention-days: 14
 

@@ -126,6 +126,36 @@ add_custom_command(
 
 add_custom_target(iso ALL DEPENDS ${ONOOS_ISO})
 
+# Fuzzing test ISO: the regular one plus ONOFUZZ.EXE, which the kernel runs
+# several times after onoinit (tools/syscall-fuzz.sh). Not for release.
+string(REPLACE "-vm-test-only.iso" "-syscall-fuzz.iso" ONOOS_FUZZ_ISO_NAME "${ONOOS_ISO_NAME}")
+set(ONOOS_FUZZ_ISO ${CMAKE_BINARY_DIR}/${ONOOS_FUZZ_ISO_NAME})
+add_custom_command(
+    OUTPUT ${ONOOS_FUZZ_ISO}
+    COMMAND ${CMAKE_SOURCE_DIR}/tools/mkiso.sh
+            --loader $<TARGET_FILE:osloader>
+            --ia32-notice $<TARGET_FILE:ia32notice>
+            --kernel $<TARGET_FILE:onokrnl>
+            --system-file $<TARGET_FILE:ntdll>
+            --system-file $<TARGET_FILE:onoinit>
+            --system-file $<TARGET_FILE:onofuzz>
+            ${ONOOS_ISO_DRIVERS}
+            --warning ${CMAKE_SOURCE_DIR}/tools/iso/WARNING.txt
+            --version ${PROJECT_VERSION}
+            --work ${CMAKE_BINARY_DIR}/iso-fuzz
+            --output ${ONOOS_FUZZ_ISO}
+    DEPENDS osloader onokrnl ia32notice ntdll onoinit onofuzz onotest
+            ${CMAKE_SOURCE_DIR}/tools/mkiso.sh
+            ${CMAKE_SOURCE_DIR}/tools/iso/WARNING.txt
+    COMMENT "Building ${ONOOS_FUZZ_ISO_NAME}"
+    VERBATIM)
+add_custom_target(fuzz-iso DEPENDS ${ONOOS_FUZZ_ISO})
+
+add_custom_target(syscall-fuzz
+    COMMAND ${CMAKE_SOURCE_DIR}/tools/syscall-fuzz.sh ${ONOOS_FUZZ_ISO}
+    DEPENDS fuzz-iso
+    USES_TERMINAL)
+
 add_custom_target(run
     COMMAND ${CMAKE_SOURCE_DIR}/tools/run-qemu.sh ${ONOOS_ISO}
     DEPENDS iso

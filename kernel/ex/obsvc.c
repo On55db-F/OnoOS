@@ -21,10 +21,27 @@ typedef EX_CAPTURED_ATTRIBUTES CAPTURED_ATTRIBUTES;   // see ex.h
 #define CaptureAttributes ExCaptureObjectAttributes
 #define ReleaseAttributes ExReleaseObjectAttributes
 
+static NTSTATUS CaptureAttributesInner(const OBJECT_ATTRIBUTES *User, CAPTURED_ATTRIBUTES *C,
+                                       const OBJECT_ATTRIBUTES **Out);
+
 // Copies OBJECT_ATTRIBUTES, its name, security descriptor and quality of
-// service into kernel memory.
+// service into kernel memory. On failure nothing stays allocated, whether or
+// not the caller then calls ExReleaseObjectAttributes (found by the system
+// call fuzzer: a captured descriptor leaked when the quality of service or
+// the name that follow it were invalid, and some callers return at once).
 NTSTATUS ExCaptureObjectAttributes(const OBJECT_ATTRIBUTES *User, CAPTURED_ATTRIBUTES *C,
                                    const OBJECT_ATTRIBUTES **Out)
+{
+    NTSTATUS Status = CaptureAttributesInner(User, C, Out);
+    if (!NT_SUCCESS(Status)) {
+        ExReleaseObjectAttributes(C);
+        *Out = NULL;
+    }
+    return Status;
+}
+
+static NTSTATUS CaptureAttributesInner(const OBJECT_ATTRIBUTES *User, CAPTURED_ATTRIBUTES *C,
+                                       const OBJECT_ATTRIBUTES **Out)
 {
     memset(C, 0, sizeof(*C));
     *Out = NULL;

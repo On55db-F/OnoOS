@@ -29,6 +29,51 @@ void KiRunMultiprocessorSelfTests(void);
 void ObRunSelfTests(void);
 void SeInitSystem(void);
 void SeRunSelfTests(void);
+
+// System call fuzzing (test ISO only, see tools/syscall-fuzz.sh): when the
+// system files hold ONOFUZZ.EXE, it is run KI_FUZZ_ROUNDS times, each run a
+// fresh process. A round may end with any status, its own crash included:
+// only a kernel STOP, a hang or kernel pool that the rounds leave behind
+// counts as a failure. Regular ISOs do not ship ONOFUZZ.EXE.
+#define KI_FUZZ_ROUNDS 6
+static void KiRunSyscallFuzzer(void)
+{
+    uint64_t InUseBefore = 0, InUseAfter = 0, Reserved, Count;
+    static POOL_TAG_STATISTICS Tags[128], TagsAfter[128];
+    uint32_t TagCount = 0;
+    for (int Round = 0; Round < KI_FUZZ_ROUNDS; Round++) {
+        if (Round == 1) {   // after one round, so that first-use allocations are counted as a baseline
+            ExGetPoolStatistics(&InUseBefore, &Reserved, &Count);
+            TagCount = ExGetPoolTagStatistics(Tags, ARRAY_SIZE(Tags));
+        }
+        NTSTATUS Status = PsRunSystemProgram("ONOFUZZ.EXE");
+        if (Status == STATUS_OBJECT_NAME_NOT_FOUND)
+            return;   // not a fuzzing ISO
+        KdPrint("fuzz: round %d of %d ended with status 0x%08x\n", Round + 1, KI_FUZZ_ROUNDS, (unsigned)Status);
+    }
+    ExGetPoolStatistics(&InUseAfter, &Reserved, &Count);
+    uint32_t AfterCount = ExGetPoolTagStatistics(TagsAfter, ARRAY_SIZE(TagsAfter));
+    for (uint32_t i = 0; i < AfterCount; i++) {
+        int64_t Was = 0, WasBlocks = 0;
+        for (uint32_t j = 0; j < TagCount; j++)
+            if (Tags[j].Tag == TagsAfter[i].Tag) {
+                Was = Tags[j].Bytes;
+                WasBlocks = Tags[j].Allocations;
+            }
+        if (TagsAfter[i].Bytes != Was) {
+            uint32_t T = TagsAfter[i].Tag;
+            KdPrint("fuzz: pool tag '%c%c%c%c': %lld blocks, %lld bytes (change: %lld blocks, %lld bytes)\n",
+                    (char)T, (char)(T >> 8), (char)(T >> 16), (char)(T >> 24),
+                    (long long)TagsAfter[i].Allocations, (long long)TagsAfter[i].Bytes,
+                    (long long)(TagsAfter[i].Allocations - WasBlocks), (long long)(TagsAfter[i].Bytes - Was));
+        }
+    }
+    int64_t Delta = (int64_t)InUseAfter - (int64_t)InUseBefore;
+    KdPrint("fuzz: kernel pool in use %llu -> %llu bytes (%lld) over %d rounds\n", InUseBefore, InUseAfter,
+            (long long)Delta, KI_FUZZ_ROUNDS - 1);
+    KdPrint("fuzz: all rounds done\n");
+}
+
 static void KiPhase1Initialize(LOADER_BLOCK *Lb);
 
 void KiSelfTestCheck(bool Ok, const char *What)
@@ -199,6 +244,7 @@ void KiInitializeKernel(uint64_t LoaderBlockPa)
         KdPrint("ke: command line: %s\n", Lb->CommandLine);
 
     KeInitializeProcessor();
+    KeInitializeRandom(LoaderBlockPa ^ Lb->KernelPhysicalBase ^ Lb->Framebuffer.Base);
     KiInitializeSystemCalls();      // per-processor MSRs: each processor sets its own
     KdPrint("ke: GDT, TSS and IDT loaded; NX enabled\n");
 
@@ -261,6 +307,7 @@ static void KiPhase1Initialize(LOADER_BLOCK *Lb)
     NTSTATUS InitStatus = PsRunInitialProcess();
     if (!NT_SUCCESS(InitStatus))
         KeBugCheck(KE_STOP_SESSION_INIT_FAILED, (uint64_t)(uint32_t)InitStatus, 0, 0, 0);
+    KiRunSyscallFuzzer();
 
     uint64_t InUse, Reserved, Count;
     ExGetPoolStatistics(&InUse, &Reserved, &Count);
