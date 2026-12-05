@@ -154,7 +154,7 @@ static void TestSystemVa(void)
     memset((void *)Limit, 0x5A, KE_KERNEL_STACK_SIZE);
     KiFaultProbe.Faulted = false;
     KiFaultProbe.Armed = true;
-    ((void (*)(void))(Limit - 8))();     // the guard page must not be mapped
+    KiCallUnchecked((void *)(Limit - 8));     // the guard page must not be mapped
     KiFaultProbe.Armed = false;
     Check(KiFaultProbe.Faulted && !(KiFaultProbe.ErrorCode & 1), "mm: kernel stack guard page");
     MmDeleteKernelStack(Top, KE_KERNEL_STACK_SIZE);
@@ -186,7 +186,7 @@ static void RunSelfTests(void)
     Data[0] = 0xC3;   // RET
     KiFaultProbe.Faulted = false;
     KiFaultProbe.Armed = true;
-    ((void (*)(void))Data)();
+    KiCallUnchecked(Data);
     KiFaultProbe.Armed = false;
     Check(KiFaultProbe.Faulted && (KiFaultProbe.ErrorCode & 0x10) &&
           KiFaultProbe.Address == (uint64_t)Data,
@@ -195,7 +195,7 @@ static void RunSelfTests(void)
     // Identity map gone: the lower half must be unmapped.
     KiFaultProbe.Faulted = false;
     KiFaultProbe.Armed = true;
-    ((void (*)(void))0x100000)();
+    KiCallUnchecked((void *)0x100000);
     KiFaultProbe.Armed = false;
     Check(KiFaultProbe.Faulted && !(KiFaultProbe.ErrorCode & 1),
           "paging: lower half (identity map) is not mapped");
@@ -239,6 +239,8 @@ static void RunSelfTests(void)
     KiRunMultiprocessorSelfTests();
     ObRunSelfTests();
     SeRunSelfTests();
+    KdPrint("Control-flow guard self-tests:\n");
+    KiGuardSelfTest(KiSelfTestCheck);
 }
 
 // Never returns, and is live while the stack cookie changes: no stack
@@ -282,6 +284,7 @@ __attribute__((no_stack_protector)) void KiInitializeKernel(uint64_t LoaderBlock
     MmInitialize(Lb);
     ExInitializePool();
     KdPrint("ex: pool ready\n");
+    KiGuardInitialize();            // indirect calls are checked from here on
 
     // Threads: the boot code becomes the first thread of the system process.
     KiInitializeScheduler();

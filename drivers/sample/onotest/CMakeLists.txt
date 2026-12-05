@@ -4,7 +4,10 @@
 add_executable(onotest onotest.c)
 set_target_properties(onotest PROPERTIES OUTPUT_NAME "ONOTEST" SUFFIX ".SYS")
 target_include_directories(onotest PRIVATE ${CMAKE_SOURCE_DIR}/kernel/include)
-target_compile_options(onotest PRIVATE $<$<COMPILE_LANGUAGE:C>:${ONOOS_FREESTANDING_FLAGS}>)
+# Built with control-flow guard, like the kernel: its indirect calls are
+# checked by the kernel's routines once the loader has patched it in.
+target_compile_options(onotest PRIVATE $<$<COMPILE_LANGUAGE:C>:${ONOOS_FREESTANDING_FLAGS} "SHELL:-Xclang -cfguard">)
+target_link_libraries(onotest PRIVATE onoos_drvguard)
 target_link_options(onotest PRIVATE
     ${ONOOS_LINK_FLAGS}
     -Wl,/driver
@@ -12,6 +15,7 @@ target_link_options(onotest PRIVATE
     -Wl,/entry:DriverEntry
     -Wl,/dynamicbase
     -Wl,/nxcompat
+    -Wl,/guard:cf
     -Wl,/base:0x140000000
     ${ONOOS_KERNEL_IMPLIB}
 )

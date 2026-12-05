@@ -24,6 +24,8 @@ add_executable(onokrnl
     ke/smptest.c
     ke/random.c
     ke/gs.c
+    ke/guard.c
+    ke/amd64/guard.S
     hal/serial.c
     hal/pic.c
     hal/apic.c
@@ -101,6 +103,7 @@ target_link_options(onokrnl PRIVATE
     -Wl,/entry:KiSystemStartup
     -Wl,/base:0xFFFFF80000000000
     -Wl,/dynamicbase:no
+    -Wl,/guard:cf
     -Wl,/def:${CMAKE_CURRENT_SOURCE_DIR}/onokrnl.def
     -Wl,/implib:${CMAKE_CURRENT_BINARY_DIR}/ONOKRNL.lib
 )

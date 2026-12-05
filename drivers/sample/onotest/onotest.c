@@ -12,11 +12,18 @@ void DbgPrint(const char *Format, ...);   // exported by ONOKRNL.EXE
 
 static int Counter;   // .data: must be writable, not executable
 
+// Reached through a function pointer: a checked indirect call from a driver.
+static int Increment(int Value)
+{
+    return Value + 1;
+}
+static int (*volatile Step)(int) = Increment;
+
 NTSTATUS DriverEntry(DRIVER_OBJECT *Driver)
 {
     DEVICE_OBJECT *Device;
     NTSTATUS Status = IoCreateDevice(Driver, 0, "\\Device\\OnoTest", FILE_DEVICE_CONTROLLER, 0, &Device);
-    Counter++;
+    Counter = Step(Counter);   // control-flow guard: the kernel checks this call
     DbgPrint("onotest: DriverEntry of a signed driver ran (%s, status 0x%08x)\n", Driver->DriverName,
              (unsigned)Status);
     return Status;

@@ -15,6 +15,7 @@ All of it was written from public sources: the Intel and AMD manuals (SMEP, SMAP
 | CR0.WP / CR4 pinning | `amd64.h`, `ke/sched.c` | two register reads per context switch |
 | LFENCE after SWAPGS, AC cleared on every entry | `ke/amd64/trap.S` | one LFENCE per entry from user mode, a POPFQ per interrupt |
 | Kernel ASLR (KASLR), 18 bits | `boot/uefi/osloader.c` | none at run time |
+| Control-flow guard on indirect calls | `ke/guard.c`, `ke/amd64/guard.S` | about ten instructions per indirect call; no measurable change |
 | 2 KiB stack frame limit (build error) | `CMakeLists.txt` | none |
 | Last system calls per processor on the STOP screen | `ke/syscall.c` | a few stores per system call |
 | Stack cookies in user images (`/GS`) | `dll/gs`, ntdll loader | as in the kernel |
@@ -116,6 +117,32 @@ Every `Nt*` service was reviewed for the same rules:
 - sizes are bounded before any addition or multiplication that could wrap.
 
 The audit found three integer-wrap cases and fixed them: the view size in `MmMapViewOfSection`, and the base plus size in `MmFreeVirtualMemory` and `MmProtectVirtualMemory`. None corrupted memory, but each could create empty or wrong ranges.
+
+### Control-flow guard (indirect calls)
+
+The kernel is compiled with Clang's `-cfguard` and linked with `/guard:cf`. Every indirect call or jump in C code goes through `__guard_dispatch_icall_fptr`, with the target in RAX and the arguments untouched in RCX, RDX, R8, R9 and on the stack.
+
+That pointer is read-only and leads to `KiGuardDispatch` (`ke/amd64/guard.S`). It looks the target up in a bitmap of the kernel's valid call targets, one bit per byte of the image, then jumps to it. The fast path changes only RAX, R10, R11 and the flags.
+
+**Valid targets:**
+- **Kernel:** the function table the linker builds into the load configuration. It lists every function whose address is taken, plus the entry point. The bitmap is built at boot (`KiGuardInitialize`, right after the pool) and then made read-only.
+- **Drivers with a function table** (built with `/guard:cf`, like `ONOTEST.SYS`): the same kind of bitmap. The loader also points the driver's own guard pointers at the kernel's routines before the driver's code runs, so the driver's indirect calls are checked too. `drivers/lib/guard` gives OnoOS drivers the needed load configuration.
+- **Drivers without a table** (other toolchains, older Windows drivers): valid as a whole, so that they keep working. This is the rule other NT systems use.
+
+**Everything else is refused.** That includes the middle of a function (a ROP/JOP pivot), pool memory, stacks and user memory. A refused target stops the system with `KERNEL_SECURITY_CHECK_FAILURE` (0x139), parameter 1 = 10, parameter 2 = the target.
+
+**Where the state lives:** the image ranges and bitmap pointers sit on a page of their own (section `.guard`). That page is read-only except while a driver is being registered, and the bitmaps are read-only too. Turning the check off therefore needs a page-table write first, not just a data write.
+
+**Self-tests at every boot:**
+- a valid call goes through;
+- calls into the middle of a function and into pool memory are refused (through a test hook that records the refusal instead of stopping);
+- the state page and the bitmap are read-only.
+
+The NX and paging self-tests that must reach a page fault call through `KiCallUnchecked`.
+
+**Cost:** about ten instructions per indirect call (two loads, a compare, a bit test). The syscall fuzzer workload took 304 s with the guard and 326 s without, within the run-to-run noise. Kernel code grows by 416 bytes. The bitmap takes 1/8 of the image size, 120 KiB today.
+
+KCFI (type-hash checks) is still not used. It needs a hash in front of every called function, and drivers built with other toolchains have none.
 
 ### Pool
 
@@ -234,11 +261,8 @@ A new system service needs an entry in `Signatures[]` to be fuzzed in depth. If 
 ## Not done yet
 
 - **CET shadow stacks:** user and kernel shadow stacks need XSAVES state management and a CET-aware user mode. The QEMU emulator that CI uses cannot run CET, so this needs hardware to test.
-- **Indirect call checks:** forward-edge checks like Clang's KCFI are not used, because KCFI needs a type hash in front of every called function and drivers built with other toolchains (Windows drivers) have none. A check against a bitmap of valid call targets, in the style of Control Flow Guard, would work with such drivers and is the planned route. Clang 18 already emits the call checks for x86-64 Windows targets (`-cfguard`, a dispatch through `__guard_dispatch_icall_fptr`). The kernel side is still missing:
-  - a load configuration with the guard fields;
-  - a bitmap of valid targets built at boot;
-  - an assembly dispatch routine that keeps the argument registers;
-  - the rule that drivers without guard tables are valid as a whole.
+- **Return-address protection beyond stack cookies:** control-flow guard checks forward edges (calls) only. Returns need CET shadow stacks (above).
+- **Finer guard for drivers without a function table:** such a driver is valid as a whole, as on other NT systems. Its exports and the entry points it registers could later narrow this down.
 - **Hypervisor-enforced code integrity:** needs the hypervisor work on the roadmap.
 - **Drivers in a random place:** driver images already load at addresses chosen at run time in system space, but not yet at random ones.
 - **Protecting the mitigation variables:** `KiCr4Pinned` and the pool secret sit in writable data. An attacker who already has an arbitrary kernel write could change them. Hypervisor protection would close this.

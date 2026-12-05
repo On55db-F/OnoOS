@@ -65,6 +65,7 @@ void MmUnmapIoSpace(void *BaseAddress, size_t Size);
 // Allocates nonpaged, virtually contiguous memory backed by any pages.
 void *MmAllocateNonPagedMemory(size_t Size);
 void MmFreeNonPagedMemory(void *Va, size_t Size);
+void MmSetKernelPagesWritable(void *Va, size_t Size, bool Writable);
 // Kernel stacks with an unmapped guard page below. Returns the stack top.
 uint64_t MmCreateKernelStack(size_t Size, uint64_t *StackLimit);
 void MmDeleteKernelStack(uint64_t StackTop, size_t Size);

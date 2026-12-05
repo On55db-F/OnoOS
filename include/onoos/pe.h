@@ -72,6 +72,18 @@ typedef struct {
 _Static_assert(__builtin_offsetof(PE_LOAD_CONFIG_DIRECTORY64, SecurityCookie) == 0x58,
                "SecurityCookie is at offset 0x58 in the 64-bit load configuration");
 
+// Control-flow guard fields of the 64-bit load configuration (offsets: the
+// structure above stops at SecurityCookie).
+#define PE_LOAD_CONFIG_GUARD_CHECK_FUNCTION    0x70   // VA of the check function pointer
+#define PE_LOAD_CONFIG_GUARD_DISPATCH_FUNCTION 0x78   // VA of the dispatch function pointer
+#define PE_LOAD_CONFIG_GUARD_FUNCTION_TABLE    0x80   // VA of the valid call targets (RVAs)
+#define PE_LOAD_CONFIG_GUARD_FUNCTION_COUNT    0x88
+#define PE_LOAD_CONFIG_GUARD_FLAGS             0x90
+#define PE_LOAD_CONFIG_GUARD_END               0x94
+#define PE_GUARD_CF_INSTRUMENTED               0x00000100u
+#define PE_GUARD_CF_FUNCTION_TABLE_PRESENT     0x00000400u
+#define PE_GUARD_CF_FUNCTION_TABLE_SIZE_SHIFT  28   // extra bytes per table entry, in the top 4 bits
+
 // The value a /GS cookie has in the file, before the loader replaces it.
 #define PE_DEFAULT_SECURITY_COOKIE 0x00002B992DDFA232ULL
 
