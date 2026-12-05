@@ -57,7 +57,7 @@ jobs:
   fuzz-host:
     name: Fuzz SeAccessCheck and Rtl security (host, libFuzzer)
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       # The repository uses SHA-256 object IDs, which actions/checkout does
       # not support yet, so the shallow checkout is done with plain git.
@@ -77,6 +77,16 @@ jobs:
           sudo apt-get install -y -q --no-install-recommends clang-18 libclang-rt-18-dev
       - name: Crypto provider known-answer tests (ASan, UBSan)
         run: tools/crypto-test.sh build-crypto-test
+      - name: Go and Node.js (OpenSSL 3.5) for the TLS interoperability tests
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: TLS 1.3 tests (loopback; OpenSSL, Go and OpenSSL 3.5 interop)
+        run: TLS_TEST_REQUIRE_ALL=1 tools/tls-test.sh build-tls-test
       - name: Fuzz (2 minutes per target)
         run: tools/fuzz-host.sh 120 build-fuzz
       - name: Upload crash inputs

@@ -28,7 +28,7 @@ The licence of a file is set by the directory it lives in. These directories do 
 | `programs/` | User-mode system programs and services (session manager, subsystem server, shell, tools shipped in the OS) | GPL-2.0-or-later |
 | `dll/` | User-mode system DLLs: `ntdll`, `kernelbase`, `kernel32`, `user32`, `gdi32`, CRT DLLs, etc. | LGPL-2.1-or-later |
 | `include/` | Headers shared between the kernel and the DLLs, and public API headers used to build OnoOS and third-party software | LGPL-2.1-or-later |
-| `lib/` | Libraries built into the kernel, the boot loader, the host tools **and** user-mode DLLs. Today `lib/crypto/`: the OnoOS crypto provider (SHA-2, Ed25519, AES, HKDF, AEAD, the glue to the vendored PQ libraries) | LGPL-2.1-or-later |
+| `lib/` | Libraries built into the kernel, the boot loader, the host tools **and** user-mode DLLs. Today `lib/crypto/`: the OnoOS crypto provider (SHA-2, Ed25519, AES, HKDF, AEAD, the glue to the vendored PQ libraries), and `lib/tls/`: the TLS 1.3 library on top of it | LGPL-2.1-or-later |
 | `tools/`, `cmake/`, root build files, `.github/`, config files | Build system, host tools, CI | GPL-2.0-or-later |
 | `tests/` and `*/tests/` | Tests | Same licence as the code they test (tests in `dll/` are LGPL, others GPL) |
 | `*.md`, `docs/` | Documentation | CC-BY-SA-4.0 |

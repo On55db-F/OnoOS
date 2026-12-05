@@ -81,10 +81,14 @@ build_crypto fuzz_volhdr tests/fuzz/fuzz_volhdr.c kernel/crypto/crvol.c lib/cryp
 build_crypto fuzz_hbs tests/fuzz/fuzz_hbs.c lib/crypto/crcore.c lib/crypto/crpk.c lib/crypto/craes.c \
     lib/crypto/crhbs.c lib/crypto/crmeasure.c lib/crypto/crhash.c lib/crypto/craead.c lib/crypto/mldsa.c lib/crypto/mlkem.c lib/crypto/sha2.c lib/crypto/ed25519.c \
     third_party/monocypher/src/monocypher.c
+# TLS 1.3 (OnoTLS): ClientHello/ServerHello, record layer, DER parsers.
+build_crypto fuzz_tls tests/fuzz/fuzz_tls.c lib/tls/tls13.c lib/tls/tlsder.c lib/crypto/crcore.c lib/crypto/crpk.c \
+    lib/crypto/craes.c lib/crypto/crhbs.c lib/crypto/crhash.c lib/crypto/craead.c lib/crypto/mldsa.c lib/crypto/mlkem.c \
+    lib/crypto/sha2.c lib/crypto/ed25519.c third_party/monocypher/src/monocypher.c
 
 if [ "$SECONDS_PER_TARGET" = 0 ]; then echo "fuzz-host: built in $OUT"; exit 0; fi
 
-TARGETS="fuzz_security fuzz_rtlsec fuzz_condexpr fuzz_imgsig fuzz_volhdr fuzz_hbs"
+TARGETS="fuzz_security fuzz_rtlsec fuzz_condexpr fuzz_imgsig fuzz_volhdr fuzz_hbs fuzz_tls"
 CORPUS="$PWD/tests/fuzz/corpus"
 export ASAN_OPTIONS=detect_leaks=1:abort_on_error=0
 

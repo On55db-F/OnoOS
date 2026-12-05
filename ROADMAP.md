@@ -372,17 +372,17 @@ From [docs/SECURITY.md](docs/SECURITY.md):
 
 ### 19.5 Cryptography and boot
 
-From [docs/CRYPTOGRAPHY.md](docs/CRYPTOGRAPHY.md), [docs/SECURE-BOOT.md](docs/SECURE-BOOT.md) and [docs/DISK-ENCRYPTION.md](docs/DISK-ENCRYPTION.md). None of it uses a TPM.
+From [docs/CRYPTOGRAPHY.md](docs/CRYPTOGRAPHY.md), [docs/SECURE-BOOT.md](docs/SECURE-BOOT.md), [docs/DISK-ENCRYPTION.md](docs/DISK-ENCRYPTION.md), [docs/MEASURED-BOOT.md](docs/MEASURED-BOOT.md) and [docs/TLS.md](docs/TLS.md). None of it uses a TPM.
 
 | Task | Status |
 | --- | --- |
 | Hybrid signatures (Ed25519 + ML-DSA-65), boot shim under Secure Boot, ONOVOL disk encryption with ML-KEM recovery key | ✅ |
-| Constant-time bitsliced AES for processors without AES-NI (old Pentium/Celeron), so that disk encryption works there too | ⬜ |
-| LMS / XMSS signature verification (SP 800-208; algorithm ids already reserved) for firmware-grade signatures and shim updates | ⬜ |
-| Measured boot without a TPM: hash log of each stage, handed to the kernel and shown to the user | ⬜ |
-| Anti-rollback: refuse images signed before a minimum `SigningTime`, stored in an authenticated UEFI variable | ⬜ |
-| Boot from an encrypted system volume (unlock in the loader, key handed to the kernel, then wiped) | ⬜ |
-| TLS stack: TLS 1.3, hybrid X25519MLKEM768 key exchange, Schannel-compatible user-mode provider | ⬜ |
+| Constant-time bitsliced AES for processors without AES-NI (old Pentium/Celeron), so that disk encryption works there too | ✅ |
+| LMS / XMSS signature verification (SP 800-208) for firmware-grade signatures; host-side stateful signers | ✅ (signing key store for real firmware keys: ⬜) |
+| Measured boot without a TPM: SHA-512 hash-chain log of each stage, handed to the kernel, boot fingerprint shown to the user ([docs/MEASURED-BOOT.md](docs/MEASURED-BOOT.md)) | ✅ |
+| Anti-rollback: security version in every signature, minimums in a boot-only UEFI variable and in the encrypted volume header | ✅ |
+| Boot from an encrypted system volume (unlock in the loader, kernel read from the decrypted volume, key handed to the kernel, then wiped) | ✅ (installer: ⬜) |
+| TLS stack: TLS 1.3, hybrid X25519MLKEM768 key exchange, ML-DSA-65 / Ed25519, pinned keys ([docs/TLS.md](docs/TLS.md)) | ✅ (network stack, web PKI validation, Schannel-compatible provider: ⬜) |
 
 ### 19.6 CET shadow stacks, and testing them in CI
 
