@@ -84,6 +84,9 @@ include_directories(
 
 configure_file(include/onoos/version.h.in ${CMAKE_BINARY_DIR}/include/onoos/version.h @ONLY)
 
+# Code integrity: onosign, signing key, trust list, onoos_sign_image().
+include(cmake/signing.cmake)
+
 add_subdirectory(boot)
 add_subdirectory(kernel)
 add_subdirectory(drivers)
@@ -95,6 +98,13 @@ add_subdirectory(programs)
 # ---------------------------------------------------------------------------
 set(ONOOS_ISO ${CMAKE_BINARY_DIR}/${ONOOS_ISO_NAME})
 
+# Signed driver images. Test-signing builds also ship an unsigned copy that
+# the kernel must refuse (code integrity self-test).
+set(ONOOS_ISO_DRIVERS --driver $<TARGET_FILE:onotest>)
+if(ONOOS_TEST_SIGNING)
+    list(APPEND ONOOS_ISO_DRIVERS --driver ${ONOTEST_UNSIGNED})
+endif()
+
 add_custom_command(
     OUTPUT ${ONOOS_ISO}
     COMMAND ${CMAKE_SOURCE_DIR}/tools/mkiso.sh
@@ -103,11 +113,12 @@ add_custom_command(
             --kernel $<TARGET_FILE:onokrnl>
             --system-file $<TARGET_FILE:ntdll>
             --system-file $<TARGET_FILE:onoinit>
+            ${ONOOS_ISO_DRIVERS}
             --warning ${CMAKE_SOURCE_DIR}/tools/iso/WARNING.txt
             --version ${PROJECT_VERSION}
             --work ${CMAKE_BINARY_DIR}/iso
             --output ${ONOOS_ISO}
-    DEPENDS osloader onokrnl ia32notice ntdll onoinit
+    DEPENDS osloader onokrnl ia32notice ntdll onoinit onotest
             ${CMAKE_SOURCE_DIR}/tools/mkiso.sh
             ${CMAKE_SOURCE_DIR}/tools/iso/WARNING.txt
     COMMENT "Building ${ONOOS_ISO_NAME}"

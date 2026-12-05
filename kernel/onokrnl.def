@@ -1,0 +1,20 @@
+; SPDX-FileCopyrightText: 2026 OnoOS contributors
+; SPDX-License-Identifier: GPL-2.0-or-later
+;
+; Routines the kernel exports to driver images (.sys). Drivers link against
+; the import library ONOKRNL.lib produced with the kernel. Names follow the
+; public Windows Driver Kit documentation; the OnoOS driver ABI is not yet
+; binary compatible with Windows drivers (see kernel/include/onoos/io.h).
+LIBRARY ONOKRNL.EXE
+EXPORTS
+    DbgPrint=KdPrint
+    ExAllocatePoolWithTag
+    ExFreePoolWithTag
+    IoCallDriver
+    IoCompleteRequest
+    IoCreateDevice
+    KeStallExecutionProcessor
+    memcmp
+    memcpy
+    memmove
+    memset

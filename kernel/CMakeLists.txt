@@ -62,6 +62,12 @@ add_executable(onokrnl
     ps/psapc.c
     rtl/string.c
     rtl/print.c
+    rtl/sha2.c
+    rtl/ed25519.c
+    rtl/imgverify.c
+    ci/ci.c
+    mm/sysload.c
+    io/ioload.c
     vid/fbcon.c
     vid/font.c
 )
@@ -74,7 +80,16 @@ target_link_options(onokrnl PRIVATE
     -Wl,/entry:KiSystemStartup
     -Wl,/base:0xFFFFF80000000000
     -Wl,/dynamicbase:no
+    -Wl,/def:${CMAKE_CURRENT_SOURCE_DIR}/onokrnl.def
+    -Wl,/implib:${CMAKE_CURRENT_BINARY_DIR}/ONOKRNL.lib
 )
+set_property(TARGET onokrnl APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/onokrnl.def)
+set(ONOOS_KERNEL_IMPLIB ${CMAKE_CURRENT_BINARY_DIR}/ONOKRNL.lib CACHE INTERNAL "Kernel import library for drivers")
+
+# Code integrity: the trust list is generated; the loader checks the kernel's
+# own signature (usage "kernel") before starting it.
+target_sources(onokrnl PRIVATE ${ONOOS_TRUST_HEADER})
+onoos_sign_image(onokrnl kernel)
 
 # I/O system: ACPI tables, PCI, I/O manager. Built-in drivers are added by
 # drivers/CMakeLists.txt.

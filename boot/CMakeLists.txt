@@ -5,7 +5,12 @@
 add_executable(osloader
     uefi/osloader.c
     ${CMAKE_SOURCE_DIR}/kernel/rtl/string.c
+    ${CMAKE_SOURCE_DIR}/kernel/rtl/sha2.c
+    ${CMAKE_SOURCE_DIR}/kernel/rtl/ed25519.c
+    ${CMAKE_SOURCE_DIR}/kernel/rtl/imgverify.c
+    ${ONOOS_TRUST_HEADER}
 )
+add_dependencies(osloader onoos_signing)
 set_target_properties(osloader PROPERTIES OUTPUT_NAME "BOOTX64" SUFFIX ".EFI")
 target_include_directories(osloader PRIVATE ${CMAKE_SOURCE_DIR}/kernel/include)
 target_compile_options(osloader PRIVATE ${ONOOS_FREESTANDING_FLAGS} -fshort-wchar)

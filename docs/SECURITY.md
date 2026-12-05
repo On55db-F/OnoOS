@@ -79,6 +79,11 @@ Not implemented yet: merging inherited ACEs into an explicit DACL (auto-inherita
 
 ntdll also exports the `Rtl*` routines of `rtlsec.h` and `RtlAdjustPrivilege`. `OBJECT_ATTRIBUTES.SecurityDescriptor` and `SecurityQualityOfService` are now accepted by every service that takes object attributes.
 
+## Code integrity
+
+Kernel-mode images (the kernel and every driver) must be signed; see
+[CODE-INTEGRITY.md](CODE-INTEGRITY.md).
+
 ## Not done yet
 
 Thread impersonation (`NtSetInformationThread(ThreadImpersonationToken)`, `NtImpersonateThread`), `NtCreateToken` and logon sessions (no users other than SYSTEM exist yet), restricted tokens and `NtFilterToken`, linked (elevated/limited) tokens, AppContainer, object and callback ACEs, auto-inheritance when a parent's DACL changes, auditing (deliberately absent).

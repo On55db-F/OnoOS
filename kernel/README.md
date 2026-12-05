@@ -30,7 +30,7 @@ See [docs/KERNEL.md](../docs/KERNEL.md) for the design of the kernel core.
 
 ## Built-in drivers
 
-Drivers live in [`drivers/`](../drivers) and are linked into `ONOKRNL.EXE` until the kernel can load driver images. They are started by `IoInitSystem` (`io/ioinit.c`):
+Boot drivers live in [`drivers/`](../drivers) and are linked into `ONOKRNL.EXE`. Loadable drivers (`.sys`, for example `drivers/sample/onotest`) are loaded by `MmLoadSystemImage` (`mm/sysload.c`) only if they carry a valid signature, see [docs/CODE-INTEGRITY.md](../docs/CODE-INTEGRITY.md). The built-in drivers are started by `IoInitSystem` (`io/ioinit.c`):
 
 | Driver | Device objects | Notes |
 | --- | --- | --- |

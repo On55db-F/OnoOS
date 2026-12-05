@@ -48,6 +48,8 @@ jobs:
           reuse lint
       - name: Licence per directory
         run: tools/check-licences.sh
+      - name: No private keys in the repository
+        run: tools/check-no-secrets.sh
 
   build:
     name: Build ISO and boot test
@@ -108,11 +110,14 @@ jobs:
       - name: Storage and keyboard test (AHCI, IDE, FAT, PS/2)
         run: tools/io-test.sh build/onoos-*-x86_64-vm-test-only.iso 180
 
+      - name: Code integrity test (unsigned, tampered and foreign kernels refused)
+        run: tools/signing-test.sh build 90
+
       - name: Checksums
         if: always()
         run: |
           cd build
-          sha256sum *.iso boot/BOOTX64.EFI kernel/ONOKRNL.EXE > SHA256SUMS 2>/dev/null || true
+          sha256sum *.iso boot/BOOTX64.EFI kernel/ONOKRNL.EXE drivers/sample/onotest/ONOTEST.SYS > SHA256SUMS 2>/dev/null || true
           cat SHA256SUMS || true
 
       - name: Upload ISO (VM / test only)

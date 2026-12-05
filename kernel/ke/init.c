@@ -12,6 +12,7 @@
 #include <onoos/version.h>
 #include <onoos/io.h>
 #include <onoos/ps.h>
+#include <onoos/ci.h>
 
 
 static void PrintBanner(void)
@@ -244,6 +245,12 @@ static void KiPhase1Initialize(LOADER_BLOCK *Lb)
 
     // ACPI, PCI, storage, file systems, keyboard.
     IoInitSystem(Lb);
+
+    // Loadable drivers: only correctly signed images (docs/CODE-INTEGRITY.md).
+    KdPrint("\n");
+    CiInitialize();
+    IoLoadBootDrivers();
+    CiRunSelfTests();
 
     // User mode: system calls, then the first process (onoinit). Like the
     // session manager on Windows, it must succeed for the boot to complete.

@@ -312,4 +312,10 @@ int IoConsoleReadChar(bool Wait);
 // mounts the boot volume. Needs the pool.
 void IoInitSystem(LOADER_BLOCK *Lb);
 
+// Loads a signed driver image and calls its DriverEntry. Unsigned or
+// tampered images fail with STATUS_INVALID_IMAGE_HASH (docs/CODE-INTEGRITY.md).
+NTSTATUS IoLoadDriver(const char *ImagePath, const char *DriverName, DRIVER_OBJECT **Driver);
+// Loads the drivers of \SystemRoot\SYSTEM\DRIVERS listed in io/ioload.c.
+void IoLoadBootDrivers(void);
+
 #endif

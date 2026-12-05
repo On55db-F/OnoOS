@@ -34,6 +34,7 @@ typedef uint64_t EFI_VIRTUAL_ADDRESS;
 #define EFI_BUFFER_TOO_SMALL (EFI_ERROR_BIT | 5)
 #define EFI_OUT_OF_RESOURCES (EFI_ERROR_BIT | 9)
 #define EFI_NOT_FOUND        (EFI_ERROR_BIT | 14)
+#define EFI_SECURITY_VIOLATION (EFI_ERROR_BIT | 26)
 
 typedef struct {
     uint32_t Data1;
