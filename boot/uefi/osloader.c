@@ -237,6 +237,77 @@ typedef struct {
     uint64_t Entry;
 } KERNEL_IMAGE;
 
+// --- Kernel address space layout randomisation -------------------------------
+
+// 64 random bits from every source the firmware and the processor offer:
+// EFI_RNG_PROTOCOL, RDRAND, and the time stamp counter, mixed.
+static uint64_t BootRandom64(void)
+{
+    uint64_t Value = 0;
+    EFI_GUID RngGuid = EFI_RNG_PROTOCOL_GUID;
+    EFI_RNG_PROTOCOL *Rng = NULL;
+    if (!EFI_ERROR(gBS->LocateProtocol(&RngGuid, NULL, (void **)&Rng)) && Rng) {
+        uint64_t Firmware = 0;
+        if (!EFI_ERROR(Rng->GetRNG(Rng, NULL, sizeof(Firmware), (uint8_t *)&Firmware)))
+            Value ^= Firmware;
+    }
+    uint32_t A, B, C, D;
+    __asm__ volatile("cpuid" : "=a"(A), "=b"(B), "=c"(C), "=d"(D) : "a"(1), "c"(0));
+    if (C & (1u << 30)) {
+        for (int Try = 0; Try < 10; Try++) {
+            uint64_t Hw;
+            unsigned char Ok;
+            __asm__ volatile("rdrand %0; setc %1" : "=r"(Hw), "=qm"(Ok) : : "cc");
+            if (Ok) {
+                Value ^= Hw;
+                break;
+            }
+        }
+    }
+    Value ^= __builtin_ia32_rdtsc() * 0x9E3779B97F4A7C15ULL;
+    Value = (Value ^ (Value >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    Value = (Value ^ (Value >> 27)) * 0x94D049BB133111EBULL;
+    return Value ^ (Value >> 31);
+}
+
+// The kernel's PML4 slot (512 GiB from ONOOS_KERNEL_BASE): the image goes at
+// a random 2 MiB boundary inside it, 18 bits of entropy.
+#define KASLR_REGION_SIZE (512ULL << 30)
+#define KASLR_ALIGNMENT   (2ULL << 20)
+
+// Applies the base relocations of the image (laid out in memory) for a
+// move of Delta bytes. Only DIR64 fixups exist in an x86-64 image.
+static EFI_STATUS RelocateImage(uint8_t *Image, uint64_t Size, const PE_NT_HEADERS64 *Nt, uint64_t Delta)
+{
+    if (Nt->OptionalHeader.NumberOfRvaAndSizes <= PE_DIR_BASERELOC)
+        return EFI_UNSUPPORTED;
+    const PE_DATA_DIRECTORY *Dir = &Nt->OptionalHeader.DataDirectory[PE_DIR_BASERELOC];
+    if (!Dir->VirtualAddress || !Dir->Size || (uint64_t)Dir->VirtualAddress + Dir->Size > Size)
+        return EFI_UNSUPPORTED;
+    const uint8_t *Block = Image + Dir->VirtualAddress, *End = Block + Dir->Size;
+    while (Block + sizeof(PE_BASE_RELOCATION_BLOCK) <= End) {
+        const PE_BASE_RELOCATION_BLOCK *Header = (const PE_BASE_RELOCATION_BLOCK *)Block;
+        if (Header->BlockSize < sizeof(*Header) || Header->BlockSize > (uint64_t)(End - Block))
+            return EFI_LOAD_ERROR;
+        const uint16_t *Entry = (const uint16_t *)(Header + 1);
+        uint32_t Count = (Header->BlockSize - sizeof(*Header)) / 2;
+        for (uint32_t i = 0; i < Count; i++) {
+            unsigned Type = Entry[i] >> 12;
+            uint64_t Rva = (uint64_t)Header->PageRva + (Entry[i] & 0xFFF);
+            if (Type == PE_REL_BASED_ABSOLUTE)
+                continue;
+            if (Type != PE_REL_BASED_DIR64 || Rva + 8 > Size)
+                return EFI_LOAD_ERROR;
+            uint64_t Value;
+            memcpy(&Value, Image + Rva, 8);
+            Value += Delta;
+            memcpy(Image + Rva, &Value, 8);
+        }
+        Block += Header->BlockSize;
+    }
+    return EFI_SUCCESS;
+}
+
 static EFI_STATUS LoadKernelImage(const uint8_t *File, UINTN FileSize, KERNEL_IMAGE *Out)
 {
     const PE_DOS_HEADER *Dos = (const PE_DOS_HEADER *)File;
@@ -275,8 +346,20 @@ static EFI_STATUS LoadKernelImage(const uint8_t *File, UINTN FileSize, KERNEL_IM
         // The rest of the section (e.g. .bss) is already zero.
     }
 
-    // The image is mapped at its preferred base, so base relocations are not
-    // applied. They are kept in the image for a future relocatable layout.
+    // KASLR: a random base in the kernel's slot, and the relocations applied
+    // for it. The headers keep the file's ImageBase, so the kernel can
+    // compare its read-only sections with the file (it undoes the fixups).
+    // The kernel must be linked at the start of the slot.
+    if (Base == ONOOS_KERNEL_BASE && Size + KASLR_ALIGNMENT <= KASLR_REGION_SIZE) {
+        uint64_t Slots = (KASLR_REGION_SIZE - ((Size + KASLR_ALIGNMENT - 1) & ~(KASLR_ALIGNMENT - 1))) /
+                         KASLR_ALIGNMENT;
+        uint64_t NewBase = Base + (BootRandom64() % Slots) * KASLR_ALIGNMENT;
+        EFI_STATUS Status = RelocateImage(Image, Size, Nt, NewBase - Base);
+        if (EFI_ERROR(Status))
+            return Status;          // relocations broken: do not start a half-relocated kernel
+        Base = NewBase;
+    }
+
     Out->PhysicalBase = (uint64_t)Image;
     Out->VirtualBase = Base;
     Out->ImageSize = Size;

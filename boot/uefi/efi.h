@@ -330,4 +330,15 @@ typedef struct EFI_RNG_PROTOCOL {
 #define EFI_ACPI_10_TABLE_GUID \
     { 0xEB9D2D30, 0x2D88, 0x11D3, { 0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D } }
 
+// EFI_RNG_PROTOCOL (UEFI specification, "Random Number Generator Protocol").
+#define EFI_RNG_PROTOCOL_GUID \
+    { 0x3152BCA5, 0xEADE, 0x433D, { 0x86, 0x2E, 0xC0, 0x1C, 0xDC, 0x29, 0x1F, 0x44 } }
+
+typedef struct EFI_RNG_PROTOCOL EFI_RNG_PROTOCOL;
+struct EFI_RNG_PROTOCOL {
+    EFI_STATUS (EFIAPI *GetInfo)(EFI_RNG_PROTOCOL *This, UINTN *RNGAlgorithmListSize, EFI_GUID *RNGAlgorithmList);
+    EFI_STATUS (EFIAPI *GetRNG)(EFI_RNG_PROTOCOL *This, EFI_GUID *RNGAlgorithm, UINTN RNGValueLength,
+                                uint8_t *RNGValue);
+};
+
 #endif
