@@ -15,6 +15,7 @@
 #define ONOOS_DRIVERS_ATA_H
 
 #include <onoos/iop.h>
+#include <onoos/ke.h>
 
 #define ATA_CMD_READ_SECTORS      0x20
 #define ATA_CMD_READ_SECTORS_EXT  0x24
@@ -58,6 +59,13 @@ struct ATA_PORT {
 
     uint32_t MaxTransferBytes;
     char Location[32];             // for messages, e.g. "AHCI 00:1f.2 port 0"
+
+    // Serialises commands on the hardware this port shares. Two PCI IDE
+    // devices on one channel share its task-file registers, so the IDE driver
+    // sets one mutex per channel; when NULL, AtaRegisterDevice creates one per
+    // port (AHCI ports are independent). Every primitive above is called with
+    // it held, so a request and its REQUEST SENSE stay together under SMP.
+    KMUTEX *Lock;
 
     // Filled in by AtaRegisterDevice.
     bool Atapi;

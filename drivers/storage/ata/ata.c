@@ -73,7 +73,34 @@ static NTSTATUS AtapiReadCapacity(ATA_PORT *Port)
     return STATUS_SUCCESS;
 }
 
+static void Lock(ATA_PORT *Port)
+{
+    KeWaitForSingleObject(Port->Lock, Executive, KernelMode, false, NULL);
+}
+
+static void Unlock(ATA_PORT *Port)
+{
+    KeReleaseMutex(Port->Lock, false);
+}
+
+static NTSTATUS RegisterLocked(DRIVER_OBJECT *Driver, ATA_PORT *Port, bool Atapi);
+
 NTSTATUS AtaRegisterDevice(DRIVER_OBJECT *Driver, ATA_PORT *Port, bool Atapi)
+{
+    if (!Port->Lock) {
+        Port->Lock = ExAllocatePoolWithTag(sizeof(KMUTEX), IOP_TAG);
+        if (!Port->Lock)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        KeInitializeMutex(Port->Lock, 0);
+    }
+    // The device object is created last, so no request can race with this.
+    Lock(Port);
+    NTSTATUS Status = RegisterLocked(Driver, Port, Atapi);
+    Unlock(Port);
+    return Status;
+}
+
+static NTSTATUS RegisterLocked(DRIVER_OBJECT *Driver, ATA_PORT *Port, bool Atapi)
 {
     uint16_t *Id = ExAllocatePoolWithTag(512, IOP_TAG);
     if (!Id)
@@ -148,7 +175,7 @@ static NTSTATUS Complete(IRP *Irp, NTSTATUS Status, uint64_t Information)
     return Status;
 }
 
-NTSTATUS AtaDispatchRead(DEVICE_OBJECT *Device, IRP *Irp)
+static NTSTATUS ReadLocked(DEVICE_OBJECT *Device, IRP *Irp)
 {
     ATA_PORT *Port = ((ATA_DEVICE_EXTENSION *)Device->DeviceExtension)->Port;
     IO_STACK_LOCATION *Sp = IoGetCurrentIrpStackLocation(Irp);
@@ -194,7 +221,7 @@ NTSTATUS AtaDispatchRead(DEVICE_OBJECT *Device, IRP *Irp)
 }
 
 // Writes whole sectors of an ATA disk. CD/DVD drives are read-only here.
-NTSTATUS AtaDispatchWrite(DEVICE_OBJECT *Device, IRP *Irp)
+static NTSTATUS WriteLocked(DEVICE_OBJECT *Device, IRP *Irp)
 {
     ATA_PORT *Port = ((ATA_DEVICE_EXTENSION *)Device->DeviceExtension)->Port;
     IO_STACK_LOCATION *Sp = IoGetCurrentIrpStackLocation(Irp);
@@ -222,6 +249,26 @@ NTSTATUS AtaDispatchWrite(DEVICE_OBJECT *Device, IRP *Irp)
         Done += N;
     }
     return Complete(Irp, Status, Done * Ss);
+}
+
+// The whole request runs under the port lock: an ATAPI read may re-read the
+// capacity and send REQUEST SENSE, which must follow the failed command.
+NTSTATUS AtaDispatchRead(DEVICE_OBJECT *Device, IRP *Irp)
+{
+    ATA_PORT *Port = ((ATA_DEVICE_EXTENSION *)Device->DeviceExtension)->Port;
+    Lock(Port);
+    NTSTATUS Status = ReadLocked(Device, Irp);
+    Unlock(Port);
+    return Status;
+}
+
+NTSTATUS AtaDispatchWrite(DEVICE_OBJECT *Device, IRP *Irp)
+{
+    ATA_PORT *Port = ((ATA_DEVICE_EXTENSION *)Device->DeviceExtension)->Port;
+    Lock(Port);
+    NTSTATUS Status = WriteLocked(Device, Irp);
+    Unlock(Port);
+    return Status;
 }
 
 NTSTATUS AtaDispatchDeviceControl(DEVICE_OBJECT *Device, IRP *Irp)

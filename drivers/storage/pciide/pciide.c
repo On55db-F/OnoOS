@@ -36,6 +36,7 @@
 typedef struct {
     uint16_t Cmd;
     uint16_t Ctrl;
+    KMUTEX Lock;               // one command at a time on the shared task file
 } IDE_CHANNEL;
 
 typedef struct {
@@ -295,6 +296,7 @@ static void StartChannel(DRIVER_OBJECT *Driver, const PCI_DEVICE *Pci, unsigned 
         return;
     C->Cmd = Cmd;
     C->Ctrl = Ctrl;
+    KeInitializeMutex(&C->Lock, 0);
     WRITE_PORT_UCHAR(Ctrl + REG_CONTROL, CTRL_NIEN);   // polled: no device interrupts
 
     for (uint8_t Slave = 0; Slave < 2; Slave++) {
@@ -304,7 +306,11 @@ static void StartChannel(DRIVER_OBJECT *Driver, const PCI_DEVICE *Pci, unsigned 
         memset(P, 0, sizeof(*P));
         P->Channel = C;
         P->Slave = Slave;
+        P->Ata.Lock = &C->Lock;
+        // The master may already be serving requests while the slave is probed.
+        KeWaitForSingleObject(&C->Lock, Executive, KernelMode, false, NULL);
         int Kind = Probe(P);
+        KeReleaseMutex(&C->Lock, false);
         if (!Kind) {
             ExFreePoolWithTag(P, IOP_TAG);
             continue;

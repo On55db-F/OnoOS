@@ -60,6 +60,10 @@ typedef struct MI_SEGMENT MI_SEGMENT;
 
 typedef struct MMVAD {
     LIST_ENTRY Link;                // MM_ADDRESS_SPACE.VadList, sorted by Start
+    // AVL tree keyed by Start (MM_ADDRESS_SPACE.VadRoot): O(log n) lookups
+    // for page faults and system services; the list keeps ordered walks.
+    struct MMVAD *Left, *Right;
+    int32_t Height;
     uint64_t Start;                 // first byte (64 KiB aligned)
     uint64_t End;                   // one past the last byte (page aligned)
     uint32_t AllocationProtect;
@@ -82,6 +86,7 @@ typedef struct MMVAD {
 struct MM_ADDRESS_SPACE {
     KSPIN_LOCK Lock;
     LIST_ENTRY VadList;
+    MMVAD *VadRoot;                 // same VADs, balanced tree
     LIST_ENTRY Link;                // MiAddressSpaceList
     KPROCESS *Process;
     uint64_t CommittedPages;        // private committed pages
@@ -107,6 +112,10 @@ static inline uint64_t MiVadPages(const MMVAD *V) { return (V->End - V->Start) /
 extern KSPIN_LOCK MiAddressSpaceListLock;
 extern LIST_ENTRY MiAddressSpaceList;
 MMVAD *MiFindVad(MM_ADDRESS_SPACE *As, uint64_t Address);
+// First VAD that ends above Address (the one containing it, or the next one).
+MMVAD *MiFindVadAtOrAbove(MM_ADDRESS_SPACE *As, uint64_t Address);
+// Checks the tree against the sorted list (balance, order, count); self-tests.
+bool MiCheckVadTree(MM_ADDRESS_SPACE *As);
 bool MiRangeIsFree(MM_ADDRESS_SPACE *As, uint64_t Start, uint64_t End);
 uint64_t MiFindFreeRange(MM_ADDRESS_SPACE *As, uint64_t Size, bool TopDown);
 void MiInsertVad(MM_ADDRESS_SPACE *As, MMVAD *Vad);

@@ -122,30 +122,165 @@ static NTSTATUS ViewProtection(const MMVAD *V, uint32_t Protect, uint32_t *Store
 // VAD lookup
 // ---------------------------------------------------------------------------
 
+// The VADs of an address space never overlap, so ordering them by Start
+// also orders them by End. They sit both in a sorted list (ordered walks)
+// and in an AVL tree (lookups). Tree depth is at most about 1.44 log2(n),
+// so the recursive helpers below use a few hundred bytes of stack at most.
+
+static int32_t AvlHeight(const MMVAD *N) { return N ? N->Height : 0; }
+
+static void AvlUpdate(MMVAD *N)
+{
+    int32_t L = AvlHeight(N->Left), R = AvlHeight(N->Right);
+    N->Height = 1 + (L > R ? L : R);
+}
+
+static MMVAD *AvlRotateRight(MMVAD *N)
+{
+    MMVAD *L = N->Left;
+    N->Left = L->Right;
+    L->Right = N;
+    AvlUpdate(N);
+    AvlUpdate(L);
+    return L;
+}
+
+static MMVAD *AvlRotateLeft(MMVAD *N)
+{
+    MMVAD *R = N->Right;
+    N->Right = R->Left;
+    R->Left = N;
+    AvlUpdate(N);
+    AvlUpdate(R);
+    return R;
+}
+
+static MMVAD *AvlBalance(MMVAD *N)
+{
+    AvlUpdate(N);
+    int32_t B = AvlHeight(N->Left) - AvlHeight(N->Right);
+    if (B > 1) {
+        if (AvlHeight(N->Left->Left) < AvlHeight(N->Left->Right))
+            N->Left = AvlRotateLeft(N->Left);
+        return AvlRotateRight(N);
+    }
+    if (B < -1) {
+        if (AvlHeight(N->Right->Right) < AvlHeight(N->Right->Left))
+            N->Right = AvlRotateRight(N->Right);
+        return AvlRotateLeft(N);
+    }
+    return N;
+}
+
+static MMVAD *AvlInsert(MMVAD *Root, MMVAD *New)
+{
+    if (!Root) {
+        New->Left = New->Right = NULL;
+        New->Height = 1;
+        return New;
+    }
+    if (New->Start < Root->Start)
+        Root->Left = AvlInsert(Root->Left, New);
+    else
+        Root->Right = AvlInsert(Root->Right, New);
+    return AvlBalance(Root);
+}
+
+// Unlinks the smallest node of Root into *Min.
+static MMVAD *AvlRemoveMin(MMVAD *Root, MMVAD **Min)
+{
+    if (!Root->Left) {
+        *Min = Root;
+        return Root->Right;
+    }
+    Root->Left = AvlRemoveMin(Root->Left, Min);
+    return AvlBalance(Root);
+}
+
+static MMVAD *AvlRemove(MMVAD *Root, MMVAD *V)
+{
+    if (!Root)
+        KeBugCheck(KE_STOP_MEMORY_MANAGEMENT, 0x5AD, (uint64_t)V, V->Start, 0);
+    if (V->Start < Root->Start) {
+        Root->Left = AvlRemove(Root->Left, V);
+    } else if (V->Start > Root->Start) {
+        Root->Right = AvlRemove(Root->Right, V);
+    } else {
+        MMVAD *L = Root->Left, *R = Root->Right;
+        Root->Left = Root->Right = NULL;
+        if (!R)
+            return L;
+        MMVAD *Min;
+        R = AvlRemoveMin(R, &Min);
+        Min->Left = L;
+        Min->Right = R;
+        return AvlBalance(Min);
+    }
+    return AvlBalance(Root);
+}
+
 MMVAD *MiFindVad(MM_ADDRESS_SPACE *As, uint64_t Address)
 {
-    for (LIST_ENTRY *E = As->VadList.Flink; E != &As->VadList; E = E->Flink) {
-        MMVAD *V = CONTAINING_RECORD(E, MMVAD, Link);
-        if (Address < V->Start)
-            return NULL;
-        if (Address < V->End)
-            return V;
+    MMVAD *N = As->VadRoot;
+    while (N) {
+        if (Address < N->Start)
+            N = N->Left;
+        else if (Address < N->End)
+            return N;
+        else
+            N = N->Right;
     }
     return NULL;
+}
+
+MMVAD *MiFindVadAtOrAbove(MM_ADDRESS_SPACE *As, uint64_t Address)
+{
+    MMVAD *N = As->VadRoot, *Best = NULL;
+    while (N) {
+        if (N->End > Address) {
+            Best = N;
+            N = N->Left;
+        } else {
+            N = N->Right;
+        }
+    }
+    return Best;
+}
+
+static int32_t CheckSubtree(const MMVAD *N, uint64_t Low, uint64_t High, uint64_t *Count)
+{
+    if (!N)
+        return 0;
+    if (N->Start < Low || N->End > High || N->End <= N->Start)
+        return -1;
+    int32_t L = CheckSubtree(N->Left, Low, N->Start, Count);
+    int32_t R = CheckSubtree(N->Right, N->End, High, Count);
+    if (L < 0 || R < 0 || L - R > 1 || R - L > 1 || N->Height != 1 + (L > R ? L : R))
+        return -1;
+    (*Count)++;
+    return N->Height;
+}
+
+bool MiCheckVadTree(MM_ADDRESS_SPACE *As)
+{
+    uint64_t InTree = 0, InList = 0;
+    if (CheckSubtree(As->VadRoot, 0, ~0ULL, &InTree) < 0)
+        return false;
+    for (LIST_ENTRY *E = As->VadList.Flink; E != &As->VadList; E = E->Flink) {
+        MMVAD *V = CONTAINING_RECORD(E, MMVAD, Link);
+        if (MiFindVad(As, V->Start) != V || MiFindVad(As, V->End - 1) != V)
+            return false;
+        InList++;
+    }
+    return InTree == InList;
 }
 
 bool MiRangeIsFree(MM_ADDRESS_SPACE *As, uint64_t Start, uint64_t End)
 {
     if (Start < MM_LOWEST_USER_ADDRESS || End > MM_HIGHEST_USER_ADDRESS + 1 || End <= Start)
         return false;
-    for (LIST_ENTRY *E = As->VadList.Flink; E != &As->VadList; E = E->Flink) {
-        MMVAD *V = CONTAINING_RECORD(E, MMVAD, Link);
-        if (V->Start >= End)
-            return true;
-        if (V->End > Start)
-            return false;
-    }
-    return true;
+    MMVAD *V = MiFindVadAtOrAbove(As, Start);
+    return !V || V->Start >= End;
 }
 
 // Finds a free, 64 KiB aligned range of Size bytes in [Lowest, Highest).
@@ -167,7 +302,8 @@ static uint64_t FindFreeRangeIn(MM_ADDRESS_SPACE *As, uint64_t Size, bool TopDow
         }
     }
     uint64_t Candidate = Lowest;
-    for (LIST_ENTRY *E = As->VadList.Flink; E != &As->VadList; E = E->Flink) {
+    MMVAD *First = MiFindVadAtOrAbove(As, Lowest);
+    for (LIST_ENTRY *E = First ? &First->Link : &As->VadList; E != &As->VadList; E = E->Flink) {
         MMVAD *V = CONTAINING_RECORD(E, MMVAD, Link);
         if (V->End <= Candidate)
             continue;                       // below the window
@@ -202,10 +338,11 @@ uint64_t MiFindFreeRange(MM_ADDRESS_SPACE *As, uint64_t Size, bool TopDown)
 
 void MiInsertVad(MM_ADDRESS_SPACE *As, MMVAD *New)
 {
-    LIST_ENTRY *E = As->VadList.Flink;
-    while (E != &As->VadList && CONTAINING_RECORD(E, MMVAD, Link)->Start < New->Start)
-        E = E->Flink;
-    InsertBeforeList(E, &New->Link);
+    // The list position is the successor in the tree: the first VAD that
+    // ends above New->Start (VADs never overlap).
+    MMVAD *Next = MiFindVadAtOrAbove(As, New->Start);
+    InsertBeforeList(Next ? &Next->Link : &As->VadList, &New->Link);
+    As->VadRoot = AvlInsert(As->VadRoot, New);
     As->VirtualSize += New->End - New->Start;
     if (As->VirtualSize > As->PeakVirtualSize)
         As->PeakVirtualSize = As->VirtualSize;
@@ -213,6 +350,7 @@ void MiInsertVad(MM_ADDRESS_SPACE *As, MMVAD *New)
 
 void MiRemoveVad(MM_ADDRESS_SPACE *As, MMVAD *V)
 {
+    As->VadRoot = AvlRemove(As->VadRoot, V);
     RemoveEntryList(&V->Link);
     As->VirtualSize -= V->End - V->Start;
 }
@@ -640,14 +778,8 @@ NTSTATUS MmQueryVirtualMemory(KPROCESS *Process, const void *Address, MEMORY_BAS
     MMVAD *V = MiFindVad(As, A);
     if (!V) {
         // Free region up to the next VAD.
-        uint64_t Next = MM_HIGHEST_USER_ADDRESS + 1;
-        for (LIST_ENTRY *E = As->VadList.Flink; E != &As->VadList; E = E->Flink) {
-            MMVAD *W = CONTAINING_RECORD(E, MMVAD, Link);
-            if (W->Start > A) {
-                Next = W->Start;
-                break;
-            }
-        }
+        MMVAD *W = MiFindVadAtOrAbove(As, A);
+        uint64_t Next = W ? W->Start : MM_HIGHEST_USER_ADDRESS + 1;
         Info->BaseAddress = (void *)A;
         Info->RegionSize = Next - A;
         Info->State = MEM_FREE;

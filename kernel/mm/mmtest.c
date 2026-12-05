@@ -535,6 +535,42 @@ static void TestZeroPages(KPROCESS *A)
     MmFreeVirtualMemory(A, &Base, &Zero0, MEM_RELEASE);
 }
 
+// The VAD tree stays balanced and in step with the sorted list through many
+// reservations at chosen and free addresses, partial and whole releases.
+static void TestVadTree(KPROCESS *P)
+{
+    void *Bases[96];
+    bool Ok = true;
+    for (unsigned i = 0; i < 96; i++) {
+        Bases[i] = NULL;
+        size_t Size = (size_t)(1 + i % 5) * MM_ALLOCATION_GRANULARITY;
+        if (!NT_SUCCESS(MmAllocateVirtualMemory(P, &Bases[i], &Size, MEM_RESERVE, PAGE_READWRITE)))
+            Ok = false;
+    }
+    Ok = Ok && MiCheckVadTree(P->AddressSpace);
+    for (unsigned i = 0; i < 96; i += 3) {     // holes everywhere
+        size_t Zero = 0;
+        if (!NT_SUCCESS(MmFreeVirtualMemory(P, &Bases[i], &Zero, MEM_RELEASE)))
+            Ok = false;
+        Bases[i] = NULL;
+    }
+    Ok = Ok && MiCheckVadTree(P->AddressSpace);
+    for (unsigned i = 0; i < 96; i += 3) {     // refill some of them
+        size_t Size = MM_ALLOCATION_GRANULARITY;
+        if (!NT_SUCCESS(MmAllocateVirtualMemory(P, &Bases[i], &Size, MEM_RESERVE, PAGE_READWRITE)))
+            Ok = false;
+    }
+    MEMORY_BASIC_INFORMATION Mbi = Query(P, (uint64_t)Bases[1]);
+    Ok = Ok && Mbi.State == MEM_RESERVE && MiCheckVadTree(P->AddressSpace);
+    for (unsigned i = 0; i < 96; i++) {
+        size_t Zero = 0;
+        if (Bases[i] && !NT_SUCCESS(MmFreeVirtualMemory(P, &Bases[i], &Zero, MEM_RELEASE)))
+            Ok = false;
+    }
+    Ok = Ok && MiCheckVadTree(P->AddressSpace);
+    Check(Ok, "vad: AVL tree balanced and consistent through 160 reserve/release operations");
+}
+
 void MmRunSectionSelfTests(void)
 {
     MmTrimSectionCache();
@@ -548,6 +584,7 @@ void MmRunSectionSelfTests(void)
     Check(A && B, "section: two test address spaces");
     if (!A || !B)
         return;
+    TestVadTree(B);
     TestSharedMemory(A, B);
     TestImageSections(A, B);
     TestRelocation(B);
