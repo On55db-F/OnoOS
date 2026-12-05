@@ -167,20 +167,49 @@ static void InsertFree(POOL_HEADER *Block)
     }
 }
 
+// Records a new segment. Physically adjacent segments are merged into one
+// range, because InsertFree merges free blocks across them.
+static bool AddSegment(uint64_t Start, uint64_t End)
+{
+    for (uint32_t i = 0; i < SegmentCount; i++) {
+        if (Segments[i].End == Start || Segments[i].Start == End) {
+            if (Segments[i].End == Start)
+                Segments[i].End = End;
+            else
+                Segments[i].Start = Start;
+            // The grown range may now touch another one: fold it in.
+            for (uint32_t j = 0; j < SegmentCount; j++) {
+                if (j != i && (Segments[j].End == Segments[i].Start || Segments[j].Start == Segments[i].End)) {
+                    if (Segments[j].End == Segments[i].Start)
+                        Segments[i].Start = Segments[j].Start;
+                    else
+                        Segments[i].End = Segments[j].End;
+                    Segments[j] = Segments[--SegmentCount];
+                    break;
+                }
+            }
+            return true;
+        }
+    }
+    if (SegmentCount == POOL_MAX_SEGMENTS)
+        return false;
+    Segments[SegmentCount].Start = Start;
+    Segments[SegmentCount].End = End;
+    SegmentCount++;
+    return true;
+}
+
 static bool Grow(uint64_t MinBytes)
 {
     uint64_t Bytes = ALIGN_UP(MinBytes > POOL_SEGMENT_SIZE ? MinBytes : POOL_SEGMENT_SIZE, PAGE_SIZE);
     uint64_t Pa = MmAllocatePhysicalPages(Bytes / PAGE_SIZE);
     if (!Pa)
         return false;
-    if (SegmentCount == POOL_MAX_SEGMENTS) {
+    POOL_HEADER *Block = MmPhysToVirt(Pa);
+    if (!AddSegment((uint64_t)Block, (uint64_t)Block + Bytes)) {
         MmFreePhysicalPages(Pa, Bytes / PAGE_SIZE);
         return false;
     }
-    POOL_HEADER *Block = MmPhysToVirt(Pa);
-    Segments[SegmentCount].Start = (uint64_t)Block;
-    Segments[SegmentCount].End = (uint64_t)Block + Bytes;
-    SegmentCount++;
     Block->Size = Bytes;
     BytesReserved += Bytes;
     InsertFree(Block);
