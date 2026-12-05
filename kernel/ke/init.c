@@ -83,7 +83,7 @@ void KiSelfTestCheck(bool Ok, const char *What)
     VidSetColor(VID_COLOR_TEXT, VID_COLOR_BG);
     KdPrint("%s\n", What);
     if (!Ok)
-        KeBugCheck(KE_STOP_SELF_TEST_FAILED, 0, 0, 0, 0);
+        KeBugCheck(KE_STOP_SELF_TEST_FAILED, (uint64_t)What, 0, 0, 0);   // shown on the STOP screen
 }
 #define Check KiSelfTestCheck
 
