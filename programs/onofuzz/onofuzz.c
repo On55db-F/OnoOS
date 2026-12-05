@@ -554,7 +554,10 @@ static void CheckAfter(SERVICE *S, const uint64_t A[16], NTSTATUS Status)
         return;
     const uint64_t *Now = (const uint64_t *)Scratch, *Was = (const uint64_t *)Before;
     for (uint32_t i = 0; i < SCRATCH_SIZE / 8; i++) {
-        if (Now[i] != Was[i] && IsKernelValue(Now[i])) {
+        // A 4-byte output (a length, a status) written into the low half
+        // of a planted kernel address leaves its high half unchanged: only
+        // a word whose high half was written can be a leaked pointer.
+        if (Now[i] != Was[i] && (Now[i] ^ Was[i]) >> 32 && IsKernelValue(Now[i])) {
             BUG("%s wrote kernel address %p to user memory (offset 0x%x, status 0x%08X)\n", S->Name,
                 (void *)Now[i], i * 8, (unsigned)Status);
             break;
@@ -745,6 +748,13 @@ NTSTATUS NtProcessStartup(ONOOS_PEB *Peb)
         if (NT_SUCCESS(Status))
             Svc->Successes++;
         CheckAfter(Svc, A, Status);
+        if (NT_SUCCESS(Status) && Is(Svc, "NtCreateLogonSession")) {
+            // End the session at once: sessions without tokens would
+            // otherwise pile up (up to the kernel's cap) and read as a leak.
+            LUID Session;
+            memcpy(&Session, (const void *)A[0], sizeof(Session));
+            NtDeleteLogonSession(&Session);
+        }
         if ((It + 1) % 10000 == 0)
             Print("onofuzz: %u calls, %u findings\n", It + 1, Bugs);
     }
