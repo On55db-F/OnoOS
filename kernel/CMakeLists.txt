@@ -78,6 +78,11 @@ add_executable(onokrnl
     vid/font.c
 )
 onoos_add_crypto(onokrnl)
+# The vendored post-quantum and Argon2 code keeps some large temporaries on
+# the stack (up to ~5 KiB, unchanged upstream sources). It runs on ordinary
+# 32 KiB kernel stacks, so it gets a higher frame limit than the 2 KiB of
+# the rest of the kernel (ONOOS_KERNEL_MITIGATION_FLAGS).
+set_source_files_properties(${ONOOS_CRYPTO_SOURCES} PROPERTIES COMPILE_OPTIONS "-Wframe-larger-than=8192")
 set_target_properties(onokrnl PROPERTIES OUTPUT_NAME "ONOKRNL" SUFFIX ".EXE")
 
 # Test build only: the local APIC's DISPATCH_LEVEL and APC_LEVEL self-IPIs
