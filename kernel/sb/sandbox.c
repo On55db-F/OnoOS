@@ -36,6 +36,11 @@ static const WCHAR SbAppContainerRoot[] = u"\\Sessions\\0\\AppContainerNamedObje
 
 // --- Names and SIDs ---------------------------------------------------------------
 
+static char Upper(char C)
+{
+    return (C >= 'a' && C <= 'z') ? (char)(C - 'a' + 'A') : C;
+}
+
 static char Lower(char C)
 {
     return (C >= 'A' && C <= 'Z') ? (char)(C - 'A' + 'a') : C;
@@ -296,6 +301,70 @@ Fail:
 
 // --- The app's token ---------------------------------------------------------------
 
+// Capability SIDs for the permissions that have one: the well-known
+// S-1-15-3-N (Microsoft Learn, "Well-known SIDs"), else S-1-15-3-1024-...
+// from SHA-256 of the capability name upper-cased (ASCII) as UTF-16LE,
+// the derivation of ntdll!RtlDeriveCapabilitySidFromName.
+#define SB_CAP_SID_SIZE (8 + 4 * 10)
+#define SB_MAX_CAPS 10
+
+static void WellKnownCapability(uint8_t *Sid, uint32_t Rid)
+{
+    static const SID_IDENTIFIER_AUTHORITY AppAuthority = { { 0, 0, 0, 0, 0, 15 } };
+    RtlInitializeSid(Sid, &AppAuthority, 2);
+    *RtlSubAuthoritySid(Sid, 0) = SECURITY_CAPABILITY_BASE_RID;
+    *RtlSubAuthoritySid(Sid, 1) = Rid;
+}
+
+static void NamedCapability(uint8_t *Sid, const char *Name)
+{
+    uint8_t Utf16[64];
+    size_t N = 0;
+    for (; Name[N] && N < 32; N++) {
+        Utf16[2 * N] = (uint8_t)Upper(Name[N]);
+        Utf16[2 * N + 1] = 0;
+    }
+    uint8_t Digest[SHA256_DIGEST_SIZE];
+    RtlSha256(Utf16, 2 * N, Digest);
+    static const SID_IDENTIFIER_AUTHORITY AppAuthority = { { 0, 0, 0, 0, 0, 15 } };
+    RtlInitializeSid(Sid, &AppAuthority, 10);
+    *RtlSubAuthoritySid(Sid, 0) = SECURITY_CAPABILITY_BASE_RID;
+    *RtlSubAuthoritySid(Sid, 1) = SECURITY_CAPABILITY_APP_RID;
+    for (unsigned i = 0; i < 8; i++)
+        *RtlSubAuthoritySid(Sid, 2 + i) = (uint32_t)Digest[4 * i] | (uint32_t)Digest[4 * i + 1] << 8 |
+                                          (uint32_t)Digest[4 * i + 2] << 16 | (uint32_t)Digest[4 * i + 3] << 24;
+}
+
+static uint32_t BuildCapabilities(uint32_t Permissions, uint8_t Sids[SB_MAX_CAPS][SB_CAP_SID_SIZE],
+                                  SID_AND_ATTRIBUTES *Caps)
+{
+    static const struct { uint32_t Permission, Rid; const char *Name; } Map[] = {
+        { ONO_SBP_NETWORK_CLIENT, SECURITY_CAPABILITY_INTERNET_CLIENT, NULL },
+        { ONO_SBP_NETWORK_SERVER, SECURITY_CAPABILITY_INTERNET_CLIENT_SERVER, NULL },
+        { ONO_SBP_LOCAL_NETWORK, SECURITY_CAPABILITY_PRIVATE_NETWORK_CLIENT_SERVER, NULL },
+        { ONO_SBP_SHARED_FOLDERS, SECURITY_CAPABILITY_PICTURES_LIBRARY, NULL },
+        { ONO_SBP_SHARED_FOLDERS, SECURITY_CAPABILITY_VIDEOS_LIBRARY, NULL },
+        { ONO_SBP_SHARED_FOLDERS, SECURITY_CAPABILITY_MUSIC_LIBRARY, NULL },
+        { ONO_SBP_SHARED_FOLDERS, SECURITY_CAPABILITY_DOCUMENTS_LIBRARY, NULL },
+        { ONO_SBP_REMOVABLE_STORAGE, SECURITY_CAPABILITY_REMOVABLE_STORAGE, NULL },
+        { ONO_SBP_CAMERA, 0, "webcam" },
+        { ONO_SBP_MICROPHONE, 0, "microphone" },
+    };
+    _Static_assert(ARRAY_SIZE(Map) <= SB_MAX_CAPS, "capability table");
+    uint32_t Count = 0;
+    for (size_t i = 0; i < ARRAY_SIZE(Map); i++) {
+        if (!(Permissions & Map[i].Permission))
+            continue;
+        if (Map[i].Name)
+            NamedCapability(Sids[Count], Map[i].Name);
+        else
+            WellKnownCapability(Sids[Count], Map[i].Rid);
+        Caps[Count] = (SID_AND_ATTRIBUTES){ Sids[Count], SE_GROUP_ENABLED };
+        Count++;
+    }
+    return Count;
+}
+
 #define SB_MAX_GROUPS 64
 
 NTSTATUS SbCreateAppToken(SB_SANDBOX *Sb, TOKEN *Creator, TOKEN **Token)
@@ -334,14 +403,16 @@ NTSTATUS SbCreateAppToken(SB_SANDBOX *Sb, TOKEN *Creator, TOKEN **Token)
     if (Level)
         Groups[Count++] = (SID_AND_ATTRIBUTES){ Level, SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED };
 
-    // Restricting SIDs: what the second access check may use. Strict: only
-    // the app itself. Compat and performance: also the shared, world- or
-    // users-readable parts of the system, never objects that only the
-    // user's own SID (or logon SID) opens, i.e. the user's private data.
+    // The second access check. Strict: an AppContainer (lowbox) token,
+    // made below, whose container pass sees only the app's package SID, its
+    // capabilities and ALL APPLICATION PACKAGES. Compat and performance:
+    // restricting SIDs that add the shared, world- or users-readable parts
+    // of the system, never objects that only the user's own SID (or logon
+    // SID) opens, i.e. the user's private data.
     SID_AND_ATTRIBUTES Restricting[5];
     uint32_t RestrictCount = 0;
-    Restricting[RestrictCount++] = (SID_AND_ATTRIBUTES){ Sb->AppSid, SE_GROUP_ENABLED };
     if (Sb->Profile != OnoSandboxStrict) {
+        Restricting[RestrictCount++] = (SID_AND_ATTRIBUTES){ Sb->AppSid, SE_GROUP_ENABLED };
         Restricting[RestrictCount++] = (SID_AND_ATTRIBUTES){ SeWorldSid, SE_GROUP_ENABLED };
         Restricting[RestrictCount++] = (SID_AND_ATTRIBUTES){ SeAliasUsersSid, SE_GROUP_ENABLED };
         Restricting[RestrictCount++] = (SID_AND_ATTRIBUTES){ SeAuthenticatedUsersSid, SE_GROUP_ENABLED };
@@ -378,9 +449,21 @@ NTSTATUS SbCreateAppToken(SB_SANDBOX *Sb, TOKEN *Creator, TOKEN **Token)
     T.RestrictedSids = Restricting;
     T.TokenFlags = SEP_TOKEN_FILTERED;
     T.OriginatingLogonSession = Copy->AuthenticationId;
-    Status = SepCreateToken(&T, Token);
+    TOKEN *Base;
+    Status = SepCreateToken(&T, &Base);
     KeReleaseMutex(&SbLock, false);
     ObDereferenceObject(Copy);
+    if (!NT_SUCCESS(Status) || Sb->Profile != OnoSandboxStrict) {
+        *Token = NT_SUCCESS(Status) ? Base : NULL;
+        return Status;
+    }
+    // Strict: the same token as an AppContainer of the app, with the
+    // capabilities of its permissions.
+    uint8_t CapSids[SB_MAX_CAPS][SB_CAP_SID_SIZE];
+    SID_AND_ATTRIBUTES Caps[SB_MAX_CAPS];
+    uint32_t CapCount = BuildCapabilities(Sb->Permissions, CapSids, Caps);
+    Status = SeCreateLowBoxToken(Base, Sb->AppSid, CapCount, Caps, Token);
+    ObDereferenceObject(Base);
     return Status;
 }
 
@@ -412,11 +495,6 @@ static bool HasPrefix(const char *S, const char *Prefix)
         if (*S++ != *Prefix++)
             return false;
     return true;
-}
-
-static char Upper(char C)
-{
-    return (C >= 'a' && C <= 'z') ? (char)(C - 'a' + 'A') : C;
 }
 
 NTSTATUS SbCheckFilePath(const char *Path)

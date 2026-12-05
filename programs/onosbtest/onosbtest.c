@@ -98,9 +98,14 @@ static void CheckIdentity(ONO_APP_SANDBOX_INFORMATION *Info)
         uint8_t Raw[1024];
     } Buf;
     ULONG Returned;
-    S = NtQueryInformationToken(Token, TokenRestrictedSids, &Buf, sizeof(Buf), &Returned);
-    Expect(NT_SUCCESS(S) && Buf.Groups.GroupCount == 1 && SameSid(Buf.Groups.Groups[0].Sid, Info->AppSid),
-           "token: restricted to the app SID alone", S);
+    ULONG IsAppContainer = 0;
+    S = NtQueryInformationToken(Token, TokenIsAppContainer, &IsAppContainer, sizeof(IsAppContainer), &Returned);
+    Expect(NT_SUCCESS(S) && IsAppContainer == 1, "token: an AppContainer token", S);
+    S = NtQueryInformationToken(Token, TokenAppContainerSid, &Buf, sizeof(Buf), &Returned);
+    Expect(NT_SUCCESS(S) && SameSid(((TOKEN_APPCONTAINER_INFORMATION *)&Buf)->TokenAppContainer, Info->AppSid),
+           "token: its package SID is the app SID", S);
+    S = NtQueryInformationToken(Token, TokenCapabilities, &Buf, sizeof(Buf), &Returned);
+    Expect(NT_SUCCESS(S) && Buf.Groups.GroupCount == 0, "token: no capability (no permission granted)", S);
     S = NtQueryInformationToken(Token, TokenIntegrityLevel, &Buf, sizeof(Buf), &Returned);
     const SID *Level = Buf.Label.Label.Sid;
     Expect(NT_SUCCESS(S) && Level->SubAuthority[0] == SECURITY_MANDATORY_LOW_RID, "token: low integrity", S);

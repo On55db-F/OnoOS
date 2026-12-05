@@ -113,10 +113,14 @@ void SbRunSelfTests(void)
           SeTokenIntegrityLevel(Tb) == SECURITY_MANDATORY_MEDIUM_RID &&
           SeTokenIntegrityLevel(Tp) == SECURITY_MANDATORY_MEDIUM_RID,
           "sb: strict apps run at low integrity, compat and performance at medium");
-    Check(SeTokenIsRestricted(Ta) && Ta->RestrictedSidCount == 1 && RtlEqualSid(Ta->RestrictedSids[0].Sid, A->AppSid) &&
-          SeTokenIsRestricted(Tb) && Ta->PrivilegeCount == 1 && Tb->PrivilegeCount == 1 && !SeTokenIsAdmin(Ta) &&
-          !SeTokenIsAdmin(Tb),
-          "sb: app tokens are restricted, hold one privilege and no Administrators");
+    uint8_t Package[SECURITY_MAX_SID_SIZE];
+    Check(SeTokenIsAppContainer(Ta) && SeQueryAppContainerSid(Ta, Package) && RtlEqualSid(Package, A->AppSid) &&
+          Ta->CapabilityCount == 1 && *RtlSubAuthoritySid(Ta->Capabilities[0].Sid, 1) ==
+                                          SECURITY_CAPABILITY_INTERNET_CLIENT &&
+          !SeTokenIsAppContainer(Tb) && SeTokenIsRestricted(Tb) && Tb->RestrictedSidCount == 5 &&
+          Ta->PrivilegeCount == 1 && Tb->PrivilegeCount == 1 && !SeTokenIsAdmin(Ta) && !SeTokenIsAdmin(Tb),
+          "sb: strict = AppContainer token with its capabilities (network: internetClient), compat = restricted; "
+          "one privilege, no Administrators");
     Check(!SePrivilegeEnabled(Ta, SeLuid(SE_DEBUG_PRIVILEGE), UserMode) &&
           !SePrivilegeEnabled(Ta, SeLuid(SE_TCB_PRIVILEGE), UserMode) &&
           SePrivilegeEnabled(Ta, SeLuid(SE_CHANGE_NOTIFY_PRIVILEGE), UserMode),

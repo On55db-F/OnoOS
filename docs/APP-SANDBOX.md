@@ -34,7 +34,7 @@ A profile is chosen at install time from the app's manifest; the user can make i
 | --- | --- | --- | --- | --- |
 | For | Modern third-party apps (default) | Legacy Win32 programs that expect a broad view of the system | Big games, pro suites (3D, video, CAD, DAW) | System components only |
 | Integrity level | Low | Medium (never above the creator) | Medium | Creator's |
-| Restricting SIDs (second access check) | App SID only | App SID, Everyone, Users, Authenticated Users, Interactive | Same as compat | — |
+| Second access check | AppContainer (lowbox) token: package SID + capabilities | App SID, Everyone, Users, Authenticated Users, Interactive | Same as compat | — |
 | Objects only the user's own SID opens (the user's private data) | No | No | No | Yes |
 | World/Users-readable system objects | No | Read only | Read only | Yes |
 | Named objects | Own directory | Own directory | Own directory | Global |
@@ -56,7 +56,7 @@ A profile is chosen at install time from the app's manifest; the user can make i
 - **App key**: eight hex digits from the first sub-authority, the name of the data folder (FAT 8.3-safe). The installer refuses a second app whose key collides.
 - **App number**: unique per boot, never reused while the system runs.
 - **Token** (`SbCreateAppToken`): built from the creator's token (normally the user's limited logon token): same user and logon session; **Administrators and every owner group deny-only**; the **app SID** as an enabled, mandatory group and the only owner; integrity from the profile; **one privilege**, `SeChangeNotifyPrivilege`; **default DACL "app SID and SYSTEM: full control"** so that the app's unnamed objects, process, threads and token are its own; restricting SIDs from the profile (two access checks, both must grant, see [SECURITY.md](SECURITY.md)). The token is marked filtered, so the trusted-caller rules for linked tokens never apply to it.
-- **AppContainer tokens.** The security thread is adding real AppContainer ("lowbox") tokens to `kernel/se`: package SID and capability SIDs (`S-1-15-3-*`) in the token, the documented second access-check pass, `ALL APPLICATION PACKAGES`. When they land, the **strict** profile switches to a lowbox token carrying the app's permissions as capability SIDs, so that object ACLs can grant a capability (e.g. "webcam") directly. Compat and performance keep the restricted-token form above, which is what lets them read shared system objects.
+- **AppContainer tokens (strict).** A strict app's token is then made an AppContainer ("lowbox") token of the app (`SeCreateLowBoxToken`, see [SECURITY.md](SECURITY.md), "AppContainers and capabilities"): the container pass of the access check sees only the package SID, its capabilities and `ALL APPLICATION PACKAGES`. The app's permissions become **capability SIDs**, so that object ACLs can grant a capability directly: network → `internetClient` (S-1-15-3-1), `internetClientServer` (-2), `privateNetworkClientServer` (-3); shared folders → the pictures, videos, music and documents library capabilities (-4 to -7); removable storage (-10); camera and microphone → the capabilities derived from the names `webcam` and `microphone` (S-1-15-3-1024-..., same derivation as ntdll). Compat and performance keep the restricted-token form (restricting SIDs), which is what lets them read shared system objects.
 
 ## Object namespace
 
@@ -149,7 +149,7 @@ OnoOS aims to load Windows x64 drivers (WDM/KMDF). On NT a kernel driver runs in
 | Piece | State |
 | --- | --- |
 | App SID derivation, app key, app number | Done (`kernel/sb/sandbox.c`) |
-| Strict / compat / performance profiles, per-app restricted token | Done |
+| Strict profile on AppContainer (lowbox) tokens with capability SIDs; compat / performance on per-app restricted tokens | Done |
 | Private named-object directory and `\BaseNamedObjects` redirection | Done (`kernel/ob/obinit.c`) |
 | File policy (own folder, system read-only, no `..`/streams/raw devices) | Done (`kernel/io/filesvc.c`) |
 | System-call filter (strict allowlist, deny-always list) | Done (`kernel/ke/syscall.c`) |
@@ -157,7 +157,6 @@ OnoOS aims to load Windows x64 drivers (WDM/KMDF). On NT a kernel driver runs in
 | `NtQueryInformationProcess(ProcessOnoAppSandboxInformation)` | Done |
 | Permission bits and `SbCheckPermission` | Done; enforced as each subsystem arrives |
 | Boot tests: ~25 kernel checks, ONOSBTST.EXE as a strict app from user mode | Done |
-| Strict profile on AppContainer (lowbox) tokens with capability SIDs | After the security thread's AppContainer work |
 | Data folder creation, file broker and picker, permission prompts | With file creation in the FAT driver and the Win32 layer |
 | Launcher service, manifests, installer | With `NtCreateUserProcess` |
 | Win32/GUI/IPC isolation, user-mode driver host, IOMMU domains | Design above |
