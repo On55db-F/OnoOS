@@ -30,6 +30,12 @@
 #define PE_DLLCHAR_FORCE_INTEGRITY    0x0080u
 #define PE_DLLCHAR_NX_COMPAT          0x0100u
 
+// Debug directory entries (28 bytes each). Type EX_DLLCHARACTERISTICS holds
+// a 32-bit flag word, the "extended DLL characteristics" (PE/COFF spec).
+#define PE_DEBUG_DIRECTORY_SIZE                28
+#define PE_DEBUG_TYPE_EX_DLLCHARACTERISTICS    20
+#define PE_DLLCHAR_EX_CET_COMPAT               0x0001u   // /CETCOMPAT: works with shadow stacks
+
 // OptionalHeader.Subsystem
 #define PE_SUBSYSTEM_NATIVE           1
 #define PE_SUBSYSTEM_WINDOWS_GUI      2
@@ -43,6 +49,7 @@
 #define PE_DIR_EXPORT    0
 #define PE_DIR_IMPORT    1
 #define PE_DIR_BASERELOC 5
+#define PE_DIR_DEBUG     6
 #define PE_DIR_LOAD_CONFIG 10
 #define PE_DIR_IAT       12
 

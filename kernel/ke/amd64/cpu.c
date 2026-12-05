@@ -227,6 +227,9 @@ void KiInitializeProcessorTables(KPCR *Pcr)
     KiInitializePcr(Pcr, Pcr->Number);
 }
 
+uint64_t KiCetInitializeProcessor(bool Boot);
+void KiCetPrintStatus(void);
+
 static void EnableFeatures(bool Boot)
 {
     // x87/SSE for user mode (x64 code always uses SSE). The kernel itself is
@@ -241,6 +244,7 @@ static void EnableFeatures(bool Boot)
         // Same features as the boot processor (processors of one system
         // are assumed to be identical; the MmCopy* routines rely on it).
         KeWriteCr4(Cr4 | KiCr4Features);
+        KiCetInitializeProcessor(false);
         return;
     }
     uint32_t R[4];
@@ -263,9 +267,11 @@ static void EnableFeatures(bool Boot)
         }
     }
     KeWriteCr4(Cr4 | KiCr4Features);
+    // CET (ke/amd64/cet.c): CR0.WP is set, as CR4.CET requires.
+    KiCetInitializeProcessor(true);
     // From now on these bits cannot be cleared through KeWriteCr0/Cr4.
     KiCr0Pinned = CR0_WP;
-    KiCr4Pinned = KiCr4Features & (CR4_SMEP | CR4_SMAP | CR4_UMIP);
+    KiCr4Pinned = KiCr4Features & (CR4_SMEP | CR4_SMAP | CR4_UMIP | CR4_CET);
 }
 
 // Processor state of an application processor (CR0, CR4, EFER, PAT),
@@ -300,6 +306,7 @@ void KeInitializeProcessor(void)
     uint64_t Cr4 = KeReadCr4();
     KdPrint("ke: SSE for user mode on; SMEP %s, SMAP %s, UMIP %s\n", (Cr4 & CR4_SMEP) ? "on" : "off (no CPU support)",
             (Cr4 & CR4_SMAP) ? "on" : "off (no CPU support)", (Cr4 & CR4_UMIP) ? "on" : "off (no CPU support)");
+    KiCetPrintStatus();
 }
 
 // --- UMIP emulation -------------------------------------------------------------

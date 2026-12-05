@@ -59,15 +59,24 @@ set(ONOOS_FREESTANDING_FLAGS
 #   - control-flow guard (-cfguard, linked with /guard:cf): every indirect
 #     call goes through KiGuardDispatch, which accepts only the valid call
 #     targets of the kernel and of the loaded drivers (ke/guard.c).
+#   - CET indirect branch tracking (ke/amd64/cet.c): ENDBR64 at the start of
+#     every function whose address can be taken (a 4-byte NOP on processors
+#     without CET), and no switch jump tables (they would need NOTRACK
+#     jumps, which would let any NOTRACK gadget bypass the check).
 # Not KCFI (-fsanitize=kcfi): its checks need a type hash in front of every
 # called function, which drivers built elsewhere (Windows drivers) never
 # have, and the kernel calls driver code through many callbacks.
+# CET indirect branch tracking landing pads, for the kernel and the drivers
+# (tools/check-endbr.py checks the result).
+set(ONOOS_IBT_FLAGS -fcf-protection=branch -fno-jump-tables)
+
 set(ONOOS_KERNEL_MITIGATION_FLAGS
     -fstack-protector-strong
     -ftrivial-auto-var-init=zero
     -Wframe-larger-than=2048
     -Werror=frame-larger-than
     "SHELL:-Xclang -cfguard"
+    ${ONOOS_IBT_FLAGS}
 )
 
 # Flags for user-mode images (ntdll, system DLLs, system programs). Unlike the

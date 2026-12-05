@@ -386,12 +386,14 @@ From [docs/CRYPTOGRAPHY.md](docs/CRYPTOGRAPHY.md), [docs/SECURE-BOOT.md](docs/SE
 
 ### 19.6 CET shadow stacks, and testing them in CI
 
-CET shadow stacks protect return addresses (control-flow guard covers only forward edges). The QEMU emulator (TCG) that CI uses does not implement CET, so the code cannot be tested there. Plan:
+CET shadow stacks protect return addresses (control-flow guard covers only forward edges), and indirect branch tracking (IBT) stops jumps into the middle of code. The QEMU emulator (TCG) that CI uses does not implement CET, and GitHub's runners have no CET hardware. Bochs 3.1 (August 2026) emulates CET and boots UEFI through OVMF, so CI tests CET there. Details: [docs/HARDENING.md](docs/HARDENING.md#cet-indirect-branch-tracking-and-shadow-stacks).
 
 | Task | Status |
 | --- | --- |
-| Kernel support written so that it is **optional at run time** (CPUID check): everything keeps booting in today's QEMU CI, and shadow stacks turn on wherever the processor has them | ⬜ |
-| **Hardware-backed CI job:** QEMU with KVM (`-enable-kvm -cpu host`) on a CET-capable machine (Intel 11th gen / Tiger Lake or later, AMD Zen 3 or later), registered as a self-hosted GitHub runner. Guest CET under KVM needs a recent host kernel ([KVM CET virtualization](https://patchew.org/linux/20250704085027.182163-1-chao.gao@intel.com)) and a QEMU with CET support for KVM ([QEMU series](https://patchew.org/QEMU/20251211060801.3600039-1-zhao1.liu@intel.com)); versions to confirm when the job is set up | ⬜ |
-| The job runs a CET test ISO: a deliberate return-address overwrite must stop with a control-protection fault (#CP), in user mode and in the kernel; runs nightly and on pushes to `test` | ⬜ |
-| Fallback if no such runner: the same test ISO run by hand on real hardware before each promotion to `main`, with the result recorded in the PR | ⬜ |
-| Then: user shadow stacks for CET-compatible images, kernel shadow stacks, XSAVES state management | ⬜ |
+| Kernel support **optional at run time** (CPUID check, `cet=off\|on\|strict`): everything keeps booting in today's QEMU CI, CET turns on wherever the processor has it | ✅ |
+| Kernel indirect branch tracking (`-fcf-protection=branch`, ENDBR64 on IDT/SYSCALL entries); drivers without landing pads turn it off (or are refused with `cet=strict`) | ✅ |
+| User shadow stacks for `/CETCOMPAT` executables, as on Windows (onoinit runs on one) | ✅ |
+| Static check of the landing pads on every build (`tools/check-endbr.py`) | ✅ |
+| **Emulated CET in CI:** job `cet-bochs` boots the ISO in Bochs 3.1 (Tiger Lake model); a kernel jump without ENDBR64 and a user return-address overwrite must raise #CP (`tools/cet-test.sh`) | ✅ |
+| **Hardware-backed CI job:** QEMU with KVM (`-enable-kvm -cpu host`) on a CET-capable machine (Intel 11th gen / Tiger Lake or later, AMD Zen 3 or later), registered as a self-hosted GitHub runner. Guest CET under KVM needs a recent host kernel ([KVM CET virtualization](https://patchew.org/linux/20250704085027.182163-1-chao.gao@intel.com)) and a QEMU with CET support for KVM ([QEMU series](https://patchew.org/QEMU/20251211060801.3600039-1-zhao1.liu@intel.com)); measures the real cost | ⬜ |
+| Kernel shadow stacks (per-thread and IST supervisor shadow stacks, tokens, SAVEPREVSSP/RSTORSSP); shadow stacks for new threads and SEH unwinding once user mode has them | ⬜ |

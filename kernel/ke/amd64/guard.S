@@ -25,6 +25,7 @@
     .globl KiGuardDispatch
     .p2align 4
 KiGuardDispatch:
+    endbr64                             // reached by indirect calls (CET IBT)
     movq    KiGuardState+GUARD_BITMAP(%rip), %r11
     testq   %r11, %r11
     jz      1f                          // early boot: the bitmap does not exist yet
@@ -68,6 +69,7 @@ KiGuardDispatch:
     .globl KiGuardCheck
     .p2align 4
 KiGuardCheck:
+    endbr64                             // reached by indirect calls (CET IBT)
     pushq   %rax
     pushq   %rcx
     pushq   %rdx
@@ -92,6 +94,7 @@ KiGuardCheck:
     .globl KiCallUnchecked
     .p2align 4
 KiCallUnchecked:
+    endbr64                             // reached by indirect calls (CET IBT)
     jmp     *%rcx
 
 // The guard's function pointers: read-only, set at link time.

@@ -245,6 +245,8 @@ static void RunSelfTests(void)
     SbRunSelfTests();
     KdPrint("Control-flow guard self-tests:\n");
     KiGuardSelfTest(KiSelfTestCheck);
+    KdPrint("CET self-tests:\n");
+    KiCetSelfTest(KiSelfTestCheck);
 }
 
 // Never returns, and is live while the stack cookie changes: no stack
@@ -276,6 +278,7 @@ __attribute__((no_stack_protector)) void KiInitializeKernel(uint64_t LoaderBlock
     if (Lb->CommandLine[0])
         KdPrint("ke: command line: %s\n", Lb->CommandLine);
 
+    KiCetParseCommandLine(Lb->CommandLine);
     KeInitializeProcessor();
     KeInitializeRandom(LoaderBlockPa ^ Lb->KernelPhysicalBase ^ Lb->Framebuffer.Base);
     KiInitializeSecurityCookie();

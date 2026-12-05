@@ -8,12 +8,17 @@
 // 16 bytes apart starting at KiInterruptStubs. All of them join
 // KiTrapCommon, which swaps GS when coming from user mode, saves the general
 // registers as a KTRAP_FRAME and calls KiDispatchTrap(frame).
+//
+// Every IDT entry starts with ENDBR64: with CET indirect branch tracking on
+// in kernel mode (ke/amd64/cet.c), interrupt and exception delivery expects
+// one there. On processors without CET it is a NOP.
 
     .text
 
 .macro TRAP_NOERR vec
     .globl KiTrap\vec
 KiTrap\vec:
+    endbr64
     pushq   $0
     pushq   $\vec
     jmp     KiTrapCommon
@@ -22,6 +27,7 @@ KiTrap\vec:
 .macro TRAP_ERR vec
     .globl KiTrap\vec
 KiTrap\vec:
+    endbr64
     pushq   $\vec
     jmp     KiTrapCommon
 .endm
@@ -59,16 +65,23 @@ TRAP_ERR   29
 TRAP_ERR   30
 TRAP_NOERR 31
 
-// Interrupt stubs for vectors 32-255, 16 bytes each.
+// Interrupt stubs for vectors 32-255, 16 bytes each: ENDBR64 (4 bytes),
+// PUSH imm8 (2), PUSH imm8 or imm32 (5 at most), JMP rel32 (5). The
+// assembler stops if a stub grows past 16 bytes (the IDT is built with a 16-byte stride).
     .balign 16
     .globl KiInterruptStubs
 KiInterruptStubs:
     .set vec, 32
     .rept 224
     .balign 16
+1:  endbr64
     pushq   $0
     pushq   $vec
-    jmp     KiTrapCommon
+    .byte   0xE9                      // JMP rel32 to KiTrapCommon, never relaxed
+    .long   KiTrapCommon - (. + 4)
+    .if (. - 1b) > 16
+    .error "interrupt stub longer than 16 bytes"
+    .endif
     .set vec, vec + 1
     .endr
 
@@ -169,6 +182,7 @@ KiTrapExit:                           // RSP = KTRAP_FRAME
 // its RSP in Old->KernelRsp (offset 0x18), and resumes New the same way.
     .globl KiSwapContext
 KiSwapContext:
+    endbr64
     pushfq
     pushq   %rbp
     pushq   %rbx
@@ -195,6 +209,7 @@ KiSwapContext:
 // R12 = the KTHREAD. Calls KiThreadMain(Thread), which never returns.
     .globl KiThreadStartup
 KiThreadStartup:
+    endbr64                           // address taken: in the guard function table
     movq    %r12, %rcx
     andq    $-16, %rsp
     subq    $32, %rsp
@@ -205,6 +220,7 @@ KiThreadStartup:
 // Called with interrupts disabled at PASSIVE_LEVEL.
     .globl KiEnterUserModeAsm
 KiEnterUserModeAsm:
+    endbr64
     pushq   $0x2B                     // SS  = KGDT_R3_DATA | 3
     pushq   %rdx                      // RSP
     pushq   $0x202                    // RFLAGS: IF

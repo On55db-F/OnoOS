@@ -88,6 +88,10 @@ bool MiIsCopyOnWrite(const MMVAD *V, uint16_t State)
 
 uint64_t MiPteFlags(const MMVAD *V, uint16_t State)
 {
+    // Shadow stack page (Intel SDM vol. 3A, "Shadow Stack Pages"): R/W = 0
+    // with D = 1. Ordinary writes fault as on any read-only page.
+    if (V->ShadowStack)
+        return PTE_USER | PTE_NX | PTE_DIRTY;
     uint64_t F = PteFlags(State & MI_PROTECT_MASK);
     if (MiIsCopyOnWrite(V, State))
         F &= ~PTE_WRITE;
@@ -434,7 +438,7 @@ NTSTATUS MmAllocateVirtualMemory(KPROCESS *Process, void **BaseAddress, size_t *
             Status = V ? STATUS_CONFLICTING_ADDRESSES : STATUS_MEMORY_NOT_ALLOCATED;
             goto Out;
         }
-        if (V->Type != MEM_PRIVATE) {
+        if (V->Type != MEM_PRIVATE || V->ShadowStack) {
             Status = STATUS_CONFLICTING_ADDRESSES;   // views are committed as a whole
             goto Out;
         }
@@ -465,6 +469,32 @@ Out:
     return Status;
 }
 
+// CET shadow stack for a user thread of Process: Size bytes (rounded to
+// pages), committed but filled on demand like any private memory, top-down
+// in the address space. *Top is the initial shadow stack pointer (one past
+// the highest byte).
+NTSTATUS MmCreateUserShadowStack(KPROCESS *Process, uint64_t Size, uint64_t *Top)
+{
+    KPROCESS *P = ResolveProcess(Process);
+    void *Base = NULL;
+    size_t Region = ALIGN_UP(Size, PAGE_SIZE);
+    NTSTATUS Status = MmAllocateVirtualMemory(P, &Base, &Region, MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN,
+                                              PAGE_READONLY);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    MM_ADDRESS_SPACE *As = P->AddressSpace;
+    KIRQL Old;
+    KeAcquireSpinLock(&As->Lock, &Old);
+    MMVAD *V = MiFindVad(As, (uint64_t)Base);
+    if (V)
+        V->ShadowStack = true;      // no page is mapped yet: every PTE will use the shadow-stack encoding
+    KeReleaseSpinLock(&As->Lock, Old);
+    if (!V)
+        return STATUS_UNSUCCESSFUL;
+    *Top = (uint64_t)Base + Region;
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS MmFreeVirtualMemory(KPROCESS *Process, void **BaseAddress, size_t *RegionSize, uint32_t FreeType)
 {
     KPROCESS *P = ResolveProcess(Process);
@@ -486,6 +516,10 @@ NTSTATUS MmFreeVirtualMemory(KPROCESS *Process, void **BaseAddress, size_t *Regi
     if (V->Type != MEM_PRIVATE) {
         // Views go away with NtUnmapViewOfSection only.
         Status = FreeType == MEM_RELEASE ? STATUS_UNABLE_TO_DELETE_SECTION : STATUS_UNABLE_TO_FREE_VM;
+        goto Out;
+    }
+    if (V->ShadowStack) {
+        Status = STATUS_UNABLE_TO_FREE_VM;      // freed with its thread's process only
         goto Out;
     }
     if (FreeType == MEM_RELEASE) {
@@ -545,6 +579,10 @@ NTSTATUS MmProtectVirtualMemory(KPROCESS *Process, void **BaseAddress, size_t *R
         goto Out;
     }
     uint32_t Stored = NewProtect;
+    if (V->ShadowStack) {
+        Status = STATUS_INVALID_PAGE_PROTECTION;   // a writable shadow stack would defeat it
+        goto Out;
+    }
     if (V->Type == MEM_PRIVATE) {
         if (IsWriteCopy(NewProtect)) {
             Status = STATUS_INVALID_PAGE_PROTECTION;
@@ -641,6 +679,7 @@ NTSTATUS MmQueryVirtualMemory(KPROCESS *Process, const void *Address, MEMORY_BAS
 #define PF_WRITE   0x02
 #define PF_USER    0x04
 #define PF_FETCH   0x10
+#define PF_SHSTK   0x40    // shadow-stack access (CET)
 
 // Gives the process its own copy of a copy-on-write view page. Caller holds
 // As->Lock. Source is the section's page (referenced by the PTE, or by the
@@ -722,7 +761,11 @@ Retry:;
             goto Out;
     }
 
-    if (Write && !ProtCanWrite(Prot))
+    // Shadow-stack accesses (CALL pushes, RET pops) are allowed on shadow
+    // stack pages only, and they are the only writes those pages allow.
+    if (!(ErrorCode & PF_SHSTK) != !V->ShadowStack && (Write || (ErrorCode & PF_SHSTK)))
+        goto Out;
+    if (Write && !ProtCanWrite(Prot) && !(ErrorCode & PF_SHSTK))
         goto Out;
     if ((ErrorCode & PF_FETCH) && !ProtCanExecute(Prot))
         goto Out;

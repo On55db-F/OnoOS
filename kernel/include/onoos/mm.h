@@ -83,6 +83,8 @@ uint64_t MmGetKernelDirectoryTableBase(void);
 // aligned, committed pages are zero-filled on first touch.
 NTSTATUS MmAllocateVirtualMemory(KPROCESS *Process, void **BaseAddress, size_t *RegionSize,
                                  uint32_t AllocationType, uint32_t Protect);
+// CET shadow stack of a user thread (see MMVAD.ShadowStack in mm/mi.h).
+NTSTATUS MmCreateUserShadowStack(KPROCESS *Process, uint64_t Size, uint64_t *Top);
 NTSTATUS MmFreeVirtualMemory(KPROCESS *Process, void **BaseAddress, size_t *RegionSize,
                              uint32_t FreeType);
 NTSTATUS MmProtectVirtualMemory(KPROCESS *Process, void **BaseAddress, size_t *RegionSize,

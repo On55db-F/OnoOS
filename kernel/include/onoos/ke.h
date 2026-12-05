@@ -52,12 +52,13 @@ static inline KPROCESSOR_MODE KiFrameMode(const KTRAP_FRAME *F)
     return (F->SegCs & 3) ? UserMode : KernelMode;
 }
 
-// Boot self-test support: while armed, a page fault raised by an indirect
-// call is recovered by "returning" from the faulting call. Used to prove that
-// NX is enforced.
+// Boot self-test support: while armed, a page fault or a control protection
+// fault (#CP) raised by an indirect call is recovered by "returning" from the
+// faulting call. Used to prove that NX and CET are enforced.
 typedef struct {
     volatile bool Armed;
     volatile bool Faulted;
+    volatile uint8_t Vector;        // 14 (#PF) or 21 (#CP)
     volatile uint64_t ErrorCode;
     volatile uint64_t Address;
 } KI_FAULT_PROBE;
@@ -488,6 +489,11 @@ struct KTHREAD {
     // ps/: a guard-page fault inside it grows the stack by one page.
     uint64_t UserStackBase;
     uint64_t UserStackReserveBase;
+    // CET user shadow stack (ke/amd64/cet.c), set before the thread first
+    // runs: UserSsp is the user shadow stack pointer while the thread is
+    // switched out (IA32_PL3_SSP while it runs).
+    bool UserShadowStack;
+    uint64_t UserSsp;
     uint64_t KernelTime, UserTime;  // clock ticks
     uint64_t ContextSwitches;
     char Name[16];
@@ -740,5 +746,13 @@ void KiGuardSelfTest(void (*Check)(bool Ok, const char *What));
 // Self-tests only: calls Target without the guard check (NX and paging
 // tests that must reach the page fault, not the guard).
 void KiCallUnchecked(void *Target);
+// CET (ke/amd64/cet.c): kernel indirect branch tracking, user shadow stacks.
+void KiCetParseCommandLine(const char *CommandLine);
+void KiCetSelfTest(void (*Check)(bool Ok, const char *What));
+NTSTATUS KiCetCheckDriverImage(const uint8_t *Base, uint64_t Size, const char *Name);
+bool KeCetUserShadowStacksAvailable(void);
+// Creates a user shadow stack in Process; the caller sets the new thread's
+// UserSsp = *Top and UserShadowStack before it first runs.
+NTSTATUS KeCetCreateUserShadowStack(KPROCESS *Process, uint64_t StackReserve, uint64_t *Top);
 
 #endif

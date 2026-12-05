@@ -383,6 +383,8 @@ static void KiInitializeUserApc(KTRAP_FRAME *Frame, KNORMAL_ROUTINE Routine, voi
     Frame->RFlags = (Frame->RFlags & USER_RFLAGS_MASK & ~0x400ULL) | RFLAGS_FIXED;   // DF clear
 }
 
+void KiCetDiscardServiceReturn(const KTRAP_FRAME *Frame);
+
 // NtContinue's kernel part: replaces the user-mode state of the current
 // system call with Context (already copied to kernel memory) and makes the
 // return path restore every register (IRETQ). Returns
@@ -408,6 +410,7 @@ NTSTATUS KeContinue(KTRAP_FRAME *Frame, const CONTEXT *Context)
         Frame->R13 = Context->R13; Frame->R14 = Context->R14; Frame->R15 = Context->R15;
     }
     if (Context->ContextFlags & CONTEXT_CONTROL) {
+        KiCetDiscardServiceReturn(Frame);     // NtContinue never returns to its caller
         Frame->Rip = Context->Rip;
         Frame->Rsp = Context->Rsp;
         Frame->RFlags = (Context->EFlags & USER_RFLAGS_MASK) | RFLAGS_FIXED;

@@ -106,6 +106,7 @@ typedef int32_t NTSTATUS;
 #define STATUS_NAME_TOO_LONG           ((NTSTATUS)0xC0000106L)
 #define STATUS_UNRECOGNIZED_VOLUME     ((NTSTATUS)0xC000014FL)
 #define STATUS_IO_DEVICE_ERROR         ((NTSTATUS)0xC0000185L)
+#define STATUS_STACK_BUFFER_OVERRUN    ((NTSTATUS)0xC0000409L)   // also: CET shadow stack violation, as on Windows
 
 // Security
 #define STATUS_NOT_ALL_ASSIGNED        ((NTSTATUS)0x00000106L)

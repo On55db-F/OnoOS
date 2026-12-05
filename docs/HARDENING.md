@@ -16,6 +16,8 @@ All of it was written from public sources: the Intel and AMD manuals (SMEP, SMAP
 | LFENCE after SWAPGS, AC cleared on every entry | `ke/amd64/trap.S` | one LFENCE per entry from user mode, a POPFQ per interrupt |
 | Kernel ASLR (KASLR), 18 bits | `boot/uefi/osloader.c` | none at run time |
 | Control-flow guard on indirect calls | `ke/guard.c`, `ke/amd64/guard.S` | about ten instructions per indirect call; no measurable change |
+| CET indirect branch tracking in the kernel (when the CPU has it) | `ke/amd64/cet.c`, `-fcf-protection=branch` | ENDBR64 is a 4-byte NOP; +2.2 % code size; no measurable change |
+| CET shadow stacks for `/CETCOMPAT` programs (when the CPU has it) | `ke/amd64/cet.c`, `mm/virtual.c` | hardware; MSR reads/writes only on switches involving such a thread |
 | 2 KiB stack frame limit (build error) | `CMakeLists.txt` | none |
 | Last system calls per processor on the STOP screen | `ke/syscall.c` | a few stores per system call |
 | Stack cookies in user images (`/GS`) | `dll/gs`, ntdll loader | as in the kernel |
@@ -144,6 +146,33 @@ The NX and paging self-tests that must reach a page fault call through `KiCallUn
 
 KCFI (type-hash checks) is still not used. It needs a hash in front of every called function, and drivers built with other toolchains have none.
 
+### CET: indirect branch tracking and shadow stacks
+
+Control-flow enforcement technology (Intel since Tiger Lake, AMD shadow stacks since Zen 3) is used only when `CPUID.(7,0)` reports it. Without it nothing is turned on and nothing costs anything, so OnoOS still runs on older x86-64 processors. `cet=off` on the boot command line turns it off, `cet=strict` makes driver checks refuse instead of fall back (below). The boot log says which parts are on.
+
+**Kernel indirect branch tracking (IBT).** With `IA32_S_CET.ENDBR_EN`, every indirect call or jump in ring 0 must land on `ENDBR64`, otherwise the processor raises #CP and the system stops with `KERNEL_SECURITY_CHECK_FAILURE` (0x139, type 12). Control-flow guard decides which functions may be called; IBT stops jumps into the middle of code that never pass through the guard (a corrupted jump table, a gadget inside a function).
+
+- The kernel and OnoOS drivers are built with `-fcf-protection=branch` (ENDBR64 at each function whose address can be taken) and `-fno-jump-tables`. Switch tables would otherwise use `NOTRACK` jumps, and OnoOS never sets `NO_TRACK_EN`, because that would let any `NOTRACK` gadget skip the check. Linux makes the same choice.
+- Every IDT stub, the SYSCALL entry and the assembly routines reached indirectly start with `ENDBR64`. The interrupt stubs keep their 16-byte stride; the assembler stops the build if one grows.
+- `NO_TRACK_EN` and `WR_SHSTK_EN` stay clear, and `CR4.CET` is pinned like SMEP and SMAP.
+- **Drivers.** Before a driver runs, its entry point and every entry of its guard function table must start with `ENDBR64`, and a conservative byte scan must find no `NOTRACK` branch. Drivers built for Windows never have these landing pads. By default (compatibility first), loading such a driver turns kernel IBT off on every processor and logs why. With `cet=strict`, the driver is refused instead.
+
+**User shadow stacks.** As on Windows ("hardware-enforced stack protection"), a program opts in with the `/CETCOMPAT` flag (`IMAGE_DLLCHARACTERISTICS_EX_CET_COMPAT` in its debug directory). The first thread of such a process gets a shadow stack: half the size of its stack reservation, filled on demand. Its pages use the shadow-stack encoding (present, not writable, dirty), so only CALL, RET and the shadow stack instructions write them. User mode can neither free nor re-protect that region, and the kernel's own copies to user memory fail on it. A RET to an address that does not match the shadow stack raises #CP. The thread then ends with `STATUS_STACK_BUFFER_OVERRUN` (0xC0000409), the code Windows uses. Programs without the flag run as before.
+
+- The user SSP lives in `IA32_PL3_SSP` while a thread runs: the processor saves it there on each kernel entry and reloads it on the return. The context switch saves and restores it, and toggles `IA32_U_CET`, only when a thread with a shadow stack is involved.
+- `NtContinue` never returns to its caller, so it drops the return address that its CALL pushed on the shadow stack (only if it matches the one on the stack). User APCs and `NtTestAlert` then resume with a matching shadow stack.
+- `onoinit.exe` is linked with `/CETCOMPAT`, so its whole test suite (APCs, NtContinue, deep recursion) runs on a shadow stack where the CPU has one.
+
+**Testing without CET hardware.** QEMU's TCG emulator, used by every other boot test, does not implement CET, and the CI runners have no CET hardware to pass through. Three layers cover this:
+
+1. `tools/check-endbr.py` (every build, job `build`): checks statically that every guard target and kernel export starts with `ENDBR64`, and finds no `NOTRACK` branch in the disassembly. It also runs the kernel's driver scan on the OnoOS drivers, so they never turn IBT off. The first run found `KiThreadStartup` without a landing pad.
+2. The boot self-test checks the landing pads of all 256 IDT handlers and the SYSCALL entry on every processor, CET or not. Under QEMU it also proves the fallback path ("CET off (not supported by this processor)").
+3. `tools/cet-test.sh` (job `cet-bochs`): boots the ISO in Bochs 3.1, which emulates CET and boots UEFI through OVMF, with a Tiger Lake CPU model. Bochs is built from its pinned release tarball by `tools/build-bochs.sh` and cached. The self-tests must see #CP for a kernel indirect jump without `ENDBR64` and for a user return to an overwritten return address. They also check that a balanced CALL/RET pushes the right entry on the shadow stack and that ordinary stores cannot write it. Finally, onoinit must finish on its shadow stack.
+
+Running Bochs locally: `tools/build-bochs.sh ~/bochs`, then `BOCHS=~/bochs/bin/bochs tools/cet-test.sh build/onoos-*-vm-test-only.iso`.
+
+**Cost.** `ENDBR64` decodes as a NOP on every x86-64 processor. Kernel `.text` grows 2.2 % (685 134 → 700 398 bytes, endbr and no jump tables). The syscall fuzzer workload (1 processor, TCG) took 483 s against 475 s before, within the run-to-run noise. On CET hardware, IBT and shadow stacks are checked by the processor in parallel with execution.
+
 ### Pool
 
 `ex/pool.c` protects its metadata so that a buffer overflow into the next block is caught instead of being turned into a write primitive:
@@ -260,8 +289,10 @@ A new system service needs an entry in `Signatures[]` to be fuzzed in depth. If 
 
 ## Not done yet
 
-- **CET shadow stacks:** user and kernel shadow stacks need XSAVES state management and a CET-aware user mode. The QEMU emulator that CI uses cannot run CET; the plan (optional at run time, plus a KVM job on a CET-capable self-hosted runner) is in [ROADMAP.md section 19.6](../ROADMAP.md#196-cet-shadow-stacks-and-testing-them-in-ci).
-- **Return-address protection beyond stack cookies:** control-flow guard checks forward edges (calls) only. Returns need CET shadow stacks (above).
+- **Kernel shadow stacks:** the kernel's own returns are not yet protected by CET. That needs a supervisor shadow stack per thread and per IST stack, with tokens (`IA32_INTERRUPT_SSP_TABLE`, `SETSSBSY`/`CLRSSBSY` around SYSCALL/SYSRET), and a context switch with `SAVEPREVSSP`/`RSTORSSP`. Windows drivers that rewrite return addresses would also need a compatibility policy.
+- **User shadow stacks for more threads and for exceptions:** OnoOS user mode has no thread creation service and no SEH unwinding yet. When they come, each new thread needs its own shadow stack, and unwinding needs the shadow stack pointer in the context (`INCSSP`, the CET_U part of the extended context).
+- **CET for every program:** shadow stacks stay opt-in (`/CETCOMPAT`), as on Windows, so that old programs keep working. A per-application policy can make them mandatory later.
+- **Real hardware in CI:** Bochs proves the logic. A runner with a CET processor and KVM CET virtualisation (recent Linux and QEMU) would also measure the cost ([ROADMAP.md section 19.6](../ROADMAP.md#196-cet-shadow-stacks-and-testing-them-in-ci)).
 - **Finer guard for drivers without a function table:** such a driver is valid as a whole, as on other NT systems. Its exports and the entry points it registers could later narrow this down.
 - **Hypervisor-enforced code integrity:** needs the hypervisor work on the roadmap.
 - **Drivers in a random place:** driver images already load at addresses chosen at run time in system space, but not yet at random ones.

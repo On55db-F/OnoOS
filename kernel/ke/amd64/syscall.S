@@ -29,6 +29,7 @@
     .globl KiSystemCall64
     .p2align 4
 KiSystemCall64:
+    endbr64                             // SYSCALL is an indirect branch for CET (ke/amd64/cet.c)
     swapgs
     movq    %rsp, %gs:KPCR_USER_RSP
     movq    %gs:KPCR_KERNEL_RSP, %rsp

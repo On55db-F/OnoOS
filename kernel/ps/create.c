@@ -45,6 +45,7 @@ typedef struct {
     uint64_t LdrInitializeThunk;    // user address in ntdll
     uint64_t StackReserve;
     uint64_t StackCommit;
+    bool CetCompatible;             // the executable was linked with /CETCOMPAT
 } PSP_BUILD;
 
 // "kernel32" -> "KERNEL32.DLL"; "onoinit.exe" -> "ONOINIT.EXE".
@@ -206,6 +207,7 @@ static NTSTATUS LoadModule(PSP_BUILD *B, const char *RawName, bool IsExecutable)
         B->Process->SectionBaseAddress = Base;
         B->StackReserve = ImageInfo.StackReserve;
         B->StackCommit = ImageInfo.StackCommit;
+        B->CetCompatible = MiImageIsCetCompatible(Image, Size);
     }
 
     ONOOS_START_MODULE *M = &B->Info.Modules[B->Info.ModuleCount++];
@@ -441,6 +443,17 @@ static NTSTATUS CreateUserProcess(const char *ImageName, SB_SANDBOX *Sandbox, EP
         goto Fail;
     }
 
+    // CET shadow stack (ke/amd64/cet.c) for executables that declare they
+    // work with one, as on Windows; others run as before.
+    uint64_t ShadowStackTop = 0;
+    if (Build.CetCompatible && KeCetUserShadowStacksAvailable()) {
+        Status = KeCetCreateUserShadowStack(&Process->Pcb, Thread->UserStackBase - Thread->UserStackReserveBase,
+                                            &ShadowStackTop);
+        if (!NT_SUCCESS(Status))
+            goto Fail;
+        KdPrint("ps: %s: CET shadow stack, top %p\n", ImageName, (void *)ShadowStackTop);
+    }
+
     Status = KeInitializeThread(&Thread->Tcb, &Process->Pcb, PspUserThreadStartup, Thread,
                                 KE_DEFAULT_PRIORITY, ImageName);
     if (!NT_SUCCESS(Status))
@@ -449,6 +462,11 @@ static NTSTATUS CreateUserProcess(const char *ImageName, SB_SANDBOX *Sandbox, EP
     Thread->Tcb.UserGsBase = (uint64_t)Thread->Teb;
     Thread->Tcb.UserStackBase = Thread->UserStackBase;
     Thread->Tcb.UserStackReserveBase = Thread->UserStackReserveBase;
+
+    if (ShadowStackTop) {
+        Thread->Tcb.UserSsp = ShadowStackTop;       // loaded on the thread's first switch (ke/sched.c)
+        Thread->Tcb.UserShadowStack = true;
+    }
 
     KdPrint("ps: process %s started (pid %llu, tid %llu)\n", ImageName, Process->UniqueProcessId,
             (uint64_t)Thread->Cid.UniqueThread);

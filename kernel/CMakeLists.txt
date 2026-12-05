@@ -7,6 +7,7 @@ add_executable(onokrnl
     ke/amd64/start.S
     ke/amd64/trap.S
     ke/amd64/cpu.c
+    ke/amd64/cet.c
     ke/amd64/trap.c
     ke/init.c
     ke/debug.c

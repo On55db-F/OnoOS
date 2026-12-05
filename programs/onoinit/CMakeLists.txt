@@ -11,6 +11,8 @@ target_link_options(onoinit PRIVATE
     -Wl,/subsystem:native
     -Wl,/entry:NtProcessStartup
     -Wl,/dynamicbase
+    # Runs with a CET shadow stack where the processor has one (ke/amd64/cet.c).
+    -Wl,/cetcompat
     ${ONOOS_NTDLL_IMPLIB}
 )
 add_dependencies(onoinit ntdll)
