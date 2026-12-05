@@ -210,15 +210,22 @@ void SbRunSandboxedProgramTest(void)
     }
     Check(NT_SUCCESS(S), "sb: global probe event for the sandboxed test");
 
-    SB_SANDBOX *Sb;
-    S = SbCreateSandbox("org.onoos.sandboxtest", OnoSandboxStrict, 0, &Sb);
-    Check(NT_SUCCESS(S), "sb: sandbox for ONOSBTST.EXE");
-    S = PsRunSandboxedProgram("ONOSBTST.EXE", Sb);
-    SbDereferenceSandbox(Sb);
-    ObCloseHandle(Probe, KernelMode);
-    if (S == STATUS_OBJECT_NAME_NOT_FOUND) {
-        KdPrint("sb: ONOSBTST.EXE not on this image, user-mode sandbox test skipped\n");
-        return;
+    static const struct { const char *Name; ONO_SANDBOX_PROFILE Profile; const char *What; } Runs[] = {
+        { "org.onoos.sandboxtest", OnoSandboxStrict, "sb: strict app passed its user-mode checks (ONOSBTST.EXE)" },
+        { "org.onoos.sandboxtest.compat", OnoSandboxCompat,
+          "sb: compat app passed its user-mode checks (ONOSBTST.EXE)" },
+    };
+    for (unsigned i = 0; i < ARRAY_SIZE(Runs); i++) {
+        SB_SANDBOX *Sb;
+        S = SbCreateSandbox(Runs[i].Name, Runs[i].Profile, 0, &Sb);
+        Check(NT_SUCCESS(S), "sb: sandbox for ONOSBTST.EXE");
+        S = PsRunSandboxedProgram("ONOSBTST.EXE", Sb);
+        SbDereferenceSandbox(Sb);
+        if (S == STATUS_OBJECT_NAME_NOT_FOUND) {
+            KdPrint("sb: ONOSBTST.EXE not on this image, user-mode sandbox test skipped\n");
+            break;
+        }
+        Check(S == STATUS_SUCCESS, Runs[i].What);
     }
-    Check(S == STATUS_SUCCESS, "sb: strict app passed its user-mode checks (ONOSBTST.EXE)");
+    ObCloseHandle(Probe, KernelMode);
 }

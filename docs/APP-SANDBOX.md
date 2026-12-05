@@ -68,6 +68,8 @@ For a sandboxed process, the object manager replaces the directory `\BaseNamedOb
 - the classic sandbox escapes through `\BaseNamedObjects` (pre-creating an object another program will open, sharing sections) are closed by construction;
 - the directory leaves the namespace with the app's last process; objects still open inside keep it alive until closed.
 
+`\RPC Control` (the ALPC ports of the LSA, brokers and services) stays shared, so that apps can **connect** to the services they are allowed to reach (each port's DACL decides, normally with an ACE for the app SID, the package or a capability). **No sandboxed app may put a name there** (object manager, `InsertName`), so it cannot squat a service's port name. Strict apps may connect, send and disconnect, never create, accept or impersonate on ports (system-call filter).
+
 `Global\` and `Local\` prefixes map to the app's directory in the Win32 layer (as for AppContainers on Windows). Apps that must talk to each other declare a **named channel** in their manifests; the broker creates it with an ACL naming both app SIDs (not implemented yet).
 
 ## Files and storage
@@ -156,7 +158,8 @@ OnoOS aims to load Windows x64 drivers (WDM/KMDF). On NT a kernel driver runs in
 | Sandbox inherited by child processes, never left | Done (`kernel/ps/create.c`) |
 | `NtQueryInformationProcess(ProcessOnoAppSandboxInformation)` | Done |
 | Permission bits and `SbCheckPermission` | Done; enforced as each subsystem arrives |
-| Boot tests: ~25 kernel checks, ONOSBTST.EXE as a strict app from user mode | Done |
+| Boot tests: ~25 kernel checks, ONOSBTST.EXE run as a strict and as a compat app from user mode | Done |
+| `\RPC Control` shared for connections, closed to names from sandboxed apps | Done |
 | Data folder creation, file broker and picker, permission prompts | With file creation in the FAT driver and the Win32 layer |
 | Launcher service, manifests, installer | With `NtCreateUserProcess` |
 | Win32/GUI/IPC isolation, user-mode driver host, IOMMU domains | Design above |

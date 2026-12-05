@@ -18,6 +18,7 @@ OBJECT_TYPE *ObpDirectoryObjectType;
 OBJECT_TYPE *ObpSymbolicLinkObjectType;
 OBJECT_DIRECTORY *ObpRootDirectoryObject;
 OBJECT_DIRECTORY *ObpBaseNamedObjectsDirectory;   // swapped for an app's own directory (sb/)
+OBJECT_DIRECTORY *ObpRpcControlDirectory;         // sandboxed apps connect there, never create
 OBJECT_TYPE *PsProcessType;
 OBJECT_TYPE *PsThreadType;
 
@@ -588,6 +589,11 @@ static NTSTATUS InsertName(void *Object, KPROCESSOR_MODE Mode, void **Existing)
         Status = ObCheckObjectAccess(Parent, IsDirectory(Object) ? DIRECTORY_CREATE_SUBDIRECTORY
                                                                  : DIRECTORY_CREATE_OBJECT,
                                      UserMode, NULL, &Granted);
+        // App Sandbox: \RPC Control holds the brokers' and services' ports.
+        // A sandboxed app may connect to them (their DACLs decide) but never
+        // put a name there, so it cannot squat a service's port name.
+        if (NT_SUCCESS(Status) && Parent == ObpRpcControlDirectory && SbCurrentSandbox())
+            Status = STATUS_ACCESS_DENIED;
         if (!NT_SUCCESS(Status)) {
             ObDereferenceObject(Parent);
             goto Out;
@@ -833,7 +839,9 @@ void ObInitSystem(void)
         u"\\GLOBAL??", u"\\Sessions", u"\\Callback", u"\\RPC Control",
     };
     for (unsigned i = 0; i < ARRAY_SIZE(Dirs); i++)
-        if (!NT_SUCCESS(ObCreateDirectory(Dirs[i], i == 0 ? &ObpBaseNamedObjectsDirectory : NULL)))
+        if (!NT_SUCCESS(ObCreateDirectory(Dirs[i], i == 0   ? &ObpBaseNamedObjectsDirectory
+                                                   : i == 8 ? &ObpRpcControlDirectory
+                                                            : NULL)))
             KeBugCheck(KE_STOP_OBJECT_MANAGER, 0, 12, i, 0);
     // \?? is the DOS device directory; \DosDevices is the classic alias.
     ObCreateSymbolicLink(u"\\??", u"\\GLOBAL??");

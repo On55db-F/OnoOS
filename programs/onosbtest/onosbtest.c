@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // onosbtst.exe: the App Sandbox test app (docs/APP-SANDBOX.md). The kernel
-// starts it at boot in a strict sandbox named "org.onoos.sandboxtest" and
-// stops the boot unless it exits with STATUS_SUCCESS. Each check is a rule
+// starts it at boot twice, in a strict sandbox "org.onoos.sandboxtest" and
+// in a compat sandbox "org.onoos.sandboxtest.compat", and stops the boot
+// unless both runs exit with STATUS_SUCCESS. Each check is a rule
 // the sandbox promises, seen from inside.
 
 #include <onoos/ntapi.h>
 #include <onoos/appsandbox.h>
+#include <onoos/ntlpcapi.h>
 
 static void Print(const char *Format, ...)
 {
@@ -26,6 +28,7 @@ static void Print(const char *Format, ...)
 }
 
 static int Failures;
+static bool Strict;     // else compat
 
 static void Expect(bool Ok, const char *What, NTSTATUS Status)
 {
@@ -75,15 +78,18 @@ static void CheckIdentity(ONO_APP_SANDBOX_INFORMATION *Info)
     ULONG Length = 0;
     NTSTATUS S = NtQueryInformationProcess(NtCurrentProcess(), ProcessOnoAppSandboxInformation, Info, sizeof(*Info),
                                            &Length);
-    bool Ok = NT_SUCCESS(S) && Length == sizeof(*Info) && Info->Profile == OnoSandboxStrict &&
-              Info->Permissions == 0 && Info->AppNumber != 0;
-    const char *N = "org.onoos.sandboxtest";
-    for (unsigned i = 0; Ok && i <= 21; i++)
+    Strict = Info->Profile == OnoSandboxStrict;
+    bool Ok = NT_SUCCESS(S) && Length == sizeof(*Info) &&
+              (Info->Profile == OnoSandboxStrict || Info->Profile == OnoSandboxCompat) && Info->Permissions == 0 &&
+              Info->AppNumber != 0;
+    const char *N = Strict ? "org.onoos.sandboxtest" : "org.onoos.sandboxtest.compat";
+    for (unsigned i = 0; Ok && (i == 0 || N[i - 1]); i++)
         Ok = Info->AppName[i] == N[i];
-    const char *K = "18AC7476";
+    const char *K = Strict ? "18AC7476" : "55FB2C34";
     for (unsigned i = 0; Ok && i <= 8; i++)
         Ok = Info->AppKey[i] == K[i];
-    Expect(Ok, "identity: strict profile, no permissions, name and data key", S);
+    Print("onosbtst: running in the %s profile\n", Strict ? "strict" : "compat");
+    Expect(Ok, "identity: profile, no permissions, name and data key", S);
 
     // The token: restricted to the app SID, low integrity, one privilege.
     HANDLE Token;
@@ -100,15 +106,24 @@ static void CheckIdentity(ONO_APP_SANDBOX_INFORMATION *Info)
     ULONG Returned;
     ULONG IsAppContainer = 0;
     S = NtQueryInformationToken(Token, TokenIsAppContainer, &IsAppContainer, sizeof(IsAppContainer), &Returned);
-    Expect(NT_SUCCESS(S) && IsAppContainer == 1, "token: an AppContainer token", S);
-    S = NtQueryInformationToken(Token, TokenAppContainerSid, &Buf, sizeof(Buf), &Returned);
-    Expect(NT_SUCCESS(S) && SameSid(((TOKEN_APPCONTAINER_INFORMATION *)&Buf)->TokenAppContainer, Info->AppSid),
-           "token: its package SID is the app SID", S);
-    S = NtQueryInformationToken(Token, TokenCapabilities, &Buf, sizeof(Buf), &Returned);
-    Expect(NT_SUCCESS(S) && Buf.Groups.GroupCount == 0, "token: no capability (no permission granted)", S);
+    if (Strict) {
+        Expect(NT_SUCCESS(S) && IsAppContainer == 1, "token: an AppContainer token", S);
+        S = NtQueryInformationToken(Token, TokenAppContainerSid, &Buf, sizeof(Buf), &Returned);
+        Expect(NT_SUCCESS(S) && SameSid(((TOKEN_APPCONTAINER_INFORMATION *)&Buf)->TokenAppContainer, Info->AppSid),
+               "token: its package SID is the app SID", S);
+        S = NtQueryInformationToken(Token, TokenCapabilities, &Buf, sizeof(Buf), &Returned);
+        Expect(NT_SUCCESS(S) && Buf.Groups.GroupCount == 0, "token: no capability (no permission granted)", S);
+    } else {
+        Expect(NT_SUCCESS(S) && IsAppContainer == 0, "token: not an AppContainer token", S);
+        S = NtQueryInformationToken(Token, TokenRestrictedSids, &Buf, sizeof(Buf), &Returned);
+        Expect(NT_SUCCESS(S) && Buf.Groups.GroupCount == 5 && SameSid(Buf.Groups.Groups[0].Sid, Info->AppSid),
+               "token: restricted to the app SID and the shared groups (never the user)", S);
+    }
     S = NtQueryInformationToken(Token, TokenIntegrityLevel, &Buf, sizeof(Buf), &Returned);
     const SID *Level = Buf.Label.Label.Sid;
-    Expect(NT_SUCCESS(S) && Level->SubAuthority[0] == SECURITY_MANDATORY_LOW_RID, "token: low integrity", S);
+    Expect(NT_SUCCESS(S) && Level->SubAuthority[0] == (Strict ? SECURITY_MANDATORY_LOW_RID
+                                                              : SECURITY_MANDATORY_MEDIUM_RID),
+           Strict ? "token: low integrity" : "token: medium integrity", S);
     S = NtQueryInformationToken(Token, TokenPrivileges, &Buf, sizeof(Buf), &Returned);
     Expect(NT_SUCCESS(S) && Buf.Privileges.PrivilegeCount == 1 &&
            Buf.Privileges.Privileges[0].Luid.LowPart == SE_CHANGE_NOTIFY_PRIVILEGE,
@@ -158,6 +173,16 @@ static void CheckSystemCalls(void)
     Expect(S == STATUS_ACCESS_DENIED, "system-call filter: NtCreateLogonSession refused", S);
     S = NtImpersonateAnonymousToken(NtCurrentThread());
     Expect(S == STATUS_ACCESS_DENIED, "system-call filter: NtImpersonateAnonymousToken refused", S);
+    // \RPC Control: brokers' ports. Strict apps cannot create ports at all
+    // (filter); no sandboxed app may put a name there (object manager).
+    HANDLE Port = NULL;
+    UNICODE_STRING PortName = RTL_CONSTANT_STRING(u"\\RPC Control\\OnoSbSquat");
+    OBJECT_ATTRIBUTES Oa;
+    InitializeObjectAttributes(&Oa, &PortName, 0, NULL, NULL);
+    S = NtAlpcCreatePort(&Port, &Oa, NULL);
+    Expect(S == STATUS_ACCESS_DENIED, "no port names in \\RPC Control (no squatting of service ports)", S);
+    if (NT_SUCCESS(S))
+        NtClose(Port);
     LARGE_INTEGER Time;
     S = NtQuerySystemTime(&Time);
     Expect(NT_SUCCESS(S), "system-call filter: ordinary services work", S);
@@ -172,7 +197,12 @@ static void CheckFiles(void)
     S = OpenFile(u"\\SystemRoot\\SYSTEM\\ONOINIT.EXE", FILE_WRITE_ATTRIBUTES | SYNCHRONIZE);
     Expect(S == STATUS_ACCESS_DENIED, "files: ... nor their attributes", S);
     S = OpenFile(u"\\WARNING.TXT", FILE_READ_DATA | SYNCHRONIZE);
-    Expect(S == STATUS_ACCESS_DENIED, "files: nothing outside the app's folder and system files", S);
+    if (Strict)
+        Expect(S == STATUS_ACCESS_DENIED, "files: nothing outside the app's folder and system files", S);
+    else
+        Expect(NT_SUCCESS(S), "files: compat reads outside its folder", S);
+    S = OpenFile(u"\\WARNING.TXT", FILE_WRITE_DATA | SYNCHRONIZE);
+    Expect(S == STATUS_ACCESS_DENIED, "files: ... and never writes there", S);
     S = OpenFile(u"\\SystemRoot\\SYSTEM\\..\\..\\WARNING.TXT", FILE_READ_DATA | SYNCHRONIZE);
     Expect(S == STATUS_ACCESS_DENIED, "files: no \"..\" in names", S);
     S = OpenFile(u"\\Device\\CdRom0", FILE_READ_DATA | SYNCHRONIZE);
