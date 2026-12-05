@@ -15,10 +15,10 @@
 //     third_party/ (MIT option of Apache-2.0 OR ISC OR MIT);
 //   - X25519, Argon2id, BLAKE2b, ChaCha20 (DRBG): Monocypher 4 (BSD-2-Clause
 //     option of BSD-2-Clause OR CC0-1.0);
-//   - SHA-2, Ed25519, HMAC, HKDF, AES-256 (AES-NI), XTS, key wrap: OnoOS code
-//     written from the standards.
+//   - SHA-2, Ed25519, HMAC, HKDF, AES-256 (AES-NI or bit-sliced software),
+//     XTS, key wrap: OnoOS code written from the standards.
 // Every secret-dependent path is constant time (no secret-dependent branch or
-// memory index); AES uses only the AES-NI instructions, never lookup tables.
+// memory index); AES never uses lookup tables.
 //
 // Each image that links this provider supplies the environment hooks below.
 
@@ -148,15 +148,25 @@ CR_STATUS CrKemDecapsulate(ONO_CRYPT_ALG Alg, const uint8_t *SecretKey, size_t S
                            size_t SecretSize);
 
 // ---------------------------------------------------------------------------
-// AES-256 (AES-NI only: no table-based fallback that could leak through the
-// cache). CrAesAvailable() says whether this processor can use it.
+// AES-256: AES-NI when the processor has it, otherwise a constant-time
+// bit-sliced software implementation (no lookup table that could leak the
+// key through the cache). Both give identical results.
 // ---------------------------------------------------------------------------
 
-bool CrAesAvailable(void);
+typedef enum {
+    CR_AES_AUTO = 0,        // AES-NI if available, else software
+    CR_AES_HARDWARE = 1,    // AES-NI only (CR_NOT_SUPPORTED without it)
+    CR_AES_SOFTWARE = 2,    // constant-time software (self-tests, comparison)
+} CR_AES_IMPL;
+
+bool CrAesHardwareAvailable(void);   // the processor has AES-NI
 
 typedef struct {
     uint8_t Enc[15][16];
     uint8_t Dec[15][16];
+    uint64_t Sliced[15][8];  // software: round keys in bit-sliced form
+    uint32_t Impl;           // CR_AES_IMPL chosen by the set-key call
+    uint8_t Pad[12];
 } __attribute__((aligned(16))) CR_AES256_KEY;   // SSE memory operands need 16-byte alignment
 
 typedef struct {
@@ -165,10 +175,15 @@ typedef struct {
 } CR_XTS_KEY;
 
 CR_STATUS CrAes256SetKey(CR_AES256_KEY *Key, const uint8_t Raw[32]);
-// One block, for building modes (never use it as ECB on data).
+CR_STATUS CrAes256SetKeyEx(CR_AES256_KEY *Key, const uint8_t Raw[32], CR_AES_IMPL Impl);
+CR_AES_IMPL CrAesKeyImplementation(const CR_AES256_KEY *Key);
+// Blocks, for building modes (never use them as ECB on data).
 CR_STATUS CrAes256EncryptBlock(const CR_AES256_KEY *Key, const uint8_t In[16], uint8_t Out[16]);
+CR_STATUS CrAes256EncryptBlocks(const CR_AES256_KEY *Key, const void *In, void *Out, size_t Blocks);
+CR_STATUS CrAes256DecryptBlock(const CR_AES256_KEY *Key, const uint8_t In[16], uint8_t Out[16]);
 // XTS-AES-256 (IEEE 1619-2018). Raw = K1 || K2, 64 bytes; K1 == K2 refused.
 CR_STATUS CrXtsSetKey(CR_XTS_KEY *Key, const uint8_t Raw[64]);
+CR_STATUS CrXtsSetKeyEx(CR_XTS_KEY *Key, const uint8_t Raw[64], CR_AES_IMPL Impl);
 // One data unit (sector): Length is a multiple of 16, at least 16. In and Out
 // may be the same buffer. DataUnit is the 128-bit tweak's low 64 bits.
 CR_STATUS CrXtsEncrypt(const CR_XTS_KEY *Key, uint64_t DataUnit, const void *In, void *Out, size_t Length);

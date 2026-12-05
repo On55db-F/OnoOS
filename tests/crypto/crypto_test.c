@@ -5,10 +5,12 @@
 // round trips with fresh random keys, built with ASan/UBSan by
 // tools/crypto-test.sh.
 
+#define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <string.h>
 
 #include <stdlib.h>
+#include <time.h>
 
 #include <onoos/cr.h>
 #include <onoos/crvol.h>
@@ -162,7 +164,7 @@ static void VolumeTests(void)
     Check(Ok, "volume: removed slot no longer opens, others still do");
 
     // Sectors: round trip; equal plaintext sectors encrypt differently.
-    if (CrAesAvailable()) {
+    {
         CR_XTS_KEY K;
         uint8_t Data[4 * 512], Plain[4 * 512];
         memset(Data, 0x5A, sizeof(Data));
@@ -176,12 +178,62 @@ static void VolumeTests(void)
     free(Area);
 }
 
+// The two AES implementations must agree on random keys, blocks and XTS data
+// units of every length; then a rough throughput comparison.
+static double Seconds(void)
+{
+    struct timespec T;
+    clock_gettime(CLOCK_MONOTONIC, &T);
+    return T.tv_sec + T.tv_nsec / 1e9;
+}
+
+static void AesCrossCheck(void)
+{
+    if (!CrAesHardwareAvailable()) {
+        Check(true, "aes: no AES-NI on the host, cross-check skipped");
+        return;
+    }
+    CR_XTS_KEY *H = aligned_alloc(16, sizeof(CR_XTS_KEY)), *S = aligned_alloc(16, sizeof(CR_XTS_KEY));
+    uint8_t Raw[64], A[4096], B[4096], In[4096];
+    bool Ok = true;
+    for (int Round = 0; Round < 200 && Ok; Round++) {
+        CrRandomBytes(Raw, sizeof(Raw));
+        CrRandomBytes(In, sizeof(In));
+        size_t Len = 16 * (1 + (size_t)(Raw[0] | Raw[1] << 8) % 256);
+        Ok = CrXtsSetKeyEx(H, Raw, CR_AES_HARDWARE) == CR_OK && CrXtsSetKeyEx(S, Raw, CR_AES_SOFTWARE) == CR_OK &&
+             !memcmp(H->Data.Enc, S->Data.Enc, sizeof(H->Data.Enc)) &&
+             CrAes256EncryptBlocks(&H->Data, In, A, Len / 16) == CR_OK &&
+             CrAes256EncryptBlocks(&S->Data, In, B, Len / 16) == CR_OK && !memcmp(A, B, Len) &&
+             CrXtsEncrypt(H, Round, In, A, Len) == CR_OK && CrXtsEncrypt(S, Round, In, B, Len) == CR_OK &&
+             !memcmp(A, B, Len) && CrXtsDecrypt(S, Round, B, B, Len) == CR_OK && !memcmp(B, In, Len) &&
+             CrAes256DecryptBlock(&S->Data, A, B) == CR_OK && CrAes256DecryptBlock(&H->Data, A, A + 16) == CR_OK &&
+             !memcmp(B, A + 16, 16);
+    }
+    Check(Ok, "aes: software and AES-NI agree (200 random keys, blocks, XTS lengths, decryption)");
+
+    static uint8_t Buf[1 << 20];
+    for (int Impl = 1; Impl <= 2; Impl++) {
+        CR_XTS_KEY *K = Impl == 1 ? H : S;
+        CrXtsSetKeyEx(K, Raw, (CR_AES_IMPL)Impl);
+        double T0 = Seconds();
+        int Mib = Impl == 1 ? 64 : 4;
+        for (int i = 0; i < Mib; i++)
+            for (size_t Off = 0; Off < sizeof(Buf); Off += 4096)
+                CrXtsEncrypt(K, Off, Buf + Off, Buf + Off, 4096);
+        double T = Seconds() - T0;
+        printf("  [info] XTS-AES-256 %s: %.1f MiB/s\n", Impl == 1 ? "AES-NI  " : "software", Mib / T);
+    }
+    free(H);
+    free(S);
+}
+
 int main(void)
 {
     printf("crypto provider self-tests:\n");
     const char *Failed = CrRunSelfTests(Report);
     RoundTrips();
     VolumeTests();
+    AesCrossCheck();
     if (Failed || Failures) {
         printf("crypto-test: %d failure(s)\n", Failures);
         return 1;

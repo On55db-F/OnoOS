@@ -195,6 +195,47 @@ static void Report(bool Ok, const char *What)
         ReportFn(Ok, What);
 }
 
+static void TestAes(CR_AES_IMPL Impl, const uint8_t Key[32])
+{
+    bool Hw = Impl == CR_AES_HARDWARE;
+    if (Hw && !CrAesHardwareAvailable()) {
+        Report(true, "crypto: no AES-NI on this processor: hardware AES tests skipped");
+        return;
+    }
+    CR_AES256_KEY *K = CrAllocate(sizeof(CR_XTS_KEY) + 16);
+    uint8_t *Data = CrAllocate(512);
+    if (!K || !Data) {
+        Report(false, "crypto: memory for the AES tests");
+        if (K) CrFree(K, sizeof(CR_XTS_KEY) + 16);
+        if (Data) CrFree(Data, 512);
+        return;
+    }
+    CR_XTS_KEY *Xk = (CR_XTS_KEY *)(((uintptr_t)K + 15) & ~(uintptr_t)15);
+    uint8_t Block[16], Back[16];
+    bool AesOk = CrAes256SetKeyEx(&Xk->Data, Key, Impl) == CR_OK &&
+                 CrAes256EncryptBlock(&Xk->Data, AesPlain, Block) == CR_OK && Equal(Block, AesCipher, 16) &&
+                 CrAes256DecryptBlock(&Xk->Data, Block, Back) == CR_OK && Equal(Back, AesPlain, 16);
+    Report(AesOk, Hw ? "crypto: AES-256 with AES-NI (FIPS 197 C.3), encrypt and decrypt"
+                     : "crypto: AES-256 constant-time software (FIPS 197 C.3), encrypt and decrypt");
+
+    bool XtsOk = false, XtsBack = false;
+    if (CrXtsSetKeyEx(Xk, XtsKey, Impl) == CR_OK) {
+        for (int i = 0; i < 512; i++)
+            Data[i] = (uint8_t)i;
+        XtsOk = CrXtsEncrypt(Xk, 0xFF, Data, Data, 512) == CR_OK && Equal(Data, XtsFirst, 16) &&
+                HashIs(Data, 512, XtsHash);
+        XtsBack = CrXtsDecrypt(Xk, 0xFF, Data, Data, 512) == CR_OK;
+        for (int i = 0; i < 512 && XtsBack; i++)
+            XtsBack = Data[i] == (uint8_t)i;
+    }
+    Report(XtsOk && XtsBack, Hw ? "crypto: XTS-AES-256 with AES-NI (IEEE 1619 vector 10)"
+                                : "crypto: XTS-AES-256 software (IEEE 1619 vector 10)");
+    uint8_t Same[64] = { 0 };
+    Report(CrXtsSetKeyEx(Xk, Same, Impl) == CR_INVALID_PARAMETER, "crypto: XTS refuses Key1 == Key2");
+    CrFree(Data, 512);
+    CrFree(K, sizeof(CR_XTS_KEY) + 16);
+}
+
 static void TestSymmetric(void)
 {
     uint8_t Mac[64];
@@ -221,41 +262,12 @@ static void TestSymmetric(void)
     crypto_x25519(Shared, AliceSecret, BobPublic);
     Report(Equal(Shared, X25519Shared, 32), "crypto: X25519 (RFC 7748)");
 
-    if (!CrAesAvailable()) {
-        Report(true, "crypto: AES-NI not available on this processor: AES tests skipped");
-        return;
-    }
-    CR_AES256_KEY *K = CrAllocate(sizeof(CR_XTS_KEY) + 16);
-    if (!K) {
-        Report(false, "crypto: memory for the AES tests");
-        return;
-    }
-    CR_XTS_KEY *Xk = (CR_XTS_KEY *)(((uintptr_t)K + 15) & ~(uintptr_t)15);
-    uint8_t Key[32], Block[16];
+    static const CR_AES_IMPL Impls[] = { CR_AES_HARDWARE, CR_AES_SOFTWARE };
+    uint8_t Key[32];
     for (int i = 0; i < 32; i++)
         Key[i] = (uint8_t)i;
-    bool AesOk = CrAes256SetKey(&Xk->Data, Key) == CR_OK &&
-                 CrAes256EncryptBlock(&Xk->Data, AesPlain, Block) == CR_OK && Equal(Block, AesCipher, 16);
-    Report(AesOk, "crypto: AES-256 with AES-NI (FIPS 197 C.3)");
-
-    uint8_t *Data = CrAllocate(512);
-    bool XtsOk = false, XtsBack = false;
-    if (Data && CrXtsSetKey(Xk, XtsKey) == CR_OK) {
-        for (int i = 0; i < 512; i++)
-            Data[i] = (uint8_t)i;
-        XtsOk = CrXtsEncrypt(Xk, 0xFF, Data, Data, 512) == CR_OK && Equal(Data, XtsFirst, 16) &&
-                HashIs(Data, 512, XtsHash);
-        XtsBack = CrXtsDecrypt(Xk, 0xFF, Data, Data, 512) == CR_OK;
-        for (int i = 0; i < 512 && XtsBack; i++)
-            XtsBack = Data[i] == (uint8_t)i;
-    }
-    Report(XtsOk && XtsBack, "crypto: XTS-AES-256 (IEEE 1619 vector 10), encrypt and decrypt");
-    uint8_t Same[64] = { 0 };
-    Report(CrXtsSetKey(Xk, Same) == CR_INVALID_PARAMETER, "crypto: XTS refuses Key1 == Key2");
-    if (Data)
-        CrFree(Data, 512);
-    CrFree(K, sizeof(CR_XTS_KEY) + 16);
-
+    for (int n = 0; n < 2; n++)
+        TestAes(Impls[n], Key);
     uint8_t Wrapped[40], Unwrapped[32];
     bool KwOk = CrAesKeyWrap(Key, KwData, 32, Wrapped) == CR_OK && Equal(Wrapped, KwWrapped, 40) &&
                 CrAesKeyUnwrap(Key, Wrapped, 40, Unwrapped) == CR_OK && Equal(Unwrapped, KwData, 32);

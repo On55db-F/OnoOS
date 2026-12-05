@@ -291,7 +291,7 @@ static int CryptData(FILE *Image, const ONOVOL_HEADER *H, const uint8_t Master[6
 {
     CR_XTS_KEY *K = aligned_alloc(16, sizeof(CR_XTS_KEY));
     if (CrVolSetKey(K, Master) != CR_OK)
-        Die("this processor has no AES-NI (needed for XTS-AES-256)");
+        Die("cannot set the XTS-AES-256 key");
     const uint32_t Chunk = 256;   // sectors per I/O
     uint8_t *Buf = malloc((size_t)Chunk * H->SectorSize);
     uint64_t Sectors = H->DataSize / H->SectorSize;
