@@ -151,6 +151,10 @@ NTSTATUS ObCreateObject(KPROCESSOR_MODE Mode, OBJECT_TYPE *Type, const OBJECT_AT
 NTSTATUS ObInsertObject(void *Object, ACCESS_MASK DesiredAccess, KPROCESSOR_MODE Mode, HANDLE *Handle);
 
 void ObReferenceObject(void *Object);
+// Takes a reference only if the object is not already being deleted (its
+// count has not reached zero). For pointers kept without a reference, read
+// under a lock that the object's delete routine also takes.
+bool ObReferenceObjectSafe(void *Object);
 void ObDereferenceObject(void *Object);
 NTSTATUS ObReferenceObjectByPointer(void *Object, ACCESS_MASK DesiredAccess, OBJECT_TYPE *Type, KPROCESSOR_MODE Mode);
 NTSTATUS ObReferenceObjectByHandle(HANDLE Handle, ACCESS_MASK DesiredAccess, OBJECT_TYPE *Type,

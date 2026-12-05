@@ -156,6 +156,16 @@ void ObReferenceObject(void *Object)
         KeBugCheck(KE_STOP_OBJECT_MANAGER, (uint64_t)Object, 1, 0, 0);
 }
 
+bool ObReferenceObjectSafe(void *Object)
+{
+    volatile int64_t *Count = &ObpHeader(Object)->PointerCount;
+    int64_t Value = __atomic_load_n(Count, __ATOMIC_RELAXED);
+    while (Value > 0)
+        if (__atomic_compare_exchange_n(Count, &Value, Value + 1, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            return true;
+    return false;
+}
+
 void ObDereferenceObject(void *Object)
 {
     OBJECT_HEADER *H = ObpHeader(Object);

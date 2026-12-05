@@ -48,6 +48,7 @@ static void PspDeleteProcess(void *Object)
 static void PspDeleteThread(void *Object)
 {
     ETHREAD *Thread = Object;
+    SeReleaseThreadSecurity(Thread);
     if (Thread->Process)
         ObDereferenceObject(Thread->Process);
 }

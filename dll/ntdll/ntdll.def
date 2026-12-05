@@ -6,19 +6,28 @@ LIBRARY ntdll.dll
 EXPORTS
     ; System services
     NtAccessCheck
+    NtAccessCheckByType
+    NtAccessCheckByTypeResultList
+    NtAdjustGroupsToken
     NtAdjustTokenPrivileges
     NtAlertThread
+    NtAllocateLocallyUniqueId
     NtAllocateVirtualMemory
     NtClearEvent
     NtClose
+    NtCompareTokens
     NtContinue
     NtCreateEvent
     NtCreateSection
+    NtCreateToken
     NtDelayExecution
     NtDisplayString
     NtDuplicateObject
     NtDuplicateToken
+    NtFilterToken
     NtFreeVirtualMemory
+    NtImpersonateAnonymousToken
+    NtImpersonateThread
     NtMapViewOfSection
     NtOpenEvent
     NtOpenProcessToken
@@ -32,34 +41,44 @@ EXPORTS
     NtQueryInformationToken
     NtQuerySection
     NtQuerySecurityObject
-    NtQueueApcThread
     NtQuerySystemTime
     NtQueryVirtualMemory
+    NtQueueApcThread
     NtResetEvent
     NtSetEvent
+    NtSetInformationThread
     NtSetInformationToken
     NtSetSecurityObject
     NtTerminateProcess
     NtTerminateThread
-    NtUnmapViewOfSection
     NtTestAlert
+    NtUnmapViewOfSection
     NtWaitForMultipleObjects
     NtWaitForSingleObject
     NtYieldExecution
     ZwAccessCheck=NtAccessCheck
+    ZwAccessCheckByType=NtAccessCheckByType
+    ZwAccessCheckByTypeResultList=NtAccessCheckByTypeResultList
+    ZwAdjustGroupsToken=NtAdjustGroupsToken
     ZwAdjustTokenPrivileges=NtAdjustTokenPrivileges
     ZwAlertThread=NtAlertThread
+    ZwAllocateLocallyUniqueId=NtAllocateLocallyUniqueId
     ZwAllocateVirtualMemory=NtAllocateVirtualMemory
     ZwClearEvent=NtClearEvent
     ZwClose=NtClose
+    ZwCompareTokens=NtCompareTokens
     ZwContinue=NtContinue
     ZwCreateEvent=NtCreateEvent
     ZwCreateSection=NtCreateSection
+    ZwCreateToken=NtCreateToken
     ZwDelayExecution=NtDelayExecution
     ZwDisplayString=NtDisplayString
     ZwDuplicateObject=NtDuplicateObject
     ZwDuplicateToken=NtDuplicateToken
+    ZwFilterToken=NtFilterToken
     ZwFreeVirtualMemory=NtFreeVirtualMemory
+    ZwImpersonateAnonymousToken=NtImpersonateAnonymousToken
+    ZwImpersonateThread=NtImpersonateThread
     ZwMapViewOfSection=NtMapViewOfSection
     ZwOpenEvent=NtOpenEvent
     ZwOpenProcessToken=NtOpenProcessToken
@@ -73,17 +92,18 @@ EXPORTS
     ZwQueryInformationToken=NtQueryInformationToken
     ZwQuerySection=NtQuerySection
     ZwQuerySecurityObject=NtQuerySecurityObject
-    ZwQueueApcThread=NtQueueApcThread
     ZwQuerySystemTime=NtQuerySystemTime
     ZwQueryVirtualMemory=NtQueryVirtualMemory
+    ZwQueueApcThread=NtQueueApcThread
     ZwResetEvent=NtResetEvent
     ZwSetEvent=NtSetEvent
+    ZwSetInformationThread=NtSetInformationThread
     ZwSetInformationToken=NtSetInformationToken
     ZwSetSecurityObject=NtSetSecurityObject
     ZwTerminateProcess=NtTerminateProcess
     ZwTerminateThread=NtTerminateThread
-    ZwUnmapViewOfSection=NtUnmapViewOfSection
     ZwTestAlert=NtTestAlert
+    ZwUnmapViewOfSection=NtUnmapViewOfSection
     ZwWaitForMultipleObjects=NtWaitForMultipleObjects
     ZwWaitForSingleObject=NtWaitForSingleObject
     ZwYieldExecution=NtYieldExecution
@@ -95,9 +115,11 @@ EXPORTS
     ; Run-time library
     RtlAbsoluteToSelfRelativeSD
     RtlAddAccessAllowedAce
+    RtlAddAccessAllowedObjectAce
     RtlAddAccessAllowedAceEx
     RtlAddAccessDeniedAce
     RtlAddAccessDeniedAceEx
+    RtlAddAccessDeniedObjectAce
     RtlAddMandatoryAce
     RtlAdjustPrivilege
     RtlAreAllAccessesGranted
@@ -114,6 +136,7 @@ EXPORTS
     RtlGetGroupSecurityDescriptor
     RtlGetOwnerSecurityDescriptor
     RtlGetSaclSecurityDescriptor
+    RtlImpersonateSelf
     RtlIdentifierAuthoritySid
     RtlInitAnsiString
     RtlInitUnicodeString

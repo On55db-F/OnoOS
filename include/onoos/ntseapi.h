@@ -149,6 +149,46 @@ typedef ACCESS_ALLOWED_ACE ACCESS_DENIED_ACE;
 typedef ACCESS_ALLOWED_ACE SYSTEM_AUDIT_ACE;
 typedef ACCESS_ALLOWED_ACE SYSTEM_MANDATORY_LABEL_ACE;
 
+// Object ACEs (ACCESS_ALLOWED_OBJECT_ACE, ACCESS_DENIED_OBJECT_ACE,
+// SYSTEM_AUDIT_OBJECT_ACE): after Flags come the GUIDs that Flags says are
+// present, then the SID. They need an ACL of revision ACL_REVISION_DS.
+typedef struct {
+    uint32_t Data1;
+    uint16_t Data2;
+    uint16_t Data3;
+    uint8_t Data4[8];
+} SE_GUID;
+_Static_assert(sizeof(SE_GUID) == 16, "GUID layout");
+
+#define ACE_OBJECT_TYPE_PRESENT            0x1u
+#define ACE_INHERITED_OBJECT_TYPE_PRESENT  0x2u
+
+typedef struct {
+    ACE_HEADER Header;
+    ACCESS_MASK Mask;
+    uint32_t Flags;
+    SE_GUID ObjectType;           // only if ACE_OBJECT_TYPE_PRESENT
+    SE_GUID InheritedObjectType;  // only if ACE_INHERITED_OBJECT_TYPE_PRESENT
+    uint32_t SidStart;            // real place depends on Flags
+} ACCESS_ALLOWED_OBJECT_ACE;
+typedef ACCESS_ALLOWED_OBJECT_ACE ACCESS_DENIED_OBJECT_ACE;
+typedef ACCESS_ALLOWED_OBJECT_ACE SYSTEM_AUDIT_OBJECT_ACE;
+
+// One entry of the object type list given to NtAccessCheckByType: a tree
+// in pre-order, Level 0 is the object itself (at most one), 1 its property
+// sets, 2 their properties, and so on up to ACCESS_MAX_LEVEL.
+typedef struct {
+    uint16_t Level;
+    uint16_t Sbz;
+    SE_GUID *ObjectType;
+} OBJECT_TYPE_LIST;
+_Static_assert(sizeof(OBJECT_TYPE_LIST) == 16, "x64 OBJECT_TYPE_LIST layout");
+
+#define ACCESS_OBJECT_GUID        0
+#define ACCESS_PROPERTY_SET_GUID  1
+#define ACCESS_PROPERTY_GUID      2
+#define ACCESS_MAX_LEVEL          4
+
 // Mask of a SYSTEM_MANDATORY_LABEL_ACE: the integrity policy.
 #define SYSTEM_MANDATORY_LABEL_NO_WRITE_UP     0x1u
 #define SYSTEM_MANDATORY_LABEL_NO_READ_UP      0x2u
@@ -237,6 +277,10 @@ typedef enum {
     SecurityImpersonation = 2,
     SecurityDelegation = 3,
 } SECURITY_IMPERSONATION_LEVEL;
+
+// NtSetInformationThread class that sets or clears the thread's
+// impersonation token (THREADINFOCLASS value).
+#define ThreadImpersonationToken 5
 
 #define SECURITY_DYNAMIC_TRACKING  1
 #define SECURITY_STATIC_TRACKING   0
@@ -386,6 +430,12 @@ typedef enum {
     TokenIsAppContainer = 29,
 } TOKEN_INFORMATION_CLASS;
 
+// NtFilterToken flags.
+#define DISABLE_MAX_PRIVILEGE  0x1u
+#define SANDBOX_INERT          0x2u
+#define LUA_TOKEN              0x4u
+#define WRITE_RESTRICTED       0x8u
+
 typedef struct {
     SID_AND_ATTRIBUTES User;
 } TOKEN_USER;
@@ -423,6 +473,28 @@ typedef struct {
 typedef struct {
     uint32_t TokenIsElevated;
 } TOKEN_ELEVATION;
+
+typedef struct {
+    HANDLE LinkedToken;
+} TOKEN_LINKED_TOKEN;
+
+typedef struct {
+    LUID OriginatingLogonSession;
+} TOKEN_ORIGIN;
+
+typedef struct {
+    uint32_t SidCount;
+    uint32_t SidLength;
+    SID_AND_ATTRIBUTES *Sids;
+    uint32_t RestrictedSidCount;
+    uint32_t RestrictedSidLength;
+    SID_AND_ATTRIBUTES *RestrictedSids;
+    uint32_t PrivilegeCount;
+    uint32_t PrivilegeLength;
+    LUID_AND_ATTRIBUTES *Privileges;
+    LUID AuthenticationId;
+} TOKEN_GROUPS_AND_PRIVILEGES;
+_Static_assert(sizeof(TOKEN_GROUPS_AND_PRIVILEGES) == 56, "x64 TOKEN_GROUPS_AND_PRIVILEGES layout");
 
 #define TOKEN_SOURCE_LENGTH 8
 

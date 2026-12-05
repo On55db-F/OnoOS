@@ -144,6 +144,9 @@ typedef struct {
 #define THREAD_SET_CONTEXT                0x0010u
 #define THREAD_SET_INFORMATION            0x0020u
 #define THREAD_QUERY_INFORMATION          0x0040u
+#define THREAD_SET_THREAD_TOKEN           0x0080u
+#define THREAD_IMPERSONATE                0x0100u
+#define THREAD_DIRECT_IMPERSONATION       0x0200u
 #define THREAD_QUERY_LIMITED_INFORMATION  0x0800u
 #define THREAD_ALL_ACCESS                 (STANDARD_RIGHTS_REQUIRED | SYNCHRONIZE | 0xFFFFu)
 

@@ -64,8 +64,18 @@
     X(0x0025, NtQueueApcThread, 5)              \
     X(0x0026, NtTestAlert, 0)                   \
     X(0x0027, NtAlertThread, 1)                 \
-    X(0x0028, NtContinue, 2)
+    X(0x0028, NtContinue, 2)                    \
+    X(0x0029, NtImpersonateThread, 3)           \
+    X(0x002A, NtSetInformationThread, 4)        \
+    X(0x002B, NtCreateToken, 13)                \
+    X(0x002C, NtFilterToken, 6)                 \
+    X(0x002D, NtAccessCheckByType, 11)          \
+    X(0x002E, NtAccessCheckByTypeResultList, 11) \
+    X(0x002F, NtAllocateLocallyUniqueId, 1)     \
+    X(0x0030, NtImpersonateAnonymousToken, 1)   \
+    X(0x0031, NtCompareTokens, 3)               \
+    X(0x0032, NtAdjustGroupsToken, 6)
 
-#define ONOOS_SYSTEM_SERVICE_COUNT 41
+#define ONOOS_SYSTEM_SERVICE_COUNT 51
 
 #endif

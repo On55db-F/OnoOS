@@ -35,6 +35,10 @@ typedef struct ETHREAD {
     uint64_t UserStackBase;         // top of the user stack reservation
     uint64_t UserStackReserveBase;  // bottom of the user stack reservation
     KTRAP_FRAME *SystemCallFrame;   // frame of the system service in progress
+    // Security (se/impersonate.c), guarded by SecurityLock.
+    KSPIN_LOCK SecurityLock;
+    struct TOKEN *ImpersonationToken;   // referenced, or NULL
+    bool ImpersonationEffectiveOnly;
 } ETHREAD;
 
 static inline ETHREAD *PsGetCurrentThread(void)

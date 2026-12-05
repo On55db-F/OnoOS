@@ -300,7 +300,7 @@ static bool CheckSecurity(void)
         SECURITY_FAIL("privilege not held");
     HANDLE ThreadToken;
     if (NtOpenThreadToken(NtCurrentThread(), TOKEN_QUERY, false, &ThreadToken) != STATUS_NO_TOKEN)
-        SECURITY_FAIL("thread token");
+        SECURITY_FAIL("no thread token before impersonating");
 
     // A named event that everyone may only wait on and query.
     uint8_t AclBuffer[64];
@@ -385,8 +385,209 @@ static bool CheckSecurity(void)
         SECURITY_FAIL("NtPrivilegeCheck");
     NtClose(Client);
     NtClose(Token);
-
     Print("onoinit: security: system token, privileges, DACLs, integrity and access checks work\n");
+    return true;
+}
+
+// Impersonation and the token services of a logon process.
+static bool ThreadTokenLevel(SECURITY_IMPERSONATION_LEVEL *Level)
+{
+    HANDLE T;
+    if (!NT_SUCCESS(NtOpenThreadToken(NtCurrentThread(), TOKEN_QUERY, true, &T)))
+        return false;
+    ULONG Value = 0, Length;
+    NTSTATUS Status = NtQueryInformationToken(T, TokenImpersonationLevel, &Value, sizeof(Value), &Length);
+    NtClose(T);
+    *Level = (SECURITY_IMPERSONATION_LEVEL)Value;
+    return NT_SUCCESS(Status);
+}
+
+static bool CheckImpersonation(void)
+{
+    // ImpersonateSelf, then back to the process token.
+    SECURITY_IMPERSONATION_LEVEL Level;
+    HANDLE None = NULL, T;
+    if (!NT_SUCCESS(RtlImpersonateSelf(SecurityImpersonation)) || !ThreadTokenLevel(&Level) ||
+        Level != SecurityImpersonation)
+        SECURITY_FAIL("RtlImpersonateSelf");
+    if (!NT_SUCCESS(NtSetInformationThread(NtCurrentThread(), ThreadImpersonationToken, &None, sizeof(None))) ||
+        NtOpenThreadToken(NtCurrentThread(), TOKEN_QUERY, true, &T) != STATUS_NO_TOKEN)
+        SECURITY_FAIL("revert to self");
+
+    // An identification-level token says who the client is but cannot open
+    // objects.
+    UNICODE_STRING Name;
+    RtlInitUnicodeString(&Name, u"\\BaseNamedObjects\\OnoInitImpersonation");
+    OBJECT_ATTRIBUTES Oa;
+    InitializeObjectAttributes(&Oa, &Name, 0, NULL, NULL);
+    HANDLE Event, Opened;
+    if (!NT_SUCCESS(NtCreateEvent(&Event, EVENT_ALL_ACCESS, &Oa, NotificationEvent, false)))
+        SECURITY_FAIL("create an event");
+    if (!NT_SUCCESS(RtlImpersonateSelf(SecurityIdentification)) || !ThreadTokenLevel(&Level) ||
+        Level != SecurityIdentification)
+        SECURITY_FAIL("identification-level impersonation");
+    if (NtOpenEvent(&Opened, SYNCHRONIZE, &Oa) != STATUS_BAD_IMPERSONATION_LEVEL)
+        SECURITY_FAIL("identification level cannot open objects");
+    NtSetInformationThread(NtCurrentThread(), ThreadImpersonationToken, &None, sizeof(None));
+    if (!NT_SUCCESS(NtOpenEvent(&Opened, SYNCHRONIZE, &Oa)))
+        SECURITY_FAIL("open again after reverting");
+    NtClose(Opened);
+
+    // The anonymous token matches no Everyone ACE.
+    if (!NT_SUCCESS(NtImpersonateAnonymousToken(NtCurrentThread())))
+        SECURITY_FAIL("NtImpersonateAnonymousToken");
+    NTSTATUS Status = NtOpenEvent(&Opened, SYNCHRONIZE, &Oa);
+    NtSetInformationThread(NtCurrentThread(), ThreadImpersonationToken, &None, sizeof(None));
+    if (Status != STATUS_ACCESS_DENIED)
+        SECURITY_FAIL("anonymous client is refused");
+
+    // A thread impersonating itself through NtImpersonateThread.
+    SECURITY_QUALITY_OF_SERVICE Qos = { sizeof(Qos), SecurityImpersonation, SECURITY_STATIC_TRACKING, false, 0 };
+    if (!NT_SUCCESS(NtImpersonateThread(NtCurrentThread(), NtCurrentThread(), &Qos)) || !ThreadTokenLevel(&Level) ||
+        Level != SecurityImpersonation)
+        SECURITY_FAIL("NtImpersonateThread");
+    NtSetInformationThread(NtCurrentThread(), ThreadImpersonationToken, &None, sizeof(None));
+    NtClose(Event);
+    return true;
+}
+
+// A user token made the way a logon process would.
+static SID OnoUser = { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { 1001 } };
+
+static NTSTATUS MakeUserToken(TOKEN_TYPE Type, SECURITY_IMPERSONATION_LEVEL Level, HANDLE *Token)
+{
+    static SID World = { SID_REVISION, 1, SECURITY_WORLD_SID_AUTHORITY, { SECURITY_WORLD_RID } };
+    static SID Medium = { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY, { SECURITY_MANDATORY_MEDIUM_RID } };
+    static struct { uint8_t R, C; SID_IDENTIFIER_AUTHORITY A; uint32_t S[2]; } Users = {
+        SID_REVISION, 2, SECURITY_NT_AUTHORITY, { SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_USERS }
+    };
+    struct { TOKEN_GROUPS G; SID_AND_ATTRIBUTES More[2]; } Groups = {
+        { 3, { { &World, SE_GROUP_MANDATORY | SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT } } },
+        { { &Users, SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT },
+          { &Medium, SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED } }
+    };
+    TOKEN_PRIVILEGES Privileges = { 1, { { { SE_CHANGE_NOTIFY_PRIVILEGE, 0 },
+                                          SE_PRIVILEGE_ENABLED | SE_PRIVILEGE_ENABLED_BY_DEFAULT } } };
+    TOKEN_USER User = { { &OnoUser, 0 } };
+    TOKEN_OWNER Owner = { &OnoUser };
+    TOKEN_PRIMARY_GROUP Group = { &OnoUser };
+    TOKEN_SOURCE Source = { "OnoInit", { 0, 0 } };
+    LUID Logon = SYSTEM_LUID;
+    LARGE_INTEGER Expiration = { .QuadPart = INT64_MAX };
+    SECURITY_QUALITY_OF_SERVICE Qos = { sizeof(Qos), Level, SECURITY_STATIC_TRACKING, false, 0 };
+    OBJECT_ATTRIBUTES Oa;
+    InitializeObjectAttributes(&Oa, NULL, 0, NULL, NULL);
+    Oa.SecurityQualityOfService = &Qos;
+    return NtCreateToken(Token, TOKEN_ALL_ACCESS, &Oa, Type, &Logon, &Expiration, &User, &Groups.G, &Privileges,
+                         &Owner, &Group, NULL, &Source);
+}
+
+static bool CheckTokenServices(void)
+{
+    LUID A, B;
+    if (!NT_SUCCESS(NtAllocateLocallyUniqueId(&A)) || !NT_SUCCESS(NtAllocateLocallyUniqueId(&B)) ||
+        (A.LowPart == B.LowPart && A.HighPart == B.HighPart))
+        SECURITY_FAIL("NtAllocateLocallyUniqueId");
+
+    // NtCreateToken needs SeCreateTokenPrivilege, off by default.
+    HANDLE User, Client;
+    if (MakeUserToken(TokenPrimary, SecurityAnonymous, &User) != STATUS_PRIVILEGE_NOT_HELD)
+        SECURITY_FAIL("NtCreateToken without the privilege");
+    BOOLEAN Was;
+    if (!NT_SUCCESS(RtlAdjustPrivilege(SE_CREATE_TOKEN_PRIVILEGE, true, false, &Was)) ||
+        !NT_SUCCESS(MakeUserToken(TokenPrimary, SecurityAnonymous, &User)) ||
+        !NT_SUCCESS(MakeUserToken(TokenImpersonation, SecurityImpersonation, &Client)))
+        SECURITY_FAIL("NtCreateToken");
+
+    // SYSTEM holds SeImpersonatePrivilege: it may act as the client...
+    SECURITY_IMPERSONATION_LEVEL Level;
+    HANDLE None = NULL;
+    if (!NT_SUCCESS(NtSetInformationThread(NtCurrentThread(), ThreadImpersonationToken, &Client, sizeof(Client))) ||
+        !ThreadTokenLevel(&Level) || Level != SecurityImpersonation)
+        SECURITY_FAIL("impersonate a client with SeImpersonatePrivilege");
+    NtSetInformationThread(NtCurrentThread(), ThreadImpersonationToken, &None, sizeof(None));
+    // ...but without it, only identify it.
+    if (!NT_SUCCESS(RtlAdjustPrivilege(SE_IMPERSONATE_PRIVILEGE, false, false, &Was)) ||
+        !NT_SUCCESS(NtSetInformationThread(NtCurrentThread(), ThreadImpersonationToken, &Client, sizeof(Client))) ||
+        !ThreadTokenLevel(&Level) || Level != SecurityIdentification)
+        SECURITY_FAIL("impersonation reduced to identification");
+    NtSetInformationThread(NtCurrentThread(), ThreadImpersonationToken, &None, sizeof(None));
+    RtlAdjustPrivilege(SE_IMPERSONATE_PRIVILEGE, true, false, &Was);
+
+    // Groups: optional ones can be turned off, mandatory ones cannot.
+    static SID World = { SID_REVISION, 1, SECURITY_WORLD_SID_AUTHORITY, { SECURITY_WORLD_RID } };
+    static struct { uint8_t R, C; SID_IDENTIFIER_AUTHORITY A; uint32_t S[2]; } Users = {
+        SID_REVISION, 2, SECURITY_NT_AUTHORITY, { SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_USERS }
+    };
+    TOKEN_GROUPS Off = { 1, { { &Users, 0 } } };
+    uint64_t Previous[16];
+    ULONG Length = 0;
+    if (!NT_SUCCESS(NtAdjustGroupsToken(User, false, &Off, sizeof(Previous), (TOKEN_GROUPS *)Previous, &Length)) ||
+        ((TOKEN_GROUPS *)Previous)->GroupCount != 1 ||
+        !(((TOKEN_GROUPS *)Previous)->Groups[0].Attributes & SE_GROUP_ENABLED))
+        SECURITY_FAIL("NtAdjustGroupsToken");
+    TOKEN_GROUPS Mandatory = { 1, { { &World, 0 } } };
+    if (NtAdjustGroupsToken(User, false, &Mandatory, 0, NULL, NULL) != STATUS_CANT_DISABLE_MANDATORY ||
+        !NT_SUCCESS(NtAdjustGroupsToken(User, true, NULL, 0, NULL, NULL)))
+        SECURITY_FAIL("mandatory groups stay enabled");
+
+    // Restricted copy; comparisons.
+    TOKEN_GROUPS Restrict = { 1, { { &Users, 0 } } };
+    HANDLE Restricted, Same;
+    BOOLEAN Equal = false;
+    ULONG Has = 0;
+    if (!NT_SUCCESS(NtFilterToken(User, 0, NULL, NULL, &Restrict, &Restricted)) ||
+        !NT_SUCCESS(NtQueryInformationToken(Restricted, TokenHasRestrictions, &Has, sizeof(Has), &Length)) || !Has)
+        SECURITY_FAIL("NtFilterToken");
+    if (!NT_SUCCESS(NtDuplicateToken(User, TOKEN_QUERY, NULL, false, TokenPrimary, &Same)) ||
+        !NT_SUCCESS(NtCompareTokens(User, Same, &Equal)) || !Equal ||
+        !NT_SUCCESS(NtCompareTokens(User, Restricted, &Equal)) || Equal)
+        SECURITY_FAIL("NtCompareTokens");
+
+    // Elevation pair: the restricted copy as the "limited" token.
+    TOKEN_LINKED_TOKEN Link = { Restricted };
+    HANDLE Linked;
+    ULONG Type = 0;
+    if (!NT_SUCCESS(NtSetInformationToken(User, TokenLinkedToken, &Link, sizeof(Link))) ||
+        !NT_SUCCESS(NtQueryInformationToken(Restricted, TokenLinkedToken, &Link, sizeof(Link), &Length)))
+        SECURITY_FAIL("TokenLinkedToken");
+    Linked = Link.LinkedToken;
+    if (!NT_SUCCESS(NtCompareTokens(Linked, User, &Equal)) || !Equal ||
+        !NT_SUCCESS(NtQueryInformationToken(Linked, TokenType, &Type, sizeof(Type), &Length)) || Type != TokenPrimary)
+        SECURITY_FAIL("linked token is the full token");
+    NtClose(Linked);
+
+    // NtAccessCheckByType: Users may read one property set only.
+    static const SE_GUID Object = { 0xA0, 1, 1, { 1 } }, Set = { 0xB0, 2, 2, { 2 } }, Other = { 0xC0, 3, 3, { 3 } };
+    uint8_t AclBuffer[128];
+    ACL *Dacl = (ACL *)AclBuffer;
+    RtlCreateAcl(Dacl, sizeof(AclBuffer), ACL_REVISION_DS);
+    RtlAddAccessAllowedObjectAce(Dacl, ACL_REVISION_DS, 0, EVENT_QUERY_STATE, &Set, NULL, &Users);
+    SECURITY_DESCRIPTOR Sd;
+    RtlCreateSecurityDescriptor(&Sd, SECURITY_DESCRIPTOR_REVISION);
+    RtlSetOwnerSecurityDescriptor(&Sd, &OnoUser, false);
+    RtlSetGroupSecurityDescriptor(&Sd, &OnoUser, false);
+    RtlSetDaclSecurityDescriptor(&Sd, true, Dacl, false);
+    OBJECT_TYPE_LIST Types[] = { { 0, 0, (SE_GUID *)&Object }, { 1, 0, (SE_GUID *)&Set }, { 1, 0, (SE_GUID *)&Other } };
+    struct { PRIVILEGE_SET Set; LUID_AND_ATTRIBUTES More; } Privileges;
+    ULONG SetLength = sizeof(Privileges);
+    ACCESS_MASK Granted[3] = { 0 };
+    NTSTATUS Results[3] = { 0 };
+    if (!NT_SUCCESS(NtAccessCheckByTypeResultList(&Sd, NULL, Client, EVENT_QUERY_STATE, Types, 3, &EventMapping,
+                                                  &Privileges.Set, &SetLength, Granted, Results)) ||
+        Results[0] != STATUS_ACCESS_DENIED || Results[1] != STATUS_SUCCESS || Results[2] != STATUS_ACCESS_DENIED ||
+        Granted[1] != EVENT_QUERY_STATE)
+        SECURITY_FAIL("NtAccessCheckByTypeResultList");
+    if (!NT_SUCCESS(NtAccessCheckByType(&Sd, NULL, Client, EVENT_QUERY_STATE, Types, 3, &EventMapping,
+                                        &Privileges.Set, &SetLength, Granted, Results)) ||
+        Results[0] != STATUS_ACCESS_DENIED)
+        SECURITY_FAIL("NtAccessCheckByType");
+
+    RtlAdjustPrivilege(SE_CREATE_TOKEN_PRIVILEGE, false, false, &Was);
+    NtClose(Same);
+    NtClose(Restricted);
+    NtClose(Client);
+    NtClose(User);
     return true;
 }
 
@@ -455,6 +656,10 @@ NTSTATUS NtProcessStartup(ONOOS_PEB *Peb)
 
     if (!CheckSecurity())
         return STATUS_UNSUCCESSFUL;
+    if (!CheckImpersonation() || !CheckTokenServices())
+        return STATUS_UNSUCCESSFUL;
+    Print("onoinit: security: impersonation, NtCreateToken, restricted and linked tokens, "
+          "object type access checks work\n");
 
     if (!CheckObjects()) {
         Print("onoinit: object services check failed\n");

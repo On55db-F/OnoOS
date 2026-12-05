@@ -50,6 +50,10 @@ add_executable(onokrnl
     se/access.c
     se/token.c
     se/tokensvc.c
+    se/logon.c
+    se/impersonate.c
+    se/impsvc.c
+    se/logonsvc.c
     se/setest.c
     ${CMAKE_SOURCE_DIR}/dll/ntdll/rtlsec.c
     rtl/unicode.c
