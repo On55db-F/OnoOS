@@ -75,6 +75,8 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends clang-18 libclang-rt-18-dev
+      - name: Crypto provider known-answer tests (ASan, UBSan)
+        run: tools/crypto-test.sh build-crypto-test
       - name: Fuzz (2 minutes per target)
         run: tools/fuzz-host.sh 120 build-fuzz
       - name: Upload crash inputs

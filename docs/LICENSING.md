@@ -2,7 +2,7 @@
 
 This document defines which licence applies to which part of the OnoOS repository, what may move between those parts, which third-party material is allowed, and how licences are checked.
 
-> **Status (2026-12-04):** licence model decided: **hybrid**. The kernel side is **GPL-2.0-or-later**, the user-mode system DLLs are **LGPL-2.1-or-later**, and the documentation is **CC-BY-SA-4.0**. OnoOS contains only original work; no third-party code is imported.
+> **Status (2026-12-04):** licence model decided: **hybrid**. The kernel side is **GPL-2.0-or-later**, the user-mode system DLLs are **LGPL-2.1-or-later**, and the documentation is **CC-BY-SA-4.0**. OnoOS is original work, except the cryptographic libraries listed in section 6 (approved 2026-12-05), which keep their own permissive licences.
 
 The licence texts are in [`LICENSES/`](../LICENSES), following the [REUSE](https://reuse.software) specification. The top-level [`LICENSE`](../LICENSE) file summarises the split.
 
@@ -87,17 +87,27 @@ Third-party code, data, fonts, images or sounds may only enter the repository if
 3. it keeps its original copyright and licence notices;
 4. it lives in `third_party/<name>/` and is listed in the table below.
 
-| Component | Version | Licence | Location | Approved in |
+| Component | Version | Licence (option used by OnoOS) | Location | Approved in |
 | --- | --- | --- | --- | --- |
-| *(none)* | | | | |
+| [mldsa-native](https://github.com/pq-code-package/mldsa-native) (ML-DSA, FIPS 204) | v2.1.0, commit `c9999d77599a` | Apache-2.0 OR ISC OR MIT (**MIT**) | `third_party/mldsa-native/` | Maintainer request in the project thread "Ajouter la crypto post-quantique et le chiffrement disque", 2026-12-05 |
+| [mlkem-native](https://github.com/pq-code-package/mlkem-native) (ML-KEM, FIPS 203) | v2.1.0, commit `4d69d6b0358e` | Apache-2.0 OR ISC OR MIT (**MIT**) | `third_party/mlkem-native/` | same |
+| [Monocypher](https://monocypher.org) (X25519, Argon2id, BLAKE2b, ChaCha20) | 4.0.3, commit `ab2b16dd619a` | BSD-2-Clause OR CC0-1.0 (**BSD-2-Clause**) | `third_party/monocypher/` | same |
 
-**Policy (recommendation, 2026-12-04):** no third-party code by default. A component is considered only if it is large, well isolated, would take years to rewrite, and has a compatible licence. Candidates to evaluate when their phase starts: DXVK and VKD3D-Proton (graphics translation, Phase 5) and an ACPI interpreter such as ACPICA or uACPI (Phase 6). Each one still needs approval and a row in the table above.
+**Why these.** The maintainer asked for a proven, maintained library that already implements the post-quantum standards rather than home-made post-quantum code. Candidates were weighed for (1) licence compatibility with *both* GPL-2.0-or-later and LGPL-2.1-or-later, (2) running freestanding in the UEFI shim, the loader and the kernel (no libc, no allocator, no threads), (3) assurance and maintenance:
+
+- **mldsa-native / mlkem-native** (PQ Code Package, Linux Foundation): the ML-DSA/ML-KEM code also used by AWS-LC and liboqs; constant-time by design and tested for it, the C code proved free of memory and type errors with CBMC (the assembly backends, not used by OnoOS, also have HOL-Light correctness proofs), tested against the NIST ACVP vectors. Plain C99, no libc beyond `memcpy`/`memset`, custom allocator and RNG hooks. Licence choice includes MIT, compatible with both OnoOS licences.
+- **Monocypher**: small, audited (Cure53, 2020), constant time, no dependencies. Supplies X25519 (hybrid key exchange), Argon2id (disk passphrase KDF), BLAKE2b and ChaCha20 (random generator).
+- **Not chosen:** OpenSSL 3.5+ / AWS-LC / BoringSSL (Apache-2.0 or OpenSSL licences: Apache-2.0 is incompatible with GPL-2.0, and they need a C library, threads and an allocator in the kernel); wolfSSL (GPL-3.0-or-later or commercial: would force the kernel to GPL-3.0); mbedTLS / TF-PSA-Crypto (no stable release with ML-KEM and ML-DSA when checked, 2026-12); liboqs (MIT, but its ML-KEM/ML-DSA are the same PQ Code Package sources wrapped in a larger library with a libc dependency); Rustls (Rust: no Rust toolchain in OnoOS yet).
+
+**How they are vendored.** Only the library directories are copied (`mldsa/`, `mlkem/`, `src/monocypher.*`), unchanged, without the native assembly backends (the kernel is built without SSE/AVX; the portable C backend is used everywhere). The OnoOS configuration (`kernel/crypto/onoos_*_config.h`) plugs in the OnoOS allocator, random generator and zeroisation. To update a component: copy the new release over the directory, update the table, rerun `tools/crypto-test.sh` and the boot test (the known-answer tests in `kernel/crypto/crtest.c` must still pass).
+
+**Policy (recommendation, 2026-12-04):** no third-party code by default, except where writing it ourselves would be less safe (cryptography, see above). A component is considered only if it is large, well isolated, would take years to rewrite, and has a compatible licence. Candidates to evaluate when their phase starts: DXVK and VKD3D-Proton (graphics translation, Phase 5) and an ACPI interpreter such as ACPICA or uACPI (Phase 6). Each one still needs approval and a row in the table above.
 
 **Wine DLLs.** Wine is LGPL-2.1-or-later, so its code is licence-compatible with `dll/`. Reusing it would still be an **exception to the clean-room rule** (OnoOS is written from scratch, see [CONTRIBUTING.md](../CONTRIBUTING.md#clean-room-and-provenance-policy)). **Recommendation: not imported**; Wine stays a reference for documentation and behaviour only.
 
 **Windows API headers.** OnoOS writes its own headers in `include/`. Microsoft SDK/WDK headers are never redistributed, and MinGW-w64 headers are not imported. Host toolchains (LLVM, CMake, Ninja, `xorriso`, `mtools`, QEMU, OVMF) are build tools used from outside the repository, not part of OnoOS.
 
-**Never allowed**, whatever the licence claims: Microsoft proprietary or leaked source code, trade secrets, redistributed Microsoft SDK/WDK headers or binaries, any GPL code in `dll/` or `include/`, and anywhere in the repository any code under a licence that is not compatible with GPL-2.0-or-later and LGPL-2.1-or-later (for example GPL-3.0-only, AGPL-3.0 or Apache-2.0, which would force the kernel onto GPL-3.0 only).
+**Never allowed**, whatever the licence claims: Microsoft proprietary or leaked source code, trade secrets, redistributed Microsoft SDK/WDK headers or binaries, any GPL code in `dll/` or `include/`, and anywhere in the repository any code under a licence that is not compatible with GPL-2.0-or-later and LGPL-2.1-or-later (for example GPL-3.0-only, AGPL-3.0 or Apache-2.0 alone, which would force the kernel onto GPL-3.0 only). A component offered under a choice of licences (such as "Apache-2.0 OR ISC OR MIT") is used under the compatible option, named in the table above; the texts of all the options stay in `LICENSES/` because REUSE requires them.
 
 ## 7. Why OnoOS does not import ReactOS code
 

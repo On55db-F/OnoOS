@@ -97,6 +97,9 @@ include_directories(
 
 configure_file(include/onoos/version.h.in ${CMAKE_BINARY_DIR}/include/onoos/version.h @ONLY)
 
+# Crypto provider (post-quantum signatures and KEMs, AES, Argon2id).
+include(cmake/crypto.cmake)
+
 # Code integrity: onosign, signing key, trust list, onoos_sign_image().
 include(cmake/signing.cmake)
 

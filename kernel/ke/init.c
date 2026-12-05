@@ -29,6 +29,7 @@ void KiRunMultiprocessorSelfTests(void);
 void ObRunSelfTests(void);
 void SeInitSystem(void);
 void SeRunSelfTests(void);
+const char *CrRunSelfTests(void (*Report)(bool Ok, const char *What));
 
 // System call fuzzing (test ISO only, see tools/syscall-fuzz.sh): when the
 // system files hold ONOFUZZ.EXE, it is run KI_FUZZ_ROUNDS times, each run a
@@ -310,6 +311,11 @@ static void KiPhase1Initialize(LOADER_BLOCK *Lb)
     // ACPI, PCI, storage, file systems, keyboard.
     IoInitSystem(Lb);
     MmInitializePagingFile();
+
+    // Crypto provider known-answer tests (docs/CRYPTOGRAPHY.md): code
+    // integrity and disk encryption rely on it, so a wrong answer is fatal.
+    KdPrint("\n");
+    CrRunSelfTests(KiSelfTestCheck);
 
     // Loadable drivers: only correctly signed images (docs/CODE-INTEGRITY.md).
     KdPrint("\n");

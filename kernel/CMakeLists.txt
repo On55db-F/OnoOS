@@ -69,15 +69,15 @@ add_executable(onokrnl
     ps/psapc.c
     rtl/string.c
     rtl/print.c
-    rtl/sha2.c
-    rtl/ed25519.c
     rtl/imgverify.c
     ci/ci.c
+    crypto/crenv.c
     mm/sysload.c
     io/ioload.c
     vid/fbcon.c
     vid/font.c
 )
+onoos_add_crypto(onokrnl)
 set_target_properties(onokrnl PROPERTIES OUTPUT_NAME "ONOKRNL" SUFFIX ".EXE")
 
 # Test build only: the local APIC's DISPATCH_LEVEL and APC_LEVEL self-IPIs
