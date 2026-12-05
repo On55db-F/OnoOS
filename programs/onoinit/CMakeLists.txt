@@ -16,3 +16,6 @@ target_link_options(onoinit PRIVATE
 add_dependencies(onoinit ntdll)
 # Relink when ntdll (and so its import library) changes.
 set_property(TARGET onoinit APPEND PROPERTY LINK_DEPENDS $<TARGET_FILE:ntdll>)
+
+# Stack protector support (__security_cookie, its check, the load configuration).
+target_link_libraries(onoinit PRIVATE onoos_gs)

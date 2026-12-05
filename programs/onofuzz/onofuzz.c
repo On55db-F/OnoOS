@@ -423,6 +423,22 @@ static void FillScratch(void)
         ((WCHAR *)(Scratch + 0x2000))[i] = Chance(80) ? (WCHAR)('A' + Below(26)) : (WCHAR)Rand();
     if (Gentle)
         ((WCHAR *)(Scratch + 0x2000))[0] = '\\';
+    if (Gentle && Chance(40)) {
+        // One of a few names every instance uses: the kernel runs two
+        // instances at once, so they race on the same named objects
+        // (create, open, set security, close) from two processors.
+        static const char Shared[] = "\\BaseNamedObjects\\OnoFuzz0";
+        WCHAR *Text = (WCHAR *)(Scratch + 0x2000);
+        uint16_t Chars = (uint16_t)(sizeof(Shared) - 1);
+        for (uint16_t i = 0; i < Chars; i++)
+            Text[i] = (WCHAR)Shared[i];
+        Text[Chars - 1] = (WCHAR)('0' + Below(4));
+        uint16_t Bytes = (uint16_t)(Chars * 2);
+        uint64_t Buffer = (uint64_t)Text;
+        memcpy(Scratch + 0x100, &Bytes, 2);
+        memcpy(Scratch + 0x102, &Bytes, 2);
+        memcpy(Scratch + 0x108, &Buffer, 8);
+    }
     memcpy(Before, Scratch, SCRATCH_SIZE);
 }
 
@@ -534,7 +550,7 @@ static bool IsKernelValue(uint64_t V)
 {
     bool Region = (V >= 0xFFFF800000000000ULL && V < 0xFFFF801000000000ULL) ||   // direct map, 64 GiB
                   (V >= 0xFFFFF00000000000ULL && V < 0xFFFFF01000000000ULL) ||   // system VA
-                  (V >= 0xFFFFF80000000000ULL && V < 0xFFFFF80010000000ULL);     // image
+                  (V >= 0xFFFFF80000000000ULL && V < 0xFFFFF88000000000ULL);     // image (KASLR: anywhere in its 512 GiB slot)
     if (!Region || (V & 7))
         return false;
     for (uint32_t i = 0; i < ARRAY_SIZE(KernelAddresses); i++)

@@ -472,6 +472,8 @@ NTSTATUS MmFreeVirtualMemory(KPROCESS *Process, void **BaseAddress, size_t *Regi
     if (!As || (FreeType != MEM_RELEASE && FreeType != MEM_DECOMMIT))
         return STATUS_INVALID_PARAMETER;
     uint64_t Base = (uint64_t)*BaseAddress, Size = *RegionSize;
+    if (Base > MM_HIGHEST_USER_ADDRESS || Size > MM_HIGHEST_USER_ADDRESS)
+        return STATUS_INVALID_PARAMETER;    // Base + Size below cannot wrap
 
     KIRQL Old;
     KeAcquireSpinLock(&As->Lock, &Old);
@@ -527,6 +529,8 @@ NTSTATUS MmProtectVirtualMemory(KPROCESS *Process, void **BaseAddress, size_t *R
     if (!ValidProtection(NewProtect))
         return STATUS_INVALID_PAGE_PROTECTION;
     uint64_t Base = (uint64_t)*BaseAddress;
+    if (Base > MM_HIGHEST_USER_ADDRESS || *RegionSize > MM_HIGHEST_USER_ADDRESS)
+        return STATUS_INVALID_PARAMETER;
     uint64_t Start = ALIGN_DOWN(Base, PAGE_SIZE);
     uint64_t End = ALIGN_UP(Base + *RegionSize, PAGE_SIZE);
     if (End <= Start)

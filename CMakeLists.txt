@@ -53,12 +53,17 @@ set(ONOOS_FREESTANDING_FLAGS
 #     random cookie per boot (kernel/ke/gs.c);
 #   - every local variable zeroed when not initialised: no kernel stack
 #     contents can leak through padding or forgotten fields.
+#   - no function may use more than 2 KiB of kernel stack (build error):
+#     large buffers go to the pool, so deep call chains cannot overflow the
+#     kernel stack (recursion is bounded by hand: see docs/HARDENING.md).
 # Not KCFI (-fsanitize=kcfi): its checks need a type hash in front of every
 # called function, which drivers built elsewhere (Windows drivers) never
 # have, and the kernel calls driver code through many callbacks.
 set(ONOOS_KERNEL_MITIGATION_FLAGS
     -fstack-protector-strong
     -ftrivial-auto-var-init=zero
+    -Wframe-larger-than=2048
+    -Werror=frame-larger-than
 )
 
 # Flags for user-mode images (ntdll, system DLLs, system programs). Unlike the
@@ -67,7 +72,7 @@ set(ONOOS_USER_FLAGS
     -ffreestanding
     -nostdlibinc
     -fno-builtin
-    -fno-stack-protector
+    -fstack-protector-strong
     -fno-strict-aliasing
     -mno-stack-arg-probe
     -Wall -Wextra -Werror=implicit-function-declaration

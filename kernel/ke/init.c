@@ -37,6 +37,8 @@ const char *CrRunSelfTests(void (*Report)(bool Ok, const char *What));
 // only a kernel STOP, a hang or kernel pool that the rounds leave behind
 // counts as a failure. Regular ISOs do not ship ONOFUZZ.EXE.
 #define KI_FUZZ_ROUNDS 6
+#define KI_FUZZ_INSTANCES 2
+
 static void KiRunSyscallFuzzer(void)
 {
     uint64_t InUseBefore = 0, InUseAfter = 0, Reserved, Count;
@@ -47,10 +49,15 @@ static void KiRunSyscallFuzzer(void)
             ExGetPoolStatistics(&InUseBefore, &Reserved, &Count);
             TagCount = ExGetPoolTagStatistics(Tags, ARRAY_SIZE(Tags));
         }
-        NTSTATUS Status = PsRunSystemProgram("ONOFUZZ.EXE");
+        // Two instances at once: they share a few object names, so their
+        // calls race with each other on different processors.
+        NTSTATUS Statuses[KI_FUZZ_INSTANCES];
+        NTSTATUS Status = PsRunSystemPrograms("ONOFUZZ.EXE", KI_FUZZ_INSTANCES, Statuses);
         if (Status == STATUS_OBJECT_NAME_NOT_FOUND)
             return;   // not a fuzzing ISO
-        KdPrint("fuzz: round %d of %d ended with status 0x%08x\n", Round + 1, KI_FUZZ_ROUNDS, (unsigned)Status);
+        for (int i = 0; i < KI_FUZZ_INSTANCES; i++)
+            KdPrint("fuzz: round %d of %d, instance %d ended with status 0x%08x\n", Round + 1, KI_FUZZ_ROUNDS, i + 1,
+                    (unsigned)Statuses[i]);
     }
     ExGetPoolStatistics(&InUseAfter, &Reserved, &Count);
     uint32_t AfterCount = ExGetPoolTagStatistics(TagsAfter, ARRAY_SIZE(TagsAfter));

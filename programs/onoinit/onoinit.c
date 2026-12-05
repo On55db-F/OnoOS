@@ -981,7 +981,16 @@ static bool CheckMitigations(void)
         Print("onoinit: UMIP emulation returned unexpected values\n");
         return false;
     }
-    return true;
+    // The loader gave this image's /GS cookie a random value (dll/gs/gs.c).
+    extern uint64_t __security_cookie;
+    Print("onoinit: stack cookie %s\n", __security_cookie != 0x00002B992DDFA232ULL ? "randomised" : "NOT randomised");
+    if (__security_cookie == 0x00002B992DDFA232ULL)
+        return false;
+    // A function with a local array is checked on return: the check passes.
+    volatile char Buffer[32];
+    for (unsigned i = 0; i < sizeof(Buffer); i++)
+        Buffer[i] = (char)i;
+    return Buffer[31] == 31;
 }
 
 NTSTATUS NtProcessStartup(ONOOS_PEB *Peb)

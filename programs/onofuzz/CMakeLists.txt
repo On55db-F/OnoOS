@@ -16,3 +16,6 @@ target_link_options(onofuzz PRIVATE
 )
 add_dependencies(onofuzz ntdll)
 set_property(TARGET onofuzz APPEND PROPERTY LINK_DEPENDS $<TARGET_FILE:ntdll>)
+
+# Stack protector support (__security_cookie, its check, the load configuration).
+target_link_libraries(onofuzz PRIVATE onoos_gs)

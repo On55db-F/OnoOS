@@ -27,3 +27,6 @@ target_link_options(ntdll PRIVATE
 )
 set_property(TARGET ntdll APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/ntdll.def)
 set_property(TARGET ntdll APPEND PROPERTY ADDITIONAL_CLEAN_FILES ${ONOOS_NTDLL_IMPLIB})
+
+# Stack protector support (__security_cookie, its check, the load configuration).
+target_link_libraries(ntdll PRIVATE onoos_gs)

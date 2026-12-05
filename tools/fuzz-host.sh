@@ -7,6 +7,13 @@
 # compiled unchanged for the host; tests/fuzz/host_stubs.c stands in for
 # the pool, locks and user-memory copies.
 #   tools/fuzz-host.sh [seconds-per-target] [build-dir]   (0 seconds: build only)
+#   tools/fuzz-host.sh replay [build-dir]   run every input of the corpus once
+#   tools/fuzz-host.sh merge [build-dir]    add the new coverage found by earlier
+#                                           runs to the corpus (minimised)
+# The corpus kept in the repository (tests/fuzz/corpus/<target>: valid inputs
+# and the edge cases the fuzzers found) is replayed before every run, so a
+# change to the security structures or Rtl* is checked against all of them
+# at once; CI does the same.
 # Needs clang and the compiler-rt fuzzer runtime (Ubuntu: libclang-rt-18-dev).
 # A crash leaves its input in BUILD/crash-* and the script fails; replay it
 # with BUILD/<target> BUILD/crash-<id>.
@@ -68,14 +75,46 @@ build_crypto fuzz_imgsig tests/fuzz/fuzz_imgsig.c kernel/rtl/imgverify.c kernel/
 
 if [ "$SECONDS_PER_TARGET" = 0 ]; then echo "fuzz-host: built in $OUT"; exit 0; fi
 
+TARGETS="fuzz_security fuzz_rtlsec fuzz_imgsig"
+CORPUS="$PWD/tests/fuzz/corpus"
+export ASAN_OPTIONS=detect_leaks=1:abort_on_error=0
+
+# Every input of the repository corpus, once (also the first step of a run).
+replay() {
+    local failed=0
+    for target in $TARGETS; do
+        mkdir -p "$CORPUS/$target"
+        local n; n=$(find "$CORPUS/$target" -type f | wc -l)
+        echo "fuzz-host: replaying $n inputs of $target"
+        if ! (cd "$OUT" && "./$target" -runs=0 -max_len=4096 -timeout=10 "$CORPUS/$target" > "replay-$target.log" 2>&1); then
+            tail -40 "$OUT/replay-$target.log"
+            failed=1
+        fi
+    done
+    return "$failed"
+}
+
+if [ "$SECONDS_PER_TARGET" = replay ]; then
+    replay && echo "fuzz-host: replay PASS" && exit 0
+    echo "fuzz-host: replay FAIL" >&2; exit 1
+fi
+if [ "$SECONDS_PER_TARGET" = merge ]; then
+    for target in $TARGETS; do
+        mkdir -p "$CORPUS/$target" "$OUT/corpus-$target"
+        (cd "$OUT" && "./$target" -merge=1 -max_len=4096 -timeout=10 "$CORPUS/$target" "corpus-$target" 2>&1 | tail -3)
+    done
+    echo "fuzz-host: corpus now $(find "$CORPUS" -type f | wc -l) files, $(du -sh "$CORPUS" | cut -f1)"
+    exit 0
+fi
+
 status=0
-for target in fuzz_security fuzz_rtlsec fuzz_imgsig; do
+replay || status=1
+for target in $TARGETS; do
     mkdir -p "$OUT/corpus-$target"
     echo "fuzz-host: running $target for ${SECONDS_PER_TARGET}s"
     if ! (cd "$OUT" && ASAN_OPTIONS=detect_leaks=1:abort_on_error=0 \
           "./$target" -max_total_time="$SECONDS_PER_TARGET" -max_len=4096 -timeout=10 \
-          -print_final_stats=1 "corpus-$target" $( [ -d "$ROOT/tests/fuzz/corpus/$target" ] && echo "$ROOT/tests/fuzz/corpus/$target") \
-          2>&1 | tail -25); then
+          -print_final_stats=1 "corpus-$target" "$CORPUS/$target" 2>&1 | tail -25); then
         status=1
     fi
     if ls "$OUT"/crash-* "$OUT"/leak-* "$OUT"/timeout-* >/dev/null 2>&1; then status=1; fi
