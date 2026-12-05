@@ -30,6 +30,8 @@ void ObRunSelfTests(void);
 void SeInitSystem(void);
 void SeRunSelfTests(void);
 const char *CrRunSelfTests(void (*Report)(bool Ok, const char *What));
+void CrSetBootEntropy(const uint8_t *Seed, size_t Length);   // crypto/crenv.c
+void CrZeroize(void *Buffer, size_t Length);
 
 // System call fuzzing (test ISO only, see tools/syscall-fuzz.sh): when the
 // system files hold ONOFUZZ.EXE, it is run KI_FUZZ_ROUNDS times, each run a
@@ -315,14 +317,19 @@ static void KiPhase1Initialize(LOADER_BLOCK *Lb)
 
     RunSelfTests();
 
+    // Crypto provider known-answer tests (docs/CRYPTOGRAPHY.md): code
+    // integrity and disk encryption rely on it, so a wrong answer is fatal.
+    // Before the I/O system: encrypted volumes use it.
+    if (Lb->BootFlags & LB_BOOT_ENTROPY)
+        CrSetBootEntropy(Lb->BootEntropy, sizeof(Lb->BootEntropy));
+    CrZeroize(Lb->BootEntropy, sizeof(Lb->BootEntropy));
+    KdPrint("\n");
+    CrRunSelfTests(KiSelfTestCheck);
+    KdPrint("ke: firmware Secure Boot %s\n", Lb->BootFlags & LB_BOOT_SECURE_BOOT ? "enforced" : "off");
+
     // ACPI, PCI, storage, file systems, keyboard.
     IoInitSystem(Lb);
     MmInitializePagingFile();
-
-    // Crypto provider known-answer tests (docs/CRYPTOGRAPHY.md): code
-    // integrity and disk encryption rely on it, so a wrong answer is fatal.
-    KdPrint("\n");
-    CrRunSelfTests(KiSelfTestCheck);
 
     // Loadable drivers: only correctly signed images (docs/CODE-INTEGRITY.md).
     KdPrint("\n");

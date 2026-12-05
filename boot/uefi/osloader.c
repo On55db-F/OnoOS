@@ -22,6 +22,9 @@
 #include <onoos/version.h>
 #include <onoos/citrust.h>   // generated trust list (cmake/signing.cmake)
 #include "crenv.h"
+#include <onoos/cr.h>
+
+void OnoUnlockVolumes(EFI_SYSTEM_TABLE *SystemTable, LOADER_BLOCK *Lb);   // volunlock.c
 
 void *memset(void *Dest, int Value, size_t Count);
 void *memcpy(void *Dest, const void *Src, size_t Count);
@@ -545,6 +548,7 @@ EFI_STATUS EFIAPI OnoLoaderMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *System
     LOADER_BLOCK *Lb = AllocPages(PAGES(sizeof(LOADER_BLOCK)), EfiLoaderData);
     if (!Lb)
         return Fail(L"out of memory", EFI_OUT_OF_RESOURCES);
+    memset(Lb, 0, sizeof(*Lb));
     Lb->Signature = ONOOS_LOADER_BLOCK_SIGNATURE;
     Lb->Version = ONOOS_LOADER_BLOCK_VERSION;
     Lb->Size = sizeof(LOADER_BLOCK);
@@ -555,6 +559,26 @@ EFI_STATUS EFIAPI OnoLoaderMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *System
     GetAcpiRsdp(Lb);
     GetCommandLine(Lb);
     LoadBootFiles(Lb);
+
+    // Firmware Secure Boot state, for the kernel's information.
+    {
+        static const EFI_GUID Global = EFI_GLOBAL_VARIABLE_GUID;
+        uint8_t Sb = 0, Setup = 1;
+        UINTN Size = 1;
+        if (gST->RuntimeServices &&
+            !EFI_ERROR(gST->RuntimeServices->GetVariable(L"SecureBoot", &Global, NULL, &Size, &Sb)) && Size == 1) {
+            Size = 1;
+            gST->RuntimeServices->GetVariable(L"SetupMode", &Global, NULL, &Size, &Setup);
+            if (Sb == 1 && Setup == 0)
+                Lb->BootFlags |= LB_BOOT_SECURE_BOOT;
+        }
+    }
+    // Seed material for the kernel's random generator (firmware RNG and
+    // RDRAND, through the loader's own generator).
+    if (CrRandomBytes(Lb->BootEntropy, sizeof(Lb->BootEntropy)) == CR_OK)
+        Lb->BootFlags |= LB_BOOT_ENTROPY;
+    // Encrypted volumes: key files and passphrases (docs/DISK-ENCRYPTION.md).
+    OnoUnlockVolumes(gST, Lb);
 
     // A first memory map, to size the page tables and the final map buffer.
     UINTN MapSize = 0, MapKey, DescSize;

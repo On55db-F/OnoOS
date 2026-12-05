@@ -181,6 +181,9 @@ jobs:
       - name: UEFI Secure Boot test (enrolled keys, signed and unsigned shim, tampered loader)
         run: tools/secureboot-test.sh build 240
 
+      - name: Disk encryption test (key file, passphrase, recovery code, wrong passphrase)
+        run: FDE_TEST_LOGS=build tools/fde-test.sh build 300
+
       - name: Checksums
         if: always()
         run: |
@@ -208,6 +211,7 @@ jobs:
             build/*-serial.log
             build/*-screen.ppm
             build/io-test-*.log
+            build/fde-test-*.log
             build/syscall-fuzz-serial.log
             build-lazy/*-serial.log
           if-no-files-found: ignore

@@ -49,7 +49,7 @@ loader, the kernel and the host tools (`onosign`, `onovol`), so a signature
 | Function | Algorithms |
 | --- | --- |
 | `CrSignatureVerify`, `CrSignatureSign` (host tools) | Ed25519 (RFC 8032), ML-DSA-65, ML-DSA-87 (FIPS 204) |
-| `CrKemKeyPair`, `CrKemEncapsulate`, `CrKemDecapsulate` | ML-KEM-768, ML-KEM-1024 (FIPS 203), X25519MLKEM768 |
+| `CrKemKeyPair`, `CrKemKeyPairFromSeed`, `CrKemEncapsulate`, `CrKemDecapsulate` | ML-KEM-768, ML-KEM-1024 (FIPS 203), X25519MLKEM768, X25519MLKEM1024 (storage, recovery keys) |
 | `CrXtsEncrypt`, `CrXtsDecrypt` | XTS-AES-256 (IEEE 1619-2018, SP 800-38E) |
 | `CrAesKeyWrap`, `CrAesKeyUnwrap` | AES-256 key wrap (RFC 3394, SP 800-38F) |
 | `CrArgon2id` | Argon2id (RFC 9106) |
@@ -101,10 +101,15 @@ When OnoOS gets TLS (Schannel-compatible user-mode provider) and a VPN:
 - The user-mode crypto DLL (BCrypt/NCrypt-compatible) will reuse the vendored
   libraries (permissive licences) behind an LGPL-2.1-or-later dispatch layer.
 
-## 6. Roadmap
+## 6. Where it is used, and what is next
 
-Done in this change: provider, algorithm registry, boot-time tests. Next:
-hybrid Ed25519 + ML-DSA-65 image signatures (`ONOSIGv2`), the ML-DSA boot shim
-for secure boot, disk encryption (XTS-AES-256, Argon2id, ML-KEM recovery key).
-See [CODE-INTEGRITY.md](CODE-INTEGRITY.md) and [DISK-ENCRYPTION.md](DISK-ENCRYPTION.md)
-as they land.
+- Hybrid Ed25519 + ML-DSA-65 signatures (`ONOSIGv2`) on the loader, kernel
+  and drivers: [CODE-INTEGRITY.md](CODE-INTEGRITY.md).
+- ML-DSA-verifying boot shim under UEFI Secure Boot: [SECURE-BOOT.md](SECURE-BOOT.md).
+- Disk encryption (XTS-AES-256; Argon2id passphrases, key files, two factors,
+  X25519MLKEM1024 recovery codes and escrow): [DISK-ENCRYPTION.md](DISK-ENCRYPTION.md).
+
+Next: a constant-time bitsliced AES for processors without AES-NI; LMS/XMSS
+verification (ids reserved) for firmware-grade signatures; the TLS 1.3 / VPN
+stack with X25519MLKEM768 once there is a network stack; an OS keystore and
+password manager on top of the volume format (AES-256, Argon2id).

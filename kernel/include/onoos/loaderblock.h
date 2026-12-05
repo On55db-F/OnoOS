@@ -11,7 +11,7 @@
 #include <stdint.h>
 
 #define ONOOS_LOADER_BLOCK_SIGNATURE 0x4B4C424F4E4F4E4FULL  // "ONONOBLK"
-#define ONOOS_LOADER_BLOCK_VERSION   2
+#define ONOOS_LOADER_BLOCK_VERSION   3
 
 // Virtual memory layout set up by the loader and kept by the kernel.
 #define ONOOS_DIRECT_MAP_BASE  0xFFFF800000000000ULL  // all RAM, PML4 slot 256
@@ -65,6 +65,16 @@ typedef struct {
 #define LB_BOOT_FILE_NAME_LENGTH 32
 #define LB_MAX_BOOT_FILES        16
 
+// Encrypted volumes unlocked by the loader (docs/DISK-ENCRYPTION.md).
+#define LB_MAX_VOLUME_KEYS 8
+typedef struct {
+    uint8_t VolumeId[16];
+    uint8_t MasterKey[64];      // XTS-AES-256 K1 || K2
+} LB_VOLUME_KEY;
+
+#define LB_BOOT_SECURE_BOOT  0x00000001u   // firmware Secure Boot enforced
+#define LB_BOOT_ENTROPY      0x00000002u   // BootEntropy is filled
+
 typedef struct {
     char     Name[LB_BOOT_FILE_NAME_LENGTH];  // upper case, e.g. "NTDLL.DLL"
     uint64_t PhysicalBase;                    // page aligned
@@ -98,6 +108,13 @@ typedef struct {
     uint64_t BootFiles;         // physical address of LB_BOOT_FILE[BootFileCount]
     uint32_t BootFileCount;
     uint32_t Reserved2;
+
+    // Version 3.
+    uint64_t VolumeKeys;        // physical address of LB_VOLUME_KEY[VolumeKeyCount], 0 if none;
+                                // the kernel copies and then wipes them
+    uint32_t VolumeKeyCount;
+    uint32_t BootFlags;         // LB_BOOT_*
+    uint8_t  BootEntropy[64];   // from the firmware RNG / RDRAND, wiped by the kernel after use
 } LOADER_BLOCK;
 
 #endif

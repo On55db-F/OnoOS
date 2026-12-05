@@ -21,7 +21,7 @@ mkdir -p "$OUT"
     -Iinclude -Ikernel/include -Ikernel/crypto \
     -Ithird_party/mldsa-native/mldsa -Ithird_party/mlkem-native/mlkem -Ithird_party/monocypher/src \
     -o "$OUT/crypto_test" \
-    tests/crypto/crypto_test.c kernel/crypto/crcore.c kernel/crypto/crpk.c kernel/crypto/craes.c \
+    tests/crypto/crypto_test.c kernel/crypto/crcore.c kernel/crypto/crpk.c kernel/crypto/craes.c kernel/crypto/crvol.c \
     kernel/crypto/crtest.c kernel/crypto/mldsa.c kernel/crypto/mlkem.c kernel/rtl/sha2.c kernel/rtl/ed25519.c \
     third_party/monocypher/src/monocypher.c tools/common/crenv_host.c
 "$OUT/crypto_test"

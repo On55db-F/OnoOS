@@ -10,6 +10,7 @@ set(ONOOS_CRYPTO_SOURCES
     ${CMAKE_SOURCE_DIR}/kernel/crypto/crcore.c
     ${CMAKE_SOURCE_DIR}/kernel/crypto/crpk.c
     ${CMAKE_SOURCE_DIR}/kernel/crypto/craes.c
+    ${CMAKE_SOURCE_DIR}/kernel/crypto/crvol.c
     ${CMAKE_SOURCE_DIR}/kernel/crypto/crtest.c
     ${CMAKE_SOURCE_DIR}/kernel/crypto/mldsa.c
     ${CMAKE_SOURCE_DIR}/kernel/crypto/mlkem.c

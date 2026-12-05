@@ -318,7 +318,10 @@ static bool CheckFiles(void)
     // Data files on the test disk.
     Status = OpenFile(&File, u"\\Device\\Harddisk0\\Partition1\\ONOMAP.DAT",
                       FILE_GENERIC_READ | FILE_GENERIC_WRITE);
-    if (Status == STATUS_OBJECT_PATH_NOT_FOUND || Status == STATUS_OBJECT_NAME_NOT_FOUND) {
+    // No such disk, or a partition no file system recognises (for example a
+    // locked encrypted volume): nothing to write to.
+    if (Status == STATUS_OBJECT_PATH_NOT_FOUND || Status == STATUS_OBJECT_NAME_NOT_FOUND ||
+        Status == STATUS_UNRECOGNIZED_VOLUME) {
         Print("onoinit: files: handles, reads, image sections work (no test disk: writes not tested)\n");
         return true;
     }

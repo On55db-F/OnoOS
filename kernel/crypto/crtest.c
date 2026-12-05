@@ -352,25 +352,39 @@ static void TestMlKem(void)
     Report(Ok, "crypto: ML-KEM-1024 (known answer)");
     CrFree(Mem, Need);
 
-    // Hybrid X25519MLKEM768 round trip with fresh keys.
-    size_t HNeed = ONO_X25519_ML_KEM_768_PUBLIC_KEY_SIZE + ONO_ML_KEM_768_SECRET_KEY_SIZE + 32 +
-                   ONO_X25519_ML_KEM_768_CIPHERTEXT_SIZE + 128;
+    // Hybrid round trips with fresh keys, and the seeded key pair of the
+    // 1024 hybrid (disk recovery keys): same seed, same key pair.
+    size_t HNeed = 2 * ONO_X25519_ML_KEM_1024_PUBLIC_KEY_SIZE + ONO_X25519_ML_KEM_1024_SECRET_KEY_SIZE +
+                   ONO_X25519_ML_KEM_1024_CIPHERTEXT_SIZE + 128;
     Mem = CrAllocate(HNeed);
     if (!Mem) {
         Report(false, "crypto: memory for the hybrid KEM test");
         return;
     }
-    uint8_t *HPk = Mem, *HSk = HPk + ONO_X25519_ML_KEM_768_PUBLIC_KEY_SIZE;
-    uint8_t *HCt = HSk + ONO_ML_KEM_768_SECRET_KEY_SIZE + 32, *A = HCt + ONO_X25519_ML_KEM_768_CIPHERTEXT_SIZE;
+    uint8_t *HPk = Mem, *HPk2 = HPk + ONO_X25519_ML_KEM_1024_PUBLIC_KEY_SIZE;
+    uint8_t *HSk = HPk2 + ONO_X25519_ML_KEM_1024_PUBLIC_KEY_SIZE;
+    uint8_t *HCt = HSk + ONO_X25519_ML_KEM_1024_SECRET_KEY_SIZE, *A = HCt + ONO_X25519_ML_KEM_1024_CIPHERTEXT_SIZE;
     uint8_t *B = A + 64;
-    Ok = CrKemKeyPair(ONO_ALG_X25519_ML_KEM_768, HPk, ONO_X25519_ML_KEM_768_PUBLIC_KEY_SIZE, HSk,
-                      ONO_ML_KEM_768_SECRET_KEY_SIZE + 32) == CR_OK &&
-         CrKemEncapsulate(ONO_ALG_X25519_ML_KEM_768, HPk, ONO_X25519_ML_KEM_768_PUBLIC_KEY_SIZE, HCt,
-                          ONO_X25519_ML_KEM_768_CIPHERTEXT_SIZE, A, 64) == CR_OK &&
-         CrKemDecapsulate(ONO_ALG_X25519_ML_KEM_768, HSk, ONO_ML_KEM_768_SECRET_KEY_SIZE + 32, HCt,
-                          ONO_X25519_ML_KEM_768_CIPHERTEXT_SIZE, B, 64) == CR_OK &&
+    static const ONO_CRYPT_ALG Hybrids[] = { ONO_ALG_X25519_ML_KEM_768, ONO_ALG_X25519_ML_KEM_1024 };
+    for (int h = 0; h < 2; h++) {
+        const CR_ALG_INFO *I = CrGetAlgorithmInfo(Hybrids[h]);
+        Ok = I && CrKemKeyPair(Hybrids[h], HPk, I->PublicKeySize, HSk, I->SecretKeySize) == CR_OK &&
+             CrKemEncapsulate(Hybrids[h], HPk, I->PublicKeySize, HCt, I->OutputSize, A, 64) == CR_OK &&
+             CrKemDecapsulate(Hybrids[h], HSk, I->SecretKeySize, HCt, I->OutputSize, B, 64) == CR_OK &&
+             Equal(A, B, 64);
+        Report(Ok, h == 0 ? "crypto: X25519MLKEM768 hybrid key exchange round trip"
+                          : "crypto: X25519MLKEM1024 hybrid key exchange round trip");
+    }
+    const CR_ALG_INFO *I = CrGetAlgorithmInfo(ONO_ALG_X25519_ML_KEM_1024);
+    Ok = CrKemKeyPairFromSeed(ONO_ALG_X25519_ML_KEM_1024, Seed, HPk, I->PublicKeySize, HSk, I->SecretKeySize) ==
+             CR_OK &&
+         CrKemKeyPairFromSeed(ONO_ALG_X25519_ML_KEM_1024, Seed, HPk2, I->PublicKeySize, HSk, I->SecretKeySize) ==
+             CR_OK &&
+         Equal(HPk, HPk2, I->PublicKeySize) &&
+         CrKemEncapsulate(ONO_ALG_X25519_ML_KEM_1024, HPk, I->PublicKeySize, HCt, I->OutputSize, A, 64) == CR_OK &&
+         CrKemDecapsulate(ONO_ALG_X25519_ML_KEM_1024, HSk, I->SecretKeySize, HCt, I->OutputSize, B, 64) == CR_OK &&
          Equal(A, B, 64);
-    Report(Ok, "crypto: X25519MLKEM768 hybrid key exchange round trip");
+    Report(Ok, "crypto: X25519MLKEM1024 key pair from a seed (recovery keys)");
     CrFree(Mem, HNeed);
 }
 

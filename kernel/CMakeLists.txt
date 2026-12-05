@@ -119,6 +119,7 @@ target_sources(onokrnl PRIVATE
     hal/pci.c
     io/iomgr.c
     io/partition.c
+    io/volcrypt.c
     io/file.c
     io/filesvc.c
     io/console.c

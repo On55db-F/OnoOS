@@ -129,11 +129,18 @@ CR_STATUS CrSignatureSign(ONO_CRYPT_ALG Alg, const uint8_t *SecretKey, size_t Se
 
 // ---------------------------------------------------------------------------
 // Key encapsulation: ML-KEM-768, ML-KEM-1024, X25519MLKEM768 (hybrid, the TLS
-// 1.3 / VPN default; shared secret = ML-KEM secret || X25519 secret, 64 bytes).
+// 1.3 / VPN default; shared secret = ML-KEM secret || X25519 secret, 64 bytes)
+// and X25519MLKEM1024 (same construction, category 5, for keys that protect
+// stored data for years, such as disk recovery keys).
 // ---------------------------------------------------------------------------
 
 CR_STATUS CrKemKeyPair(ONO_CRYPT_ALG Alg, uint8_t *PublicKey, size_t PublicKeySize,
                        uint8_t *SecretKey, size_t SecretKeySize);
+// The same key pair every time from a 32-byte seed (HKDF-SHA-512 expands it
+// to the FIPS 203 d || z and the X25519 secret): the seed is then the only
+// secret to keep, e.g. a disk recovery code.
+CR_STATUS CrKemKeyPairFromSeed(ONO_CRYPT_ALG Alg, const uint8_t Seed[32], uint8_t *PublicKey,
+                               size_t PublicKeySize, uint8_t *SecretKey, size_t SecretKeySize);
 CR_STATUS CrKemEncapsulate(ONO_CRYPT_ALG Alg, const uint8_t *PublicKey, size_t PublicKeySize,
                            uint8_t *Ciphertext, size_t CiphertextSize, uint8_t *SharedSecret, size_t SecretSize);
 CR_STATUS CrKemDecapsulate(ONO_CRYPT_ALG Alg, const uint8_t *SecretKey, size_t SecretKeySize,

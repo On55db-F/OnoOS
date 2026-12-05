@@ -107,6 +107,7 @@ include(cmake/crypto.cmake)
 
 # Code integrity: onosign, signing key, trust list, onoos_sign_image().
 include(cmake/signing.cmake)
+include(cmake/volume.cmake)
 
 add_subdirectory(boot)
 add_subdirectory(kernel)

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // Public-key algorithms behind one dispatch: signatures (Ed25519, ML-DSA-65,
-// ML-DSA-87) and key encapsulation (ML-KEM-768, ML-KEM-1024, X25519MLKEM768).
+// ML-DSA-87) and key encapsulation (ML-KEM-768, ML-KEM-1024, X25519MLKEM768, X25519MLKEM1024).
 // Every length is checked against the algorithm before any byte is read.
 
 #include <onoos/cr.h>
@@ -152,9 +152,31 @@ static bool KemSizes(ONO_CRYPT_ALG Alg, size_t PublicKeySize, size_t SecretKeySi
            (SecretSize == (size_t)-1 || SecretSize == I->SharedSecretSize);
 }
 
-static bool IsKem(ONO_CRYPT_ALG Alg)
+// ML-KEM part of each KEM: parameter set and sizes. The hybrids put the
+// ML-KEM part first and the X25519 part (32 bytes) after it, in keys,
+// ciphertexts and shared secrets (as X25519MLKEM768 does in TLS).
+typedef struct {
+    int Level;                 // 768 or 1024
+    bool Hybrid;               // + X25519
+    size_t Pk, Sk, Ct;         // ML-KEM sizes
+} KEM_SHAPE;
+
+static bool KemShape(ONO_CRYPT_ALG Alg, KEM_SHAPE *S)
 {
-    return Alg == ONO_ALG_ML_KEM_768 || Alg == ONO_ALG_ML_KEM_1024 || Alg == ONO_ALG_X25519_ML_KEM_768;
+    switch (Alg) {
+    case ONO_ALG_ML_KEM_768:
+    case ONO_ALG_X25519_ML_KEM_768:
+        *S = (KEM_SHAPE){ 768, Alg == ONO_ALG_X25519_ML_KEM_768, ONO_ML_KEM_768_PUBLIC_KEY_SIZE,
+                          ONO_ML_KEM_768_SECRET_KEY_SIZE, ONO_ML_KEM_768_CIPHERTEXT_SIZE };
+        return true;
+    case ONO_ALG_ML_KEM_1024:
+    case ONO_ALG_X25519_ML_KEM_1024:
+        *S = (KEM_SHAPE){ 1024, Alg == ONO_ALG_X25519_ML_KEM_1024, ONO_ML_KEM_1024_PUBLIC_KEY_SIZE,
+                          ONO_ML_KEM_1024_SECRET_KEY_SIZE, ONO_ML_KEM_1024_CIPHERTEXT_SIZE };
+        return true;
+    default:
+        return false;
+    }
 }
 
 // RFC 7748 section 6.1: an all-zero X25519 output means the peer sent a
@@ -167,73 +189,80 @@ static bool X25519Ok(const uint8_t Shared[32])
     return Acc != 0;
 }
 
-CR_STATUS CrKemKeyPair(ONO_CRYPT_ALG Alg, uint8_t *PublicKey, size_t PublicKeySize,
-                       uint8_t *SecretKey, size_t SecretKeySize)
+// Coins = ML-KEM d || z (64 bytes), then the X25519 secret (32) for hybrids.
+static CR_STATUS KemKeyPairFromCoins(ONO_CRYPT_ALG Alg, const uint8_t Coins[96], uint8_t *PublicKey,
+                                     size_t PublicKeySize, uint8_t *SecretKey, size_t SecretKeySize)
 {
-    if (!IsKem(Alg))
+    KEM_SHAPE S;
+    if (!KemShape(Alg, &S))
         return CR_NOT_SUPPORTED;
     if (!KemSizes(Alg, PublicKeySize, SecretKeySize, (size_t)-1, (size_t)-1))
         return CR_INVALID_PARAMETER;
-    int Rc;
-    switch (Alg) {
-    case ONO_ALG_ML_KEM_768:
-        Rc = OnoMlkem768_keypair(PublicKey, SecretKey);
-        break;
-    case ONO_ALG_ML_KEM_1024:
-        Rc = OnoMlkem1024_keypair(PublicKey, SecretKey);
-        break;
-    default: {   // X25519MLKEM768: pk = ML-KEM pk || X25519 pk, sk = ML-KEM sk || X25519 sk
-        Rc = OnoMlkem768_keypair(PublicKey, SecretKey);
-        if (Rc == 0) {
-            uint8_t *XSecret = SecretKey + ONO_ML_KEM_768_SECRET_KEY_SIZE;
-            if (CrRandomBytes(XSecret, 32) != CR_OK)
-                Rc = -1;
-            else
-                crypto_x25519_public_key(PublicKey + ONO_ML_KEM_768_PUBLIC_KEY_SIZE, XSecret);
-        }
-        break;
-    }
+    int Rc = S.Level == 768 ? OnoMlkem768_keypair_derand(PublicKey, SecretKey, Coins)
+                            : OnoMlkem1024_keypair_derand(PublicKey, SecretKey, Coins);
+    if (Rc == 0 && S.Hybrid) {
+        uint8_t *XSecret = SecretKey + S.Sk;
+        for (int i = 0; i < 32; i++)
+            XSecret[i] = Coins[64 + i];
+        crypto_x25519_public_key(PublicKey + S.Pk, XSecret);
     }
     if (Rc != 0) {
         CrZeroize(SecretKey, SecretKeySize);
-        return CR_NO_ENTROPY;
+        return CR_INVALID_PARAMETER;
     }
     return CR_OK;
+}
+
+CR_STATUS CrKemKeyPair(ONO_CRYPT_ALG Alg, uint8_t *PublicKey, size_t PublicKeySize,
+                       uint8_t *SecretKey, size_t SecretKeySize)
+{
+    uint8_t Coins[96];
+    if (CrRandomBytes(Coins, sizeof(Coins)) != CR_OK)
+        return CR_NO_ENTROPY;
+    CR_STATUS St = KemKeyPairFromCoins(Alg, Coins, PublicKey, PublicKeySize, SecretKey, SecretKeySize);
+    CrZeroize(Coins, sizeof(Coins));
+    return St;
+}
+
+CR_STATUS CrKemKeyPairFromSeed(ONO_CRYPT_ALG Alg, const uint8_t Seed[32], uint8_t *PublicKey,
+                               size_t PublicKeySize, uint8_t *SecretKey, size_t SecretKeySize)
+{
+    static const char Label[] = "OnoOS KEM key pair from seed v1";
+    uint8_t Info[sizeof(Label) + 1], Coins[96];
+    for (size_t i = 0; i < sizeof(Label) - 1; i++)
+        Info[i] = (uint8_t)Label[i];
+    Info[sizeof(Label) - 1] = (uint8_t)(Alg >> 8);
+    Info[sizeof(Label)] = (uint8_t)Alg;
+    CR_STATUS St = CrHkdfSha512(NULL, 0, Seed, 32, Info, sizeof(Info), Coins, sizeof(Coins));
+    if (St == CR_OK)
+        St = KemKeyPairFromCoins(Alg, Coins, PublicKey, PublicKeySize, SecretKey, SecretKeySize);
+    CrZeroize(Coins, sizeof(Coins));
+    return St;
 }
 
 CR_STATUS CrKemEncapsulate(ONO_CRYPT_ALG Alg, const uint8_t *PublicKey, size_t PublicKeySize,
                            uint8_t *Ciphertext, size_t CiphertextSize, uint8_t *SharedSecret, size_t SecretSize)
 {
-    if (!IsKem(Alg))
+    KEM_SHAPE S;
+    if (!KemShape(Alg, &S))
         return CR_NOT_SUPPORTED;
     if (!KemSizes(Alg, PublicKeySize, (size_t)-1, CiphertextSize, SecretSize))
         return CR_INVALID_PARAMETER;
-    int Rc;
-    switch (Alg) {
-    case ONO_ALG_ML_KEM_768:
-        Rc = OnoMlkem768_enc(Ciphertext, SharedSecret, PublicKey);
-        break;
-    case ONO_ALG_ML_KEM_1024:
-        Rc = OnoMlkem1024_enc(Ciphertext, SharedSecret, PublicKey);
-        break;
-    default: {
-        // Client side of X25519MLKEM768: ct = ML-KEM ct || ephemeral X25519
-        // public key; secret = ML-KEM secret || X25519 secret.
-        Rc = OnoMlkem768_enc(Ciphertext, SharedSecret, PublicKey);
-        if (Rc == 0) {
-            uint8_t Eph[32];
-            if (CrRandomBytes(Eph, sizeof(Eph)) != CR_OK) {
-                Rc = -2;
-            } else {
-                crypto_x25519_public_key(Ciphertext + ONO_ML_KEM_768_CIPHERTEXT_SIZE, Eph);
-                crypto_x25519(SharedSecret + 32, Eph, PublicKey + ONO_ML_KEM_768_PUBLIC_KEY_SIZE);
-                if (!X25519Ok(SharedSecret + 32))
-                    Rc = -1;
-            }
-            CrZeroize(Eph, sizeof(Eph));
+    int Rc = S.Level == 768 ? OnoMlkem768_enc(Ciphertext, SharedSecret, PublicKey)
+                            : OnoMlkem1024_enc(Ciphertext, SharedSecret, PublicKey);
+    if (Rc == 0 && S.Hybrid) {
+        // Client side: ct = ML-KEM ct || ephemeral X25519 public key;
+        // secret = ML-KEM secret || X25519 secret.
+        uint8_t Eph[32];
+        if (CrRandomBytes(Eph, sizeof(Eph)) != CR_OK) {
+            Rc = -2;
+        } else {
+            crypto_x25519_public_key(Ciphertext + S.Ct, Eph);
+            crypto_x25519(SharedSecret + 32, Eph, PublicKey + S.Pk);
+            if (!X25519Ok(SharedSecret + 32))
+                Rc = -1;
         }
-        break;
-    }
+        CrZeroize(Eph, sizeof(Eph));
     }
     if (Rc != 0) {
         CrZeroize(SharedSecret, SecretSize);
@@ -246,29 +275,19 @@ CR_STATUS CrKemDecapsulate(ONO_CRYPT_ALG Alg, const uint8_t *SecretKey, size_t S
                            const uint8_t *Ciphertext, size_t CiphertextSize, uint8_t *SharedSecret,
                            size_t SecretSize)
 {
-    if (!IsKem(Alg))
+    KEM_SHAPE S;
+    if (!KemShape(Alg, &S))
         return CR_NOT_SUPPORTED;
     if (!KemSizes(Alg, (size_t)-1, SecretKeySize, CiphertextSize, SecretSize))
         return CR_INVALID_PARAMETER;
     // ML-KEM decapsulation never fails on a forged ciphertext: it returns an
     // implicit-rejection secret (FIPS 203), so the caller learns nothing.
-    int Rc;
-    switch (Alg) {
-    case ONO_ALG_ML_KEM_768:
-        Rc = OnoMlkem768_dec(SharedSecret, Ciphertext, SecretKey);
-        break;
-    case ONO_ALG_ML_KEM_1024:
-        Rc = OnoMlkem1024_dec(SharedSecret, Ciphertext, SecretKey);
-        break;
-    default:
-        Rc = OnoMlkem768_dec(SharedSecret, Ciphertext, SecretKey);
-        if (Rc == 0) {
-            crypto_x25519(SharedSecret + 32, SecretKey + ONO_ML_KEM_768_SECRET_KEY_SIZE,
-                          Ciphertext + ONO_ML_KEM_768_CIPHERTEXT_SIZE);
-            if (!X25519Ok(SharedSecret + 32))
-                Rc = -1;
-        }
-        break;
+    int Rc = S.Level == 768 ? OnoMlkem768_dec(SharedSecret, Ciphertext, SecretKey)
+                            : OnoMlkem1024_dec(SharedSecret, Ciphertext, SecretKey);
+    if (Rc == 0 && S.Hybrid) {
+        crypto_x25519(SharedSecret + 32, SecretKey + S.Sk, Ciphertext + S.Ct);
+        if (!X25519Ok(SharedSecret + 32))
+            Rc = -1;
     }
     if (Rc != 0) {
         CrZeroize(SharedSecret, SecretSize);

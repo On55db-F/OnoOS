@@ -72,10 +72,14 @@ build_crypto() {   # target sources...
 build_crypto fuzz_imgsig tests/fuzz/fuzz_imgsig.c kernel/rtl/imgverify.c kernel/crypto/crcore.c \
     kernel/crypto/crpk.c kernel/crypto/craes.c kernel/crypto/mldsa.c kernel/crypto/mlkem.c \
     kernel/rtl/sha2.c kernel/rtl/ed25519.c third_party/monocypher/src/monocypher.c
+# Encrypted volume header parser and unlock (key file and recovery slots).
+build_crypto fuzz_volhdr tests/fuzz/fuzz_volhdr.c kernel/crypto/crvol.c kernel/crypto/crcore.c \
+    kernel/crypto/crpk.c kernel/crypto/craes.c kernel/crypto/mldsa.c kernel/crypto/mlkem.c \
+    kernel/rtl/sha2.c kernel/rtl/ed25519.c third_party/monocypher/src/monocypher.c
 
 if [ "$SECONDS_PER_TARGET" = 0 ]; then echo "fuzz-host: built in $OUT"; exit 0; fi
 
-TARGETS="fuzz_security fuzz_rtlsec fuzz_imgsig"
+TARGETS="fuzz_security fuzz_rtlsec fuzz_imgsig fuzz_volhdr"
 CORPUS="$PWD/tests/fuzz/corpus"
 export ASAN_OPTIONS=detect_leaks=1:abort_on_error=0
 
