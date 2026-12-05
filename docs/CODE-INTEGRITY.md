@@ -50,6 +50,7 @@ use that to load an unsigned driver.
 
 | Image | Checked by | Required usage | Refused when |
 |---|---|---|---|
+| `ONOLDR.EFI` (loader) | boot shim `BOOTX64.EFI` (`boot/uefi/shim.c`), itself checked by the firmware under Secure Boot | `bootloader` | unsigned, modified, untrusted signer, wrong usage, classical or post-quantum half missing |
 | `ONOKRNL.EXE` | UEFI loader (`boot/uefi/osloader.c`) | `kernel` | unsigned, modified, untrusted signer, wrong usage, classical or post-quantum half missing |
 | `*.sys` drivers | kernel (`kernel/mm/sysload.c`, `kernel/ci/ci.c`) | `driver` | the same, plus the block list |
 
@@ -212,14 +213,17 @@ binary compatible with Windows yet (see `kernel/include/onoos/io.h`).
   tests run just before.
 - `tools/signing-test.sh BUILD_DIR` (CI): builds ISOs with an unsigned, a
   modified, a foreign-signer, a classical-only and a post-quantum-only kernel,
-  and checks that the loader refuses each one.
+  and checks that the loader refuses each one; the same for the loader, which
+  the boot shim must refuse (also when it is signed for the kernel usage).
+- `tools/secureboot-test.sh` (CI): the whole chain under OVMF with UEFI
+  Secure Boot enforced (see [SECURE-BOOT.md](SECURE-BOOT.md)).
 - `tests/fuzz/fuzz_imgsig.c` (CI, libFuzzer + ASan/UBSan): the verifier on
   arbitrary certificate tables, seeded with a valid hybrid signature
   (`tests/fuzz/corpus/fuzz_imgsig`).
 
 ## Not done yet
 
-- UEFI Secure Boot: see [SECURE-BOOT.md](SECURE-BOOT.md).
+- Measured boot and anti-rollback: see [SECURE-BOOT.md](SECURE-BOOT.md).
 - `NtLoadDriver` (needs the registry's service keys) with
   `SeLoadDriverPrivilege`; today drivers load only at boot from a fixed list
   (`kernel/io/ioload.c`).

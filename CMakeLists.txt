@@ -124,6 +124,7 @@ endif()
 add_custom_command(
     OUTPUT ${ONOOS_ISO}
     COMMAND ${CMAKE_SOURCE_DIR}/tools/mkiso.sh
+            --shim $<TARGET_FILE:onoshim>
             --loader $<TARGET_FILE:osloader>
             --ia32-notice $<TARGET_FILE:ia32notice>
             --kernel $<TARGET_FILE:onokrnl>
@@ -134,7 +135,7 @@ add_custom_command(
             --version ${PROJECT_VERSION}
             --work ${CMAKE_BINARY_DIR}/iso
             --output ${ONOOS_ISO}
-    DEPENDS osloader onokrnl ia32notice ntdll onoinit onotest
+    DEPENDS onoshim osloader onokrnl ia32notice ntdll onoinit onotest
             ${CMAKE_SOURCE_DIR}/tools/mkiso.sh
             ${CMAKE_SOURCE_DIR}/tools/iso/WARNING.txt
     COMMENT "Building ${ONOOS_ISO_NAME}"
@@ -149,6 +150,7 @@ set(ONOOS_FUZZ_ISO ${CMAKE_BINARY_DIR}/${ONOOS_FUZZ_ISO_NAME})
 add_custom_command(
     OUTPUT ${ONOOS_FUZZ_ISO}
     COMMAND ${CMAKE_SOURCE_DIR}/tools/mkiso.sh
+            --shim $<TARGET_FILE:onoshim>
             --loader $<TARGET_FILE:osloader>
             --ia32-notice $<TARGET_FILE:ia32notice>
             --kernel $<TARGET_FILE:onokrnl>
@@ -160,7 +162,7 @@ add_custom_command(
             --version ${PROJECT_VERSION}
             --work ${CMAKE_BINARY_DIR}/iso-fuzz
             --output ${ONOOS_FUZZ_ISO}
-    DEPENDS osloader onokrnl ia32notice ntdll onoinit onofuzz onotest
+    DEPENDS onoshim osloader onokrnl ia32notice ntdll onoinit onofuzz onotest
             ${CMAKE_SOURCE_DIR}/tools/mkiso.sh
             ${CMAKE_SOURCE_DIR}/tools/iso/WARNING.txt
     COMMENT "Building ${ONOOS_FUZZ_ISO_NAME}"

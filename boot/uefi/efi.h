@@ -191,7 +191,7 @@ typedef struct {
     EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *ConOut;
     EFI_HANDLE                       StandardErrorHandle;
     EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *StdErr;
-    void                            *RuntimeServices;
+    struct EFI_RUNTIME_SERVICES     *RuntimeServices;
     EFI_BOOT_SERVICES               *BootServices;
     UINTN                            NumberOfTableEntries;
     EFI_CONFIGURATION_TABLE         *ConfigurationTable;
@@ -293,6 +293,25 @@ typedef struct {
     void *Blt;
     EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE *Mode;
 } EFI_GRAPHICS_OUTPUT_PROTOCOL;
+
+// --- Runtime services (only the variable services are used) ----------------
+
+typedef struct EFI_RUNTIME_SERVICES {
+    EFI_TABLE_HEADER Hdr;
+    void *GetTime;
+    void *SetTime;
+    void *GetWakeupTime;
+    void *SetWakeupTime;
+    void *SetVirtualAddressMap;
+    void *ConvertPointer;
+    EFI_STATUS (EFIAPI *GetVariable)(const CHAR16 *Name, const EFI_GUID *Vendor, uint32_t *Attributes,
+                                     UINTN *DataSize, void *Data);
+    void *GetNextVariableName;
+    void *SetVariable;
+} EFI_RUNTIME_SERVICES;
+
+#define EFI_GLOBAL_VARIABLE_GUID \
+    { 0x8BE4DF61, 0x93CA, 0x11D2, { 0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C } }
 
 // --- Random number generator (UEFI 2.x, section 37.5) ------------------------
 

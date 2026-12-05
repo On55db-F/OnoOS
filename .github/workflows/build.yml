@@ -114,7 +114,9 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends \
             clang-18 lld-18 cmake ninja-build mtools dosfstools xorriso \
-            qemu-system-x86 ovmf python3
+            qemu-system-x86 ovmf python3 sbsigntool openssl python3-pip
+          pip3 install --user --quiet virt-firmware
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Configure
         run: |
@@ -173,14 +175,17 @@ jobs:
       - name: Storage and keyboard test (AHCI, IDE, FAT, PS/2)
         run: tools/io-test.sh build/onoos-*-x86_64-vm-test-only.iso 180
 
-      - name: Code integrity test (unsigned, tampered and foreign kernels refused)
+      - name: Code integrity test (bad loaders refused by the shim, bad kernels by the loader)
         run: tools/signing-test.sh build 90
+
+      - name: UEFI Secure Boot test (enrolled keys, signed and unsigned shim, tampered loader)
+        run: tools/secureboot-test.sh build 240
 
       - name: Checksums
         if: always()
         run: |
           cd build
-          sha256sum *.iso boot/BOOTX64.EFI kernel/ONOKRNL.EXE drivers/sample/onotest/ONOTEST.SYS > SHA256SUMS 2>/dev/null || true
+          sha256sum *.iso boot/BOOTX64.EFI boot/ONOLDR.EFI kernel/ONOKRNL.EXE drivers/sample/onotest/ONOTEST.SYS > SHA256SUMS 2>/dev/null || true
           cat SHA256SUMS || true
 
       - name: Upload ISO (VM / test only)

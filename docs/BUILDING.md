@@ -32,7 +32,8 @@ Outputs, under `build/`:
 
 Layout of the EFI system partition inside the ISO:
 
-- `EFI/BOOT/BOOTX64.EFI`: the OnoOS UEFI loader (PE32+ EFI application);
+- `EFI/BOOT/BOOTX64.EFI`: the OnoOS boot shim, which verifies the loader's signature (docs/SECURE-BOOT.md);
+- `EFI/ONOOS/ONOLDR.EFI`: the OnoOS UEFI loader (PE32+ EFI application, signed, usage `bootloader`);
 - `ONOOS/SYSTEM/ONOKRNL.EXE`: the OnoOS kernel (PE32+ native image, linked at `0xFFFFF80000000000`; physical memory is mapped from `0xFFFF800000000000`).
 
 ## Run in a virtual machine
