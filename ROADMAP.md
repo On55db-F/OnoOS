@@ -1,8 +1,10 @@
 # OnoOS Roadmap
 
+**Vision: the open-source operating system that aims to be the most performant, most compatible and most secure on the desktop (x86-64).** No TPM (not supported: it works against the user's privacy), mandatory Secure Boot, post-quantum cryptography, per-application sandboxing, no telemetry. See the [README](README.md#vision).
+
 This roadmap is both the public plan and the project's internal tracking document. It says **where we start, what comes next, and where we want to go**. It is updated whenever a milestone moves.
 
-> **Status (2026-12-04): Phase 0 — Foundations, Phase 1 — First boot started.** Target: **x86-64 only**. There is no bootable image yet. Everything after Phase 1 is a plan, not a promise.
+> **Status (2026-12-05): Phases 0 to 2 in progress.** Target: **x86-64 only**. The ISO boots in virtual machines (CI-tested), with a signed boot chain, a kernel core, a first user-mode process and a security reference monitor. Everything after Phase 2 is a plan, not a promise. Security work that spans every phase (app sandbox, isolation, drivers, crypto) is tracked in [section 19](#19-security-tracks-across-phases).
 
 Legend: ✅ done or decided · 🟡 in progress, or recommended and waiting for the maintainer's sign-off · ⬜ not started
 
@@ -218,7 +220,10 @@ Goal: OnoOS is usable as a daily system on real, modest machines.
 - **16-bit (DOS, Win16) programs.** Never planned natively.
 - **Legacy BIOS boot.** Not planned; UEFI only (every VM tool and every PC sold since about 2012 supports it).
 - **Other CPU architectures (ARM64).** Not before 1.0.
-- **Secure Boot.** Images are unsigned until Phase 7; VMs must have Secure Boot turned off.
+- **TPM.** Not supported, ever: OnoOS does not require, use or talk to a TPM. Disk encryption, measured boot and anti-rollback are done without one (see [section 19.5](#195-cryptography-and-boot)). Reason: user privacy (an opaque chip, remote attestation) and no real gain over a passphrase-unlocked volume.
+- **Auditing (security event log of access checks).** Deliberately absent: it costs performance and mostly serves surveillance of users; debugging tools cover the rest.
+
+Secure Boot is **not** out of scope: it is mandatory for release images (the shim refuses to start when the firmware's Secure Boot is off), and only the CI test ISOs for virtual machines run without it. See [docs/SECURE-BOOT.md](docs/SECURE-BOOT.md).
 
 ## 13. From-scratch strategy
 
@@ -239,7 +244,9 @@ Writing everything from scratch only works if each piece stays small, tested, an
 | **Privacy** | Privacy as a release blocker, with a published audit of every network-facing component. |
 | **Codebase** | Written from scratch: a clear per-directory licence model, known provenance for every line, no legacy NT 5.x or 32-bit code. |
 | **Performance** | Published benchmarks against Windows 11 from Phase 3 onwards. |
-| **Modest hardware** | Reference low-end machine tested at every release; no TPM or online account requirement. |
+| **Modest hardware** | Reference low-end machine tested at every release; no online account requirement. |
+| **No TPM, mandatory Secure Boot** | TPM not supported (privacy); Secure Boot required, with OnoOS's own keys and a post-quantum signed chain after the firmware. |
+| **Per-app sandbox** | Every installed app has its own SID, restricted token, data folder and explicit permissions, like a hardened mobile OS, with a fast path for games and pro apps. |
 | **x86-64 only, modern APIs first** | One 64-bit ABI with NX always on; no 32-bit or 16-bit apps, ever; no BIOS, no NT 5.x. |
 | **Process** | Always-bootable `dev`, automated boot tests, public tracking. |
 
@@ -272,7 +279,9 @@ Every question that was open now has an answer. ✅ rows are decided; 🟡 rows 
 
 | Question | Decision or recommendation | Why | Status |
 | --- | --- | --- | --- |
-| CPU architecture | x86-64 only; 32-bit apps later via a WoW64-like layer (out of scope for now) | Less work, one clean ABI, NX/XD always available | ✅ |
+| CPU architecture | x86-64 only; no 32-bit or 16-bit applications, ever (2026-12-05) | Less work, one clean ABI, NX/XD always available, no second ABI to attack | ✅ |
+| TPM | Not supported | User privacy: opaque chip, remote attestation; passphrase + ML-KEM recovery key instead | ✅ |
+| Secure Boot | Mandatory for release images; OnoOS's own db key, not Microsoft's third-party CA; hybrid Ed25519 + ML-DSA-65 after the firmware | A verified chain from firmware to the last driver, controlled by OnoOS and the user | ✅ |
 | CPU baseline | x86-64 + NX + `CMPXCHG16B` + `LAHF`/`SAHF` (Windows 10 x64 level); no SSE4.2/POPCNT requirement | Runs on older, modest CPUs that Windows 11 rejects | ✅ |
 | Firmware and image | UEFI only; hybrid ISO with an embedded EFI system partition; QEMU + OVMF in CI | Works in every current VM tool; one boot path to maintain | ✅ |
 | Toolchain | LLVM/Clang + `lld-link`, pinned version | Native PE/COFF and Microsoft x64 ABI, cross-compiles from Linux and Windows with one compiler, permissive licence | ✅ |
@@ -292,5 +301,97 @@ Every question that was open now has an answer. ✅ rows are decided; 🟡 rows 
 - **Licence boundary:** GPL code leaking into the LGPL DLLs would change their licence. Mitigation: per-directory rules in `docs/LICENSING.md`, a CI check on SPDX headers and include paths.
 - **Trademarks:** confusion with Windows or ReactOS. Mitigation: clear OnoOS name and identity, third-party names used only to describe compatibility.
 - **User safety:** early images are unstable and insecure. Mitigation: images labelled "VM / test only", no-warranty notice, no real-hardware support claimed before Phase 6.
-- **32-bit software:** some programs and many older games exist only as 32-bit builds and will not run until the WoW64-like layer exists. Mitigation: the compatibility lists for M4 and M5 use 64-bit software; the loader shows a clear message for 32-bit images.
+- **32-bit software:** some programs and many older games exist only as 32-bit builds and will never run (decision of 2026-12-05). Mitigation: the compatibility lists for M4 and M5 use 64-bit software; the loader shows a clear message for 32-bit images.
+- **Sandbox cost and breakage:** a strict per-app sandbox can slow games or break older Windows software. Mitigation: checks at open time only (no per-call cost), a graded compatibility profile, a dedicated profile for games and pro suites, and benchmarks that fail the build when the budget is exceeded (section 19.1).
+- **Third-party kernel drivers:** one bug in a ring-0 vendor driver compromises the whole system. Mitigation: section 19.3.
 - **Hardware and GPU drivers:** the biggest technical unknown for games and real hardware. Mitigation: VMs first, a short list of reference hardware, early research during Phase 4.
+
+## 19. Security tracks (across phases)
+
+OnoOS wants to be as secure as a hardened mobile OS (GrapheneOS is the model for the sandbox) **without** slowing down games, the OS itself or large professional applications. These tracks run alongside the phases above; each item lands as soon as what it depends on exists.
+
+Design rule for every item: **pay at open time, not per call.** NT already checks access when a handle is opened and then only compares the granted rights; the sandbox, the per-app namespaces and the permission checks follow the same rule, so a running game or a compile job pays nothing per system call. Every item comes with a benchmark, and a measurable slowdown on the reference games and pro apps is a bug.
+
+### 19.1 Native App Sandbox
+
+Goal: every installed application has its **own identity**, not just the user's. Today, on Windows, two applications started by the same user usually share one token and the same files, registry and named objects.
+
+| Task | Status |
+| --- | --- |
+| Per-app identity: each installed application gets a unique SID (derived from its package identity), added to its token | ⬜ |
+| Restricted / filtered token by default (`NtFilterToken`, low or a dedicated integrity level), built from the existing restricted tokens, integrity levels and object manager ([docs/SECURITY.md](docs/SECURITY.md)) | ⬜ |
+| AppContainer-compatible SIDs and **capability SIDs** (network client/server, camera, microphone, devices, shared folders, clipboard…), so that per-app policy is expressed in normal ACLs | ⬜ |
+| Per-app data folder, registry hive and object namespace; no direct access to the rest of the user profile | ⬜ |
+| Permissions **denied or partitioned by default**, granted per application by the user: network, camera/microphone, other devices, shared folders, clipboard | ⬜ |
+| **File picker broker:** the app sees only the files the user picks in a system dialog (a handle is passed), never the whole disk | ⬜ |
+| **Graded compatibility profiles:** *strict* (default for modern third-party apps), *compatible* (older or tightly coupled Windows software: more permissive, still isolated from other apps' data), *dedicated space* (below) | ⬜ |
+| **Dedicated space for games and pro suites:** full, direct GPU access and extended compatibility (anti-cheat, launchers, plug-ins), with its own storage, kept apart from everyday personal data (documents, browser, mail) | ⬜ |
+| Policy per application, not only per account or integrity level; settings UI to grant and revoke | ⬜ |
+| Performance budget: no measurable frame-rate or load-time difference between a game in the dedicated space and the same game unsandboxed; benchmarks in CI | ⬜ |
+
+### 19.2 Win32, GUI and IPC isolation
+
+On Windows, the window manager, window messages (`user32`/`win32k`) and named objects (`\BaseNamedObjects`) have historically been a major way out of sandboxes. OnoOS designs their isolation **before** writing them (Phase 3).
+
+| Task | Status |
+| --- | --- |
+| Window isolation: a sandboxed app cannot send messages to, hook, read or inject into windows of other apps or of a higher integrity level (UIPI-like, extended to per-app identity) | ⬜ |
+| Clipboard partitioned per app; reading another app's data needs a user action (paste) | ⬜ |
+| Per-app (and per-session) named-object namespaces instead of one shared `\BaseNamedObjects` | ⬜ |
+| IPC (LPC/ALPC, pipes, sections) checked against the per-app identity at connect time; brokers validate every request | ⬜ |
+| Kernel graphics/window code kept minimal; as much as possible in a user-mode server, fuzzed like the system calls ([docs/HARDENING.md](docs/HARDENING.md)) | ⬜ |
+
+### 19.3 Trust boundary of Windows drivers (WDM/KMDF)
+
+OnoOS aims to load x64 Windows drivers, and on NT a kernel driver runs in ring 0: one bug or exploit in a third-party driver can take over the whole system.
+
+| Task | Status |
+| --- | --- |
+| Mandatory signatures for the kernel and every driver (hybrid Ed25519 + ML-DSA-65) ([docs/CODE-INTEGRITY.md](docs/CODE-INTEGRITY.md)) | ✅ |
+| Control-flow guard for kernel and driver indirect calls | ✅ |
+| Limit third-party kernel drivers to what is essential (storage, GPU, network); everything else as user-mode drivers (UMDF-like) or isolated services | ⬜ |
+| Hardened I/O interfaces: strict checks of IOCTL buffers and lengths, `METHOD_NEITHER` restricted, device objects with secure default ACLs | ⬜ |
+| IOMMU (VT-d / AMD-Vi) protection against DMA from devices and their drivers | ⬜ |
+| Block list for known vulnerable signed drivers (`CiBlockedImages`) kept up to date | 🟡 |
+| Hypervisor-enforced code integrity and protected kernel data (later) | ⬜ |
+
+### 19.4 Security model: remaining work
+
+From [docs/SECURITY.md](docs/SECURITY.md):
+
+| Task | Status |
+| --- | --- |
+| Credential store and a real credential verifier for the LSA (with the crypto work: memory-hard password hashing, keys sealed by the user's secret, no TPM) | ⬜ |
+| LSA as its own process, called from other processes through LPC/ALPC | ⬜ |
+| UAC consent prompts on top of linked tokens, on a secure desktop | ⬜ |
+| Dynamic context tracking for impersonation (today copies are always static) | ⬜ |
+| AppContainer and capability SIDs (needed by 19.1) | ⬜ |
+| Callback ACEs and conditional expressions (conditional ACEs), for context-dependent access rules | ⬜ |
+| Automatic inheritance when a parent's DACL changes, so that permissions on a tree of files or objects stay consistent when an upstream rule changes | ⬜ |
+| Auditing | deliberately absent |
+
+### 19.5 Cryptography and boot
+
+From [docs/CRYPTOGRAPHY.md](docs/CRYPTOGRAPHY.md), [docs/SECURE-BOOT.md](docs/SECURE-BOOT.md) and [docs/DISK-ENCRYPTION.md](docs/DISK-ENCRYPTION.md). None of it uses a TPM.
+
+| Task | Status |
+| --- | --- |
+| Hybrid signatures (Ed25519 + ML-DSA-65), boot shim under Secure Boot, ONOVOL disk encryption with ML-KEM recovery key | ✅ |
+| Constant-time bitsliced AES for processors without AES-NI (old Pentium/Celeron), so that disk encryption works there too | ⬜ |
+| LMS / XMSS signature verification (SP 800-208; algorithm ids already reserved) for firmware-grade signatures and shim updates | ⬜ |
+| Measured boot without a TPM: hash log of each stage, handed to the kernel and shown to the user | ⬜ |
+| Anti-rollback: refuse images signed before a minimum `SigningTime`, stored in an authenticated UEFI variable | ⬜ |
+| Boot from an encrypted system volume (unlock in the loader, key handed to the kernel, then wiped) | ⬜ |
+| TLS stack: TLS 1.3, hybrid X25519MLKEM768 key exchange, Schannel-compatible user-mode provider | ⬜ |
+
+### 19.6 CET shadow stacks, and testing them in CI
+
+CET shadow stacks protect return addresses (control-flow guard covers only forward edges). The QEMU emulator (TCG) that CI uses does not implement CET, so the code cannot be tested there. Plan:
+
+| Task | Status |
+| --- | --- |
+| Kernel support written so that it is **optional at run time** (CPUID check): everything keeps booting in today's QEMU CI, and shadow stacks turn on wherever the processor has them | ⬜ |
+| **Hardware-backed CI job:** QEMU with KVM (`-enable-kvm -cpu host`) on a CET-capable machine (Intel 11th gen / Tiger Lake or later, AMD Zen 3 or later), registered as a self-hosted GitHub runner. Guest CET under KVM needs a recent host kernel ([KVM CET virtualization](https://patchew.org/linux/20250704085027.182163-1-chao.gao@intel.com)) and a QEMU with CET support for KVM ([QEMU series](https://patchew.org/QEMU/20251211060801.3600039-1-zhao1.liu@intel.com)); versions to confirm when the job is set up | ⬜ |
+| The job runs a CET test ISO: a deliberate return-address overwrite must stop with a control-protection fault (#CP), in user mode and in the kernel; runs nightly and on pushes to `test` | ⬜ |
+| Fallback if no such runner: the same test ISO run by hand on real hardware before each promotion to `main`, with the result recorded in the PR | ⬜ |
+| Then: user shadow stacks for CET-compatible images, kernel shadow stacks, XSAVES state management | ⬜ |

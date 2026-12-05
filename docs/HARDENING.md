@@ -260,7 +260,7 @@ A new system service needs an entry in `Signatures[]` to be fuzzed in depth. If 
 
 ## Not done yet
 
-- **CET shadow stacks:** user and kernel shadow stacks need XSAVES state management and a CET-aware user mode. The QEMU emulator that CI uses cannot run CET, so this needs hardware to test.
+- **CET shadow stacks:** user and kernel shadow stacks need XSAVES state management and a CET-aware user mode. The QEMU emulator that CI uses cannot run CET; the plan (optional at run time, plus a KVM job on a CET-capable self-hosted runner) is in [ROADMAP.md section 19.6](../ROADMAP.md#196-cet-shadow-stacks-and-testing-them-in-ci).
 - **Return-address protection beyond stack cookies:** control-flow guard checks forward edges (calls) only. Returns need CET shadow stacks (above).
 - **Finer guard for drivers without a function table:** such a driver is valid as a whole, as on other NT systems. Its exports and the entry points it registers could later narrow this down.
 - **Hypervisor-enforced code integrity:** needs the hypervisor work on the roadmap.

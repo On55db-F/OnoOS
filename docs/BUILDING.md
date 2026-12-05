@@ -63,7 +63,7 @@ Other hypervisors (create a 64-bit VM, attach the ISO as a CD/DVD drive):
 - **VMware Workstation / Player:** firmware type *UEFI*, Secure Boot off.
 - **Hyper-V:** *Generation 2* VM, Secure Boot off.
 
-Secure Boot must be off: OnoOS images are not signed before Phase 7.
+Secure Boot must be off for these CI test ISOs: their boot shim is not signed for the firmware. Release images are the opposite: they require Secure Boot and refuse to start without it (see [SECURE-BOOT.md](SECURE-BOOT.md)).
 
 ## Boot test (CI)
 
