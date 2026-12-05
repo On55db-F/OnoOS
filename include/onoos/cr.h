@@ -238,9 +238,61 @@ CR_STATUS CrXtsEncrypt(const CR_XTS_KEY *Key, uint64_t DataUnit, const void *In,
 CR_STATUS CrXtsDecrypt(const CR_XTS_KEY *Key, uint64_t DataUnit, const void *In, void *Out, size_t Length);
 void CrXtsWipeKey(CR_XTS_KEY *Key);
 
+// ---------------------------------------------------------------------------
+// AEAD (lib/crypto/craead.c): ONO_ALG_AES_256_GCM, ONO_ALG_CHACHA20_POLY1305.
+// 32-byte key, 12-byte nonce (never reuse one with the same key), 16-byte tag.
+// Seal writes Length + 16 bytes (ciphertext || tag); Open takes them and
+// writes InLength - 16 bytes only if the tag is right (CR_DECRYPT_FAILED
+// otherwise). In and Out may be the same buffer.
+// ---------------------------------------------------------------------------
+
+#define CR_AEAD_TAG_SIZE 16
+CR_STATUS CrAeadSeal(ONO_CRYPT_ALG Alg, const uint8_t *Key, size_t KeyLength, const uint8_t *Nonce,
+                     size_t NonceLength, const void *Ad, size_t AdLength, const void *In, size_t Length, void *Out);
+CR_STATUS CrAeadOpen(ONO_CRYPT_ALG Alg, const uint8_t *Key, size_t KeyLength, const uint8_t *Nonce,
+                     size_t NonceLength, const void *Ad, size_t AdLength, const void *In, size_t InLength, void *Out);
+
+// ---------------------------------------------------------------------------
+// Incremental hashing, HMAC and HKDF for SHA-256 / SHA-384 / SHA-512
+// (lib/crypto/crhash.c; TLS 1.3 transcript and key schedule).
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    ONO_CRYPT_ALG Alg;
+    union {
+        SHA256_CONTEXT S256;
+        SHA512_CONTEXT S512;    // SHA-384 too
+    } U;
+} CR_HASH_CTX;
+
+size_t CrHashSize(ONO_CRYPT_ALG Alg);   // 0 if not a supported hash
+CR_STATUS CrHashInit(CR_HASH_CTX *Ctx, ONO_CRYPT_ALG Alg);
+void CrHashUpdate(CR_HASH_CTX *Ctx, const void *Data, size_t Length);
+void CrHashFinal(CR_HASH_CTX *Ctx, uint8_t *Digest);       // wipes the context
+void CrHashPeek(const CR_HASH_CTX *Ctx, uint8_t *Digest);  // digest so far, context kept
+CR_STATUS CrHmac(ONO_CRYPT_ALG Alg, const void *Key, size_t KeyLength, const void *Data, size_t Length,
+                 uint8_t *Mac);
+CR_STATUS CrHkdfExtract(ONO_CRYPT_ALG Alg, const void *Salt, size_t SaltLength, const void *Ikm, size_t IkmLength,
+                        uint8_t *Prk);
+CR_STATUS CrHkdfExpand(ONO_CRYPT_ALG Alg, const uint8_t *Prk, size_t PrkLength, const void *Info, size_t InfoLength,
+                       void *Out, size_t OutLength);
+
 // AES-256 key wrap (RFC 3394 / SP 800-38F KW). Wrapped is Length + 8 bytes.
 CR_STATUS CrAesKeyWrap(const uint8_t Kek[32], const void *Key, size_t Length, uint8_t *Wrapped);
 CR_STATUS CrAesKeyUnwrap(const uint8_t Kek[32], const uint8_t *Wrapped, size_t WrappedLength, void *Key);
+
+// ---------------------------------------------------------------------------
+// Measured boot (lib/crypto/crmeasure.c, include/onoos/measure.h)
+// ---------------------------------------------------------------------------
+
+#include <onoos/measure.h>
+void CrMeasureInitialize(ONO_MEASUREMENT_LOG *Log);
+bool CrMeasureValid(const ONO_MEASUREMENT_LOG *Log);
+void CrMeasureExtend(ONO_MEASUREMENT_LOG *Log, uint32_t Type, uint32_t SecurityVersion, const void *Data,
+                     size_t Length, const char *Description);
+void CrMeasureExtendDigest(ONO_MEASUREMENT_LOG *Log, uint32_t Type, uint32_t SecurityVersion,
+                           const uint8_t Digest[64], const char *Description);
+void CrMeasureFingerprint(const ONO_MEASUREMENT_LOG *Log, char Out[20]);
 
 // ---------------------------------------------------------------------------
 // Known-answer tests of every algorithm (run at boot by the kernel and by the

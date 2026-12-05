@@ -127,10 +127,15 @@ Both scripts run in CI. `secureboot-test.sh` needs `sbsigntool`, `openssl`,
 `virt-firmware` (`pip install virt-firmware`) and an OVMF build with Secure
 Boot and SMM (`OVMF_CODE_4M.secboot.fd`, Debian/Ubuntu package `ovmf`).
 
+## Measured boot and anti-rollback
+
+The shim measures the Secure Boot state and the loader into a measurement
+log and refuses a loader whose security version is below the stored minimum;
+the loader does the same for the kernel. See [MEASURED-BOOT.md](MEASURED-BOOT.md).
+Disk encryption unlock, including an encrypted system volume, is done by the
+loader: [DISK-ENCRYPTION.md](DISK-ENCRYPTION.md).
+
 ## Not done yet
 
-- Measured boot without a TPM (hash log of each stage, handed to the kernel).
-- Anti-rollback: refuse images signed before a minimum `SigningTime`, stored
-  in an authenticated variable.
-- LMS/XMSS signature verification (ids reserved).
-- Disk encryption unlock in the loader: [DISK-ENCRYPTION.md](DISK-ENCRYPTION.md).
+- Signing firmware-grade keys with LMS/XMSS (verification exists in the
+  provider; a stateful signing key store does not).

@@ -152,7 +152,7 @@ static IMGSIG_STATUS CheckEntry(const uint8_t *Sig, uint64_t Len, uint64_t Base,
     static const char Magic[8] = ONOOS_IMAGE_SIGNATURE_MAGIC;
     if (Len < HEADER_SIZE || !BytesEqual(Sig, (const uint8_t *)Magic, 8) || Rd16(Sig + HDR(HeaderSize)) != HEADER_SIZE ||
         Rd16(Sig + HDR(Version)) != ONOOS_IMAGE_SIGNATURE_VERSION || Rd32(Sig + HDR(TotalSize)) != Len ||
-        !AllZero(Sig + HDR(Reserved), 16))
+        !AllZero(Sig + HDR(Reserved), 12))
         return IMGSIG_BAD_FORMAT;
     uint16_t DigestAlg = Rd16(Sig + HDR(DigestAlg));
     uint32_t DSize = DigestSize(DigestAlg);
@@ -233,6 +233,7 @@ static IMGSIG_STATUS CheckEntry(const uint8_t *Sig, uint64_t Len, uint64_t Base,
 
     Result->Key = Signer;
     Result->SigningTime = Rd64(Sig + HDR(SigningTime));
+    Result->SecurityVersion = Rd32(Sig + HDR(SecurityVersion));
     return IMGSIG_OK;
 }
 

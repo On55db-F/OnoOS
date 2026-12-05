@@ -451,6 +451,8 @@ static int CmdInfo(int Argc, char **Argv)
                "  flags        %s\n  generation   %llu\n",
                H.SectorSize, (unsigned long long)H.DataSize, (unsigned long long)H.DataOffset,
                H.Flags & ONOVOL_FLAG_BOOT_VOLUME ? "boot volume" : "-", (unsigned long long)H.Generation);
+        printf("  minimum SVN  loader %u, kernel %u, driver %u (anti-rollback)\n", H.MinLoaderSvn, H.MinKernelSvn,
+               H.MinDriverSvn);
         for (int i = 0; i < ONOVOL_MAX_SLOTS; i++) {
             ONOVOL_SLOT S;
             memcpy(&S, Copy + ONOVOL_SLOT_AREA_OFFSET + (size_t)i * ONOVOL_SLOT_SIZE, sizeof(S));

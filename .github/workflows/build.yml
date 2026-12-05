@@ -187,8 +187,11 @@ jobs:
       - name: UEFI Secure Boot test (enrolled keys, signed and unsigned shim, tampered loader)
         run: tools/secureboot-test.sh build 240
 
-      - name: Disk encryption test (key file, passphrase, recovery code, wrong passphrase)
+      - name: Disk encryption test (key file, passphrase, recovery code, wrong passphrase, encrypted system volume)
         run: FDE_TEST_LOGS=build tools/fde-test.sh build 300
+
+      - name: Measured boot and anti-rollback test (security versions, persistent UEFI variables)
+        run: tools/rollback-test.sh build 180
 
       - name: Checksums
         if: always()

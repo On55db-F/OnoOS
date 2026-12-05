@@ -71,15 +71,15 @@ build_crypto() {   # target sources...
     "$CC" $SAN -fsanitize=fuzzer "${objs[@]}" -o "$OUT/$target"
 }
 build_crypto fuzz_imgsig tests/fuzz/fuzz_imgsig.c kernel/rtl/imgverify.c lib/crypto/crcore.c \
-    lib/crypto/crpk.c lib/crypto/craes.c lib/crypto/crhbs.c lib/crypto/mldsa.c lib/crypto/mlkem.c \
+    lib/crypto/crpk.c lib/crypto/craes.c lib/crypto/crhbs.c lib/crypto/crmeasure.c lib/crypto/crhash.c lib/crypto/craead.c lib/crypto/mldsa.c lib/crypto/mlkem.c \
     lib/crypto/sha2.c lib/crypto/ed25519.c third_party/monocypher/src/monocypher.c
 # Encrypted volume header parser and unlock (key file and recovery slots).
 build_crypto fuzz_volhdr tests/fuzz/fuzz_volhdr.c kernel/crypto/crvol.c lib/crypto/crcore.c \
-    lib/crypto/crpk.c lib/crypto/craes.c lib/crypto/crhbs.c lib/crypto/mldsa.c lib/crypto/mlkem.c \
+    lib/crypto/crpk.c lib/crypto/craes.c lib/crypto/crhbs.c lib/crypto/crmeasure.c lib/crypto/crhash.c lib/crypto/craead.c lib/crypto/mldsa.c lib/crypto/mlkem.c \
     lib/crypto/sha2.c lib/crypto/ed25519.c third_party/monocypher/src/monocypher.c
 # Hash-based signature verifiers (HSS/LMS, XMSS).
 build_crypto fuzz_hbs tests/fuzz/fuzz_hbs.c lib/crypto/crcore.c lib/crypto/crpk.c lib/crypto/craes.c \
-    lib/crypto/crhbs.c lib/crypto/mldsa.c lib/crypto/mlkem.c lib/crypto/sha2.c lib/crypto/ed25519.c \
+    lib/crypto/crhbs.c lib/crypto/crmeasure.c lib/crypto/crhash.c lib/crypto/craead.c lib/crypto/mldsa.c lib/crypto/mlkem.c lib/crypto/sha2.c lib/crypto/ed25519.c \
     third_party/monocypher/src/monocypher.c
 
 if [ "$SECONDS_PER_TARGET" = 0 ]; then echo "fuzz-host: built in $OUT"; exit 0; fi

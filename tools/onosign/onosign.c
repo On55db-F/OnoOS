@@ -9,7 +9,7 @@
 //   onosign keygen [--algs ed25519,ml-dsa-65] SECRET.key PUBLIC.pub
 //   onosign pubkey SECRET.key PUBLIC.pub
 //   onosign trust-header OUT.h [PUBLIC.pub...] [--test PUBLIC.pub...]
-//   onosign sign --key SECRET.key --usage kernel|driver|bootloader[,..] [--time SECONDS]
+//   onosign sign --key SECRET.key --usage kernel|driver|bootloader[,..] [--time SECONDS] [--svn N]
 //                [--only ALG] IN [OUT]
 //   onosign verify --pub PUBLIC.pub --usage kernel|driver|bootloader FILE
 //   onosign digest FILE
@@ -371,6 +371,8 @@ static int CmdTrustHeader(int Argc, char **Argv)
     return 0;
 }
 
+static uint32_t SecurityVersion;   // --svn
+
 static int CmdSign(const char *KeyPath, uint32_t Usage, uint64_t Time, const char *Only, const char *In,
                    const char *Out)
 {
@@ -439,6 +441,7 @@ static int CmdSign(const char *KeyPath, uint32_t Usage, uint64_t Time, const cha
     Put16(H + 18, (uint16_t)UseCount);
     Put32(H + 20, Total);
     Put64(H + 24, Time);
+    Put32(H + __builtin_offsetof(ONOOS_IMAGE_SIGNATURE_HEADER, SecurityVersion), SecurityVersion);
     RtlImageSignerId(Keys, Sg.Count, H + 32);
     for (uint32_t r = 0; r < UseCount; r++)
         Put16(H + 64 + 2 * r, Sg.Keys[Use[r]].Alg);
@@ -509,7 +512,7 @@ static int CmdVerify(const char *PubPath, uint32_t Usage, const char *Path)
         printf(" (");
         for (uint32_t i = 0; i < R.RecordCount; i++)
             printf("%s%s", i ? " + " : "", AlgName(R.RecordAlgorithm[i]));
-        printf(")");
+        printf(", security version %u)", R.SecurityVersion);
     }
     printf("\n");
     FreeSigner(&S);
@@ -537,7 +540,7 @@ static void Usage(void)
         "usage: onosign keygen [--algs ed25519,ml-dsa-65] SECRET.key PUBLIC.pub\n"
         "       onosign pubkey SECRET.key PUBLIC.pub\n"
         "       onosign trust-header OUT.h [PUBLIC.pub...] [--test PUBLIC.pub...]\n"
-        "       onosign sign --key SECRET.key --usage kernel|driver|bootloader[,...] [--time SECONDS]\n"
+        "       onosign sign --key SECRET.key --usage kernel|driver|bootloader[,...] [--time SECONDS] [--svn N]\n"
         "                    [--only ALG] IN [OUT]\n"
         "       onosign verify --pub PUBLIC.pub --usage kernel|driver|bootloader FILE\n"
         "       onosign digest FILE\n");
@@ -570,6 +573,8 @@ int main(int Argc, char **Argv)
             Use = ParseUsage(Argv[++i]);
         else if (!strcmp(Argv[i], "--time") && i + 1 < Argc)
             Time = strtoull(Argv[++i], NULL, 10);
+        else if (!strcmp(Argv[i], "--svn") && i + 1 < Argc)
+            SecurityVersion = (uint32_t)strtoul(Argv[++i], NULL, 10);
         else if (!strcmp(Argv[i], "--only") && i + 1 < Argc)
             Only = Argv[++i];
         else if (!strcmp(Argv[i], "--algs") && i + 1 < Argc)

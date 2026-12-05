@@ -10,6 +10,8 @@
 #   recovery    F2, then the recovery code
 #   wrong       three wrong passphrases: the volume stays locked, the
 #               system still boots
+#   system      no ISO: the disk's EFI partition holds only shim + loader,
+#               kernel and drivers are on an encrypted system volume
 # In the unlocked cases the kernel mounts \Device\OnoVol1, reads a file and
 # writes another; the script then checks on the image that the write went
 # through the encryption layer (plaintext not on disk, readable after
@@ -202,6 +204,90 @@ expect "OnoOS: boot complete"
 if grep -aq 'OnoVol1' "$LAST_LOG"; then
     echo "fde-test: MISSING wrong: the volume must stay locked" >&2
     failures=$((failures + 1))
+fi
+
+# --- encrypted SYSTEM volume ------------------------------------------------
+# The EFI system partition keeps only the signed shim and loader; the kernel,
+# the boot files and the drivers are inside an ONOVOL partition. The loader
+# unlocks it (passphrase, after showing the boot fingerprint), reads the
+# kernel through the firmware's FAT driver on the decrypted view, and records
+# the kernel's security version in the volume header.
+xorriso -osirrox on -indev "$ISO" -extract /efiboot.img "$work/sys-esp.img" >/dev/null 2>&1
+chmod u+w "$work/sys-esp.img"
+mkdir -p "$work/sysfiles"
+mcopy -s -i "$work/sys-esp.img" ::/ONOOS/SYSTEM "$work/sysfiles/"
+mdeltree -i "$work/sys-esp.img" ::/ONOOS/SYSTEM
+truncate -s 40M "$work/sysfat.img"
+mkfs.fat -F 32 -s 1 -n ONOSYSTEM --invariant "$work/sysfat.img" >/dev/null
+mmd -i "$work/sysfat.img" ::/ONOOS
+mcopy -s -i "$work/sysfat.img" "$work/sysfiles/SYSTEM" ::/ONOOS/
+# The sandbox boot test (ONOSBTST.EXE) probes \WARNING.TXT at the volume root
+# to check that it is refused, as on the ISO.
+xorriso -osirrox on -indev "$ISO" -extract /WARNING.txt "$work/warning.txt" >/dev/null 2>&1 ||
+    printf 'VM/test build\r\n' > "$work/warning.txt"
+mcopy -i "$work/sysfat.img" "$work/warning.txt" ::/WARNING.TXT
+"$ONOVOL" format "$work/sysvol.img" --data "$work/sysfat.img" --label "ONOOS SYSTEM" --argon2 65536,1,1 \
+    --passphrase-file "$work/pass.txt" >/dev/null 2>&1
+esp_sectors=$(( $(stat -c %s "$work/sys-esp.img") / 512 ))
+sys_sectors=$(( $(stat -c %s "$work/sysvol.img") / 512 ))
+sys_start=$(( 2048 + (esp_sectors + 2047) / 2048 * 2048 ))
+truncate -s $(( (sys_start + sys_sectors) / 2048 + 2 ))M "$work/sysdisk.img"
+dd if="$work/sys-esp.img" of="$work/sysdisk.img" bs=512 seek=2048 conv=notrunc status=none
+dd if="$work/sysvol.img" of="$work/sysdisk.img" bs=512 seek="$sys_start" conv=notrunc status=none
+python3 -I - "$work/sysdisk.img" "$esp_sectors" "$sys_start" "$sys_sectors" <<'PY'
+import struct, sys
+mbr = bytearray(512)
+esp, start, size = int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+mbr[446:462] = struct.pack('<B3sB3sII', 0x80, b'\xfe\xff\xff', 0xEF, b'\xfe\xff\xff', 2048, esp)
+mbr[462:478] = struct.pack('<B3sB3sII', 0, b'\xfe\xff\xff', 0xDA, b'\xfe\xff\xff', start, size)
+mbr[510:512] = b'\x55\xaa'
+with open(sys.argv[1], 'r+b') as f:
+    f.seek(0); f.write(mbr)
+PY
+log="$work/system.log"
+cp "$OVMF_VARS" "$work/vars-system.fd"
+: > "$log"
+"$QEMU" -machine "q35,accel=$accel" -cpu max -m 1G -display none -serial "file:$log" -no-reboot -net none \
+    -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF_CODE" \
+    -drive "if=pflash,format=raw,unit=1,file=$work/vars-system.fd" \
+    -drive "file=$work/sysdisk.img,format=raw,if=none,id=hd0" -device ide-hd,drive=hd0,bus=ide.0,bootindex=0 \
+    -monitor "unix:$work/mon-system.sock,server,nowait" &
+qemu_pid=$!
+sent=0
+for _ in $(seq 1 "$TIMEOUT"); do
+    if [ "$sent" = 0 ] && grep -aq "Passphrase (F2" "$log"; then
+        sleep 1; send_keys "$work/mon-system.sock" $(keys_for "$PASS") ret; sent=1
+    fi
+    grep -aq "OnoOS: boot complete\|\*\*\* OnoOS STOP" "$log" && break
+    kill -0 "$qemu_pid" 2>/dev/null || break
+    sleep 1
+done
+sleep 1
+kill "$qemu_pid" 2>/dev/null || true
+wait "$qemu_pid" 2>/dev/null || true
+qemu_pid=
+tr -d '\r' < "$log" | sed 's/\x1b\[[0-9;?]*[A-Za-z]//g' > "$log.txt"
+LAST_LOG="$log.txt"
+[ -n "${FDE_TEST_LOGS:-}" ] && cp "$log.txt" "$FDE_TEST_LOGS/fde-test-system-serial.log"
+expect "Boot fingerprint: "
+expect "system volume: the kernel will be loaded from it"
+expect "system on an encrypted volume"
+expect 'io: boot volume is \Device\OnoVol'
+expect "svn 1  ONOTEST.SYS"
+expect "OnoOS: boot complete"
+dd if="$work/sysdisk.img" of="$work/sysvol-after.img" bs=512 skip="$sys_start" count="$sys_sectors" status=none
+if "$ONOVOL" info "$work/sysvol-after.img" | grep -q "minimum SVN  loader 0, kernel 1, driver 1"; then
+    echo "fde-test: ok      system volume header records the kernel's security version"
+else
+    echo "fde-test: MISSING anti-rollback minimum in the system volume header" >&2
+    "$ONOVOL" info "$work/sysvol-after.img" >&2 || true
+    failures=$((failures + 1))
+fi
+if grep -aq "ONOKRNL" "$work/sysvol-after.img"; then
+    echo "fde-test: MISSING system files are visible in plaintext on the disk" >&2
+    failures=$((failures + 1))
+else
+    echo "fde-test: ok      no system file name in plaintext on the disk"
 fi
 
 if [ "$failures" -eq 0 ]; then

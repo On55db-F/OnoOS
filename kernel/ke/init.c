@@ -337,6 +337,7 @@ static void KiPhase1Initialize(LOADER_BLOCK *Lb)
     KdPrint("\n");
     CrRunSelfTests(KiSelfTestCheck);
     KdPrint("ke: firmware Secure Boot %s\n", Lb->BootFlags & LB_BOOT_SECURE_BOOT ? "enforced" : "off");
+    KeInitializeMeasurements(Lb);
 
     // ACPI, PCI, storage, file systems, keyboard.
     IoInitSystem(Lb);

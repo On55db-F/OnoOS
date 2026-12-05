@@ -18,6 +18,7 @@
 #include <stdint.h>
 
 #define SHA256_DIGEST_SIZE 32
+#define SHA384_DIGEST_SIZE 48
 #define SHA512_DIGEST_SIZE 64
 
 typedef struct {
@@ -42,6 +43,9 @@ void RtlSha256(const void *Data, size_t Length, uint8_t Digest[SHA256_DIGEST_SIZ
 void RtlSha512Init(SHA512_CONTEXT *Ctx);
 void RtlSha512Update(SHA512_CONTEXT *Ctx, const void *Data, size_t Length);
 void RtlSha512Final(SHA512_CONTEXT *Ctx, uint8_t Digest[SHA512_DIGEST_SIZE]);
+// SHA-384: Init, then RtlSha512Update, then RtlSha384Final.
+void RtlSha384Init(SHA512_CONTEXT *Ctx);
+void RtlSha384Final(SHA512_CONTEXT *Ctx, uint8_t Digest[SHA384_DIGEST_SIZE]);
 
 #define ED25519_PUBLIC_KEY_SIZE 32
 #define ED25519_SECRET_KEY_SIZE 32      // the RFC 8032 32-byte seed

@@ -73,7 +73,9 @@ typedef struct {
     uint64_t SigningTime;       // seconds since 1970-01-01 UTC, informational only
     uint8_t  SignerId[32];      // SHA-256 of the signer's key set (docs/CODE-INTEGRITY.md)
     uint16_t Algorithms[ONOSIG_MAX_RECORDS];   // algorithm of each record, in order; 0 after
-    uint8_t  Reserved[16];      // zero
+    uint32_t SecurityVersion;   // anti-rollback: security version number (SVN) of this image,
+                                // compared by the verifier with a stored minimum (docs/MEASURED-BOOT.md)
+    uint8_t  Reserved[12];      // zero
     uint8_t  ImageDigest[64];   // DigestAlg output, zero padded
 } ONOOS_IMAGE_SIGNATURE_HEADER;
 

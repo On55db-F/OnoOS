@@ -11,6 +11,9 @@ set(ONOOS_CRYPTO_SOURCES
     ${CMAKE_SOURCE_DIR}/lib/crypto/crpk.c
     ${CMAKE_SOURCE_DIR}/lib/crypto/craes.c
     ${CMAKE_SOURCE_DIR}/lib/crypto/crhbs.c
+    ${CMAKE_SOURCE_DIR}/lib/crypto/crmeasure.c
+    ${CMAKE_SOURCE_DIR}/lib/crypto/crhash.c
+    ${CMAKE_SOURCE_DIR}/lib/crypto/craead.c
     ${CMAKE_SOURCE_DIR}/kernel/crypto/crvol.c
     ${CMAKE_SOURCE_DIR}/lib/crypto/crtest.c
     ${CMAKE_SOURCE_DIR}/lib/crypto/mldsa.c

@@ -51,6 +51,12 @@ static const uint64_t H512[8] = {
     0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL, 0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL
 };
 
+// SHA-384 (FIPS 180-4 5.3.4): SHA-512 with its own initial value, truncated.
+static const uint64_t H384[8] = {
+    0xcbbb9d5dc1059ed8ULL, 0x629a292a367cd507ULL, 0x9159015a3070dd17ULL, 0x152fecd8f70e5939ULL,
+    0x67332667ffc00b31ULL, 0x8eb44a8768581511ULL, 0xdb0c2e0d64f98fa7ULL, 0x47b5481dbefa4fa4ULL
+};
+
 static inline uint32_t Ror32(uint32_t X, unsigned N) { return (X >> N) | (X << (32 - N)); }
 static inline uint64_t Ror64(uint64_t X, unsigned N) { return (X >> N) | (X << (64 - N)); }
 
@@ -223,4 +229,22 @@ void RtlSha512Final(SHA512_CONTEXT *Ctx, uint8_t Digest[SHA512_DIGEST_SIZE])
         StoreBe64(Digest + 8 * i, Ctx->State[i]);
     for (size_t i = 0; i < sizeof(*Ctx); i++)
         ((volatile uint8_t *)Ctx)[i] = 0;
+}
+
+void RtlSha384Init(SHA512_CONTEXT *Ctx)
+{
+    for (int i = 0; i < 8; i++)
+        Ctx->State[i] = H384[i];
+    Ctx->Length = 0;
+    Ctx->Used = 0;
+}
+
+void RtlSha384Final(SHA512_CONTEXT *Ctx, uint8_t Digest[SHA384_DIGEST_SIZE])
+{
+    uint8_t Full[SHA512_DIGEST_SIZE];
+    RtlSha512Final(Ctx, Full);
+    for (int i = 0; i < SHA384_DIGEST_SIZE; i++)
+        Digest[i] = Full[i];
+    for (size_t i = 0; i < sizeof(Full); i++)
+        ((volatile uint8_t *)Full)[i] = 0;
 }

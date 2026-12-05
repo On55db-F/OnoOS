@@ -26,6 +26,7 @@
 // and SetupMode = 0. Test builds for virtual machines leave it off, and say so.
 
 #include "efi.h"
+#include "bootpolicy.h"
 #include "crenv.h"
 #include <onoos/citrust.h>   // generated trust list (cmake/signing.cmake)
 #include <onoos/pe.h>
@@ -257,6 +258,28 @@ EFI_STATUS EFIAPI OnoShimMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTa
     Print(L"signature ok (");
     PrintAscii(R.Key->Name);
     Print(L")\r\n");
+
+    // Anti-rollback (docs/MEASURED-BOOT.md): a loader older than the newest
+    // one this machine has started is refused, then the minimum goes up.
+    ONO_ROLLBACK_POLICY Policy;
+    OnoReadRollbackPolicy(gST, &Policy);
+    if (R.SecurityVersion < Policy.MinLoaderSvn) {
+        gBS->FreePool(File);
+        Print(L"  the loader's security version is older than the minimum recorded on this machine\r\n");
+        return Fail(L"anti-rollback: refusing an older, possibly vulnerable boot loader", EFI_SECURITY_VIOLATION);
+    }
+    ONO_ROLLBACK_POLICY Raise = { 1, R.SecurityVersion, 0, 0 };
+    if (!OnoRaiseRollbackPolicy(gST, &Raise))
+        Print(L"  (could not record the loader's security version)\r\n");
+
+    // Measured boot: the log starts here, with the Secure Boot state and the
+    // loader that is about to run.
+    ONO_MEASUREMENT_LOG *Log = OnoBootMeasurementLog(gST);
+    if (Log) {
+        uint8_t State[2] = { (uint8_t)SecureBoot, (uint8_t)SetupMode };
+        CrMeasureExtend(Log, ONO_MEASURE_SECURE_BOOT, 0, State, sizeof(State), "SecureBoot,SetupMode");
+        CrMeasureExtendDigest(Log, ONO_MEASURE_LOADER, R.SecurityVersion, R.Digest512, "\\EFI\\ONOOS\\ONOLDR.EFI");
+    }
 
     EFI_IMAGE_ENTRY Entry;
     Status = MapImage(File, Size, &Entry);

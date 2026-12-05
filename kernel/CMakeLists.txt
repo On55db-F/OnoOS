@@ -24,6 +24,7 @@ add_executable(onokrnl
     ke/apc.c
     ke/smptest.c
     ke/random.c
+    ke/measure.c
     ke/gs.c
     ke/guard.c
     ke/amd64/guard.S

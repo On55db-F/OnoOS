@@ -221,9 +221,11 @@ binary compatible with Windows yet (see `kernel/include/onoos/io.h`).
   arbitrary certificate tables, seeded with a valid hybrid signature
   (`tests/fuzz/corpus/fuzz_imgsig`).
 
+Measured boot and anti-rollback (security version `SecurityVersion` in the
+signature header, `onosign --svn`): see [MEASURED-BOOT.md](MEASURED-BOOT.md).
+
 ## Not done yet
 
-- Measured boot and anti-rollback: see [SECURE-BOOT.md](SECURE-BOOT.md).
 - `NtLoadDriver` (needs the registry's service keys) with
   `SeLoadDriverPrivilege`; today drivers load only at boot from a fixed list
   (`kernel/io/ioload.c`).

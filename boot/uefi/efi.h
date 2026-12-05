@@ -38,6 +38,10 @@ typedef uint64_t EFI_VIRTUAL_ADDRESS;
 #define EFI_NOT_READY        (EFI_ERROR_BIT | 6)
 #endif
 #define EFI_SECURITY_VIOLATION (EFI_ERROR_BIT | 26)
+#define EFI_BAD_BUFFER_SIZE  (EFI_ERROR_BIT | 4)
+#define EFI_DEVICE_ERROR     (EFI_ERROR_BIT | 7)
+#define EFI_WRITE_PROTECTED  (EFI_ERROR_BIT | 8)
+#define EFI_MEDIA_CHANGED    (EFI_ERROR_BIT | 13)
 
 typedef struct {
     uint32_t Data1;
@@ -137,7 +141,8 @@ typedef struct {
     void *CloseEvent;
     void *CheckEvent;
 
-    void *InstallProtocolInterface;
+    EFI_STATUS (EFIAPI *InstallProtocolInterface)(EFI_HANDLE *Handle, const EFI_GUID *Protocol,
+                                                  int InterfaceType, void *Interface);
     void *ReinstallProtocolInterface;
     void *UninstallProtocolInterface;
     EFI_STATUS (EFIAPI *HandleProtocol)(EFI_HANDLE Handle, const EFI_GUID *Protocol, void **Interface);
@@ -145,7 +150,7 @@ typedef struct {
     void *RegisterProtocolNotify;
     void *LocateHandle;
     void *LocateDevicePath;
-    void *InstallConfigurationTable;
+    EFI_STATUS (EFIAPI *InstallConfigurationTable)(const EFI_GUID *Guid, void *Table);
 
     void *LoadImage;
     void *StartImage;
@@ -293,9 +298,12 @@ typedef struct EFI_BLOCK_IO_PROTOCOL {
     void               *Reset;
     EFI_STATUS (EFIAPI *ReadBlocks)(struct EFI_BLOCK_IO_PROTOCOL *This, uint32_t MediaId, uint64_t Lba,
                                     UINTN BufferSize, void *Buffer);
-    void *WriteBlocks;
-    void *FlushBlocks;
+    EFI_STATUS (EFIAPI *WriteBlocks)(struct EFI_BLOCK_IO_PROTOCOL *This, uint32_t MediaId, uint64_t Lba,
+                                     UINTN BufferSize, const void *Buffer);
+    EFI_STATUS (EFIAPI *FlushBlocks)(struct EFI_BLOCK_IO_PROTOCOL *This);
 } EFI_BLOCK_IO_PROTOCOL;
+
+#define EFI_NATIVE_INTERFACE 0
 
 // --- Graphics output --------------------------------------------------------
 
@@ -355,8 +363,13 @@ typedef struct EFI_RUNTIME_SERVICES {
     EFI_STATUS (EFIAPI *GetVariable)(const CHAR16 *Name, const EFI_GUID *Vendor, uint32_t *Attributes,
                                      UINTN *DataSize, void *Data);
     void *GetNextVariableName;
-    void *SetVariable;
+    EFI_STATUS (EFIAPI *SetVariable)(const CHAR16 *Name, const EFI_GUID *Vendor, uint32_t Attributes,
+                                     UINTN DataSize, const void *Data);
 } EFI_RUNTIME_SERVICES;
+
+#define EFI_VARIABLE_NON_VOLATILE       0x00000001u
+#define EFI_VARIABLE_BOOTSERVICE_ACCESS 0x00000002u
+#define EFI_VARIABLE_RUNTIME_ACCESS     0x00000004u
 
 #define EFI_GLOBAL_VARIABLE_GUID \
     { 0x8BE4DF61, 0x93CA, 0x11D2, { 0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C } }

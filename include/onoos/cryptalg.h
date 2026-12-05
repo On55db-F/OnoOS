@@ -28,7 +28,7 @@ typedef uint16_t ONO_CRYPT_ALG;
 
 // Hashes
 #define ONO_ALG_SHA2_256            0x0001u
-#define ONO_ALG_SHA2_384            0x0002u   // reserved
+#define ONO_ALG_SHA2_384            0x0002u
 #define ONO_ALG_SHA2_512            0x0003u
 #define ONO_ALG_SHA3_256            0x0004u   // reserved
 #define ONO_ALG_SHA3_512            0x0005u   // reserved
@@ -60,7 +60,7 @@ typedef uint16_t ONO_CRYPT_ALG;
 #define ONO_ALG_AES_256_XTS         0x0301u   // IEEE 1619 / SP 800-38E, storage
 #define ONO_ALG_AES_256_GCM         0x0302u   // SP 800-38D, AEAD
 #define ONO_ALG_AES_256_KW          0x0303u   // reserved: SP 800-38F key wrap
-#define ONO_ALG_CHACHA20_POLY1305   0x0304u   // reserved: RFC 8439
+#define ONO_ALG_CHACHA20_POLY1305   0x0304u   // RFC 8439
 
 // Key derivation / password hashing
 #define ONO_ALG_ARGON2ID            0x0401u   // RFC 9106

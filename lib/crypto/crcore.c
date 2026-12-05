@@ -33,6 +33,7 @@ void CrZeroize(void *Buffer, size_t Length)
 
 static const CR_ALG_INFO Algorithms[] = {
     { ONO_ALG_SHA2_256, "SHA-256", 0, 0, 32, 0 },
+    { ONO_ALG_SHA2_384, "SHA-384", 0, 0, 48, 0 },
     { ONO_ALG_SHA2_512, "SHA-512", 0, 0, 64, 0 },
     { ONO_ALG_BLAKE2B_512, "BLAKE2b-512", 0, 0, 64, 0 },
     { ONO_ALG_ED25519, "Ed25519", 32, 32, 64, 0 },
@@ -53,6 +54,10 @@ static const CR_ALG_INFO Algorithms[] = {
       ONO_X25519_ML_KEM_1024_SECRET_KEY_SIZE, ONO_X25519_ML_KEM_1024_CIPHERTEXT_SIZE, 64 },
     { ONO_ALG_AES_256_XTS, "XTS-AES-256", 0, 64, 16, 0 },
     { ONO_ALG_AES_256_KW, "AES-256-KW", 0, 32, 8, 0 },
+    { ONO_ALG_AES_256_GCM, "AES-256-GCM", 0, 32, 16, 0 },
+    { ONO_ALG_CHACHA20_POLY1305, "ChaCha20-Poly1305", 0, 32, 16, 0 },
+    { ONO_ALG_HKDF_SHA2_256, "HKDF-SHA-256", 0, 0, 0, 0 },
+    { ONO_ALG_HMAC_SHA2_256, "HMAC-SHA-256", 0, 0, 32, 0 },
     { ONO_ALG_ARGON2ID, "Argon2id", 0, 0, 0, 0 },
     { ONO_ALG_HKDF_SHA2_512, "HKDF-SHA-512", 0, 0, 0, 0 },
     { ONO_ALG_HMAC_SHA2_512, "HMAC-SHA-512", 0, 0, 64, 0 },
@@ -187,6 +192,15 @@ CR_STATUS CrHash(ONO_CRYPT_ALG Alg, const void *Data, size_t Length, uint8_t *Di
         RtlSha512Update(&Ctx, Data, Length);
         RtlSha512Final(&Ctx, Digest);
         CrZeroize(&Ctx, sizeof(Ctx));
+        return CR_OK;
+    }
+    case ONO_ALG_SHA2_384: {
+        if (DigestSize != SHA384_DIGEST_SIZE)
+            return CR_INVALID_PARAMETER;
+        SHA512_CONTEXT Ctx;
+        RtlSha384Init(&Ctx);
+        RtlSha512Update(&Ctx, Data, Length);
+        RtlSha384Final(&Ctx, Digest);
         return CR_OK;
     }
     case ONO_ALG_BLAKE2B_512:

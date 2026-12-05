@@ -735,6 +735,14 @@ void KiFxInitialize(KFX_SAVE_AREA *Area);
 // Random numbers for exploit mitigations (ke/random.c): RDRAND when
 // present, mixed with the time stamp counter. Not for cryptography.
 void KeInitializeRandom(uint64_t BootEntropy);
+
+// Measured boot (ke/measure.c, docs/MEASURED-BOOT.md).
+#include <onoos/measure.h>
+#include <onoos/loaderblock.h>
+void KeInitializeMeasurements(const LOADER_BLOCK *Lb);
+void KeMeasure(uint32_t Type, uint32_t SecurityVersion, const uint8_t Digest[64], const char *Description);
+bool KeQueryMeasurements(ONO_MEASUREMENT_LOG *Out);
+uint32_t KeMinimumDriverSecurityVersion(void);   // anti-rollback minimum for OnoOS-signed drivers
 uint64_t KeGetRandom64(void);
 bool KeHasHardwareRandom(void);
 void KiInitializeSecurityCookie(void);

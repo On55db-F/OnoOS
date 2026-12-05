@@ -76,10 +76,31 @@ static NTSTATUS Validate(const char *Name, const void *File, uint64_t Size, uint
         memcpy(Info->RecordAlgorithm, R.RecordAlgorithm, sizeof(R.RecordAlgorithm));
         memcpy(Info->RecordOffset, R.RecordOffset, sizeof(R.RecordOffset));
     }
+    // Anti-rollback for drivers of the OnoOS signer (docs/MEASURED-BOOT.md):
+    // an older, possibly vulnerable driver of an earlier release is refused.
+    // Other vendors' signers have their own version schemes.
+    bool RolledBack = S == IMGSIG_OK && Usage == ONOSIG_USAGE_DRIVER && R.Key == &OnoTrustedKeys[0] &&
+                      R.SecurityVersion < KeMinimumDriverSecurityVersion();
     if (!Quiet && S != IMGSIG_OK) {
         VidSetColor(VID_COLOR_WARNING, VID_COLOR_BG);
         KdPrint("ci: refused %s: %s\n", Name, RtlImageSignatureStatusText(S));
         VidSetColor(VID_COLOR_TEXT, VID_COLOR_BG);
+    }
+    if (RolledBack) {
+        if (!Quiet) {
+            VidSetColor(VID_COLOR_WARNING, VID_COLOR_BG);
+            KdPrint("ci: refused %s: security version %u is older than the minimum %u (anti-rollback)\n", Name,
+                    R.SecurityVersion, KeMinimumDriverSecurityVersion());
+            VidSetColor(VID_COLOR_TEXT, VID_COLOR_BG);
+        }
+        return STATUS_DRIVER_BLOCKED;
+    }
+    if (S == IMGSIG_OK && Usage == ONOSIG_USAGE_DRIVER && !Quiet) {
+        const char *Base = Name;
+        for (const char *P = Name; *P; P++)
+            if (*P == '\\')
+                Base = P + 1;
+        KeMeasure(ONO_MEASURE_DRIVER, R.SecurityVersion, R.Digest512, Base);
     }
     return StatusFor(S);
 }

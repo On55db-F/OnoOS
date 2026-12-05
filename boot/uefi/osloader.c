@@ -22,11 +22,13 @@
 #include <onoos/version.h>
 #include <onoos/citrust.h>   // generated trust list (cmake/signing.cmake)
 #include "crenv.h"
+#include "bootpolicy.h"
+#include "volunlock.h"
 #include <onoos/cr.h>
 
-void OnoUnlockVolumes(EFI_SYSTEM_TABLE *SystemTable, LOADER_BLOCK *Lb);   // volunlock.c
 
 void *memset(void *Dest, int Value, size_t Count);
+size_t strlen(const char *Str);
 void *memcpy(void *Dest, const void *Src, size_t Count);
 
 #define PAGE_SIZE 4096ULL
@@ -49,6 +51,7 @@ static const char *const BootFileNames[] = { "NTDLL.DLL", "ONOINIT.EXE" };
 static EFI_SYSTEM_TABLE  *gST;
 static EFI_BOOT_SERVICES *gBS;
 static EFI_HANDLE         gImage;
+static EFI_HANDLE         gSystemFs;   // decrypted system volume, or NULL: the boot device
 
 // --- Console helpers --------------------------------------------------------
 
@@ -94,12 +97,13 @@ static void PrintAscii(const char *Text)
 
 // Code integrity for the kernel image: same verifier as the kernel uses for
 // drivers, on the same buffer that is then loaded (no second read).
-static EFI_STATUS VerifyKernelSignature(const void *File, UINTN Size)
+static EFI_STATUS VerifyKernelSignature(const void *File, UINTN Size, IMGSIG_RESULT *Result)
 {
     IMGSIG_RESULT R;
     IMGSIG_STATUS S = RtlImageSignatureVerify(File, Size, ONOSIG_USAGE_KERNEL, OnoTrustedKeys,
                                               sizeof(OnoTrustedKeys) / sizeof(OnoTrustedKeys[0]),
                                               NULL, 0, &R);
+    *Result = R;
     if (S != IMGSIG_OK) {
         Print(L"\r\n  signature: ");
         PrintAscii(RtlImageSignatureStatusText(S));
@@ -194,9 +198,14 @@ static EFI_STATUS ReadFile(const CHAR16 *Path, int KeepPages, void **Buffer, UIN
     EFI_FILE_PROTOCOL *Root, *File;
     EFI_STATUS Status;
 
-    Status = gBS->HandleProtocol(gImage, &LoadedImageGuid, (void **)&Loaded);
-    if (EFI_ERROR(Status)) return Status;
-    Status = gBS->HandleProtocol(Loaded->DeviceHandle, &FsGuid, (void **)&Fs);
+    if (gSystemFs) {
+        // Encrypted system volume (volunlock.c): kernel and boot files.
+        Status = gBS->HandleProtocol(gSystemFs, &FsGuid, (void **)&Fs);
+    } else {
+        Status = gBS->HandleProtocol(gImage, &LoadedImageGuid, (void **)&Loaded);
+        if (EFI_ERROR(Status)) return Status;
+        Status = gBS->HandleProtocol(Loaded->DeviceHandle, &FsGuid, (void **)&Fs);
+    }
     if (EFI_ERROR(Status)) return Status;
     Status = Fs->OpenVolume(Fs, &Root);
     if (EFI_ERROR(Status)) return Status;
@@ -372,7 +381,7 @@ static EFI_STATUS LoadKernelImage(const uint8_t *File, UINTN FileSize, KERNEL_IM
 
 // --- Boot files ---------------------------------------------------------------
 
-static void LoadBootFiles(LOADER_BLOCK *Lb)
+static void LoadBootFiles(LOADER_BLOCK *Lb, ONO_MEASUREMENT_LOG *Log)
 {
     LB_BOOT_FILE *Files = AllocPages(PAGES(sizeof(LB_BOOT_FILE) * LB_MAX_BOOT_FILES), EfiLoaderData);
     if (!Files)
@@ -404,6 +413,8 @@ static void LoadBootFiles(LOADER_BLOCK *Lb)
         F->Name[j] = 0;
         F->PhysicalBase = (uint64_t)Data;
         F->Size = Size;
+        if (Log)
+            CrMeasureExtend(Log, ONO_MEASURE_BOOT_FILE, 0, Data, Size, BootFileNames[i]);
         Print(L"ok\r\n");
     }
 }
@@ -522,16 +533,58 @@ EFI_STATUS EFIAPI OnoLoaderMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *System
     Print(L"\r\n");
     gST->ConOut->SetAttribute(gST->ConOut, EFI_TEXT_ATTR(EFI_LIGHTGRAY, EFI_BLACK));
 
+    // Boot information block.
+    LOADER_BLOCK *Lb = AllocPages(PAGES(sizeof(LOADER_BLOCK)), EfiLoaderData);
+    if (!Lb)
+        return Fail(L"out of memory", EFI_OUT_OF_RESOURCES);
+    memset(Lb, 0, sizeof(*Lb));
+    Lb->Signature = ONOOS_LOADER_BLOCK_SIGNATURE;
+    Lb->Version = ONOOS_LOADER_BLOCK_VERSION;
+    Lb->Size = sizeof(LOADER_BLOCK);
+
+    // Measured boot: continue the log the shim started (docs/MEASURED-BOOT.md).
+    ONO_MEASUREMENT_LOG *Log = OnoBootMeasurementLog(gST);
+    OnoPromptMeasurementLog = Log;
+
+    // Encrypted volumes first: the system itself may be on one
+    // (docs/DISK-ENCRYPTION.md).
+    ONO_SYSTEM_VOLUME Sys;
+    OnoUnlockVolumes(gST, Lb, &Sys);
+    if (Sys.Found) {
+        gSystemFs = Sys.FsHandle;
+        Lb->BootFlags |= LB_BOOT_SYSTEM_VOLUME;
+        memcpy(Lb->SystemVolumeId, Sys.VolumeId, 16);
+        if (Log)
+            CrMeasureExtend(Log, ONO_MEASURE_SYSTEM_VOLUME, 0, Sys.VolumeId, 16, "system volume id");
+    }
+
+    // Anti-rollback minimums: UEFI variable and system volume header.
+    ONO_ROLLBACK_POLICY Policy;
+    OnoReadRollbackPolicy(gST, &Policy);
+    if (Sys.Found) {
+        if (Sys.Policy.MinLoaderSvn > Policy.MinLoaderSvn) Policy.MinLoaderSvn = Sys.Policy.MinLoaderSvn;
+        if (Sys.Policy.MinKernelSvn > Policy.MinKernelSvn) Policy.MinKernelSvn = Sys.Policy.MinKernelSvn;
+        if (Sys.Policy.MinDriverSvn > Policy.MinDriverSvn) Policy.MinDriverSvn = Sys.Policy.MinDriverSvn;
+    }
+
     // Kernel image.
     void *File;
     UINTN FileSize;
-    Print(L"Loading \\ONOOS\\SYSTEM\\ONOKRNL.EXE ... ");
+    Print(Sys.Found ? L"Loading \\ONOOS\\SYSTEM\\ONOKRNL.EXE from the encrypted system volume ... "
+                    : L"Loading \\ONOOS\\SYSTEM\\ONOKRNL.EXE ... ");
     Status = ReadFile(KernelPath, 0, &File, &FileSize);
     if (EFI_ERROR(Status))
         return Fail(L"cannot read the kernel file", Status);
-    Status = VerifyKernelSignature(File, FileSize);
+    IMGSIG_RESULT Sig;
+    Status = VerifyKernelSignature(File, FileSize, &Sig);
     if (EFI_ERROR(Status))
         return Fail(L"the kernel is not signed by a trusted OnoOS key; refusing to start it", Status);
+    if (Sig.SecurityVersion < Policy.MinKernelSvn) {
+        Print(L"\r\n  the kernel's security version is older than the minimum recorded for this machine\r\n");
+        return Fail(L"anti-rollback: refusing an older, possibly vulnerable kernel", EFI_SECURITY_VIOLATION);
+    }
+    if (Log)
+        CrMeasureExtendDigest(Log, ONO_MEASURE_KERNEL, Sig.SecurityVersion, Sig.Digest512, "ONOKRNL.EXE");
 
     KERNEL_IMAGE Kernel;
     Status = LoadKernelImage(File, FileSize, &Kernel);
@@ -544,21 +597,13 @@ EFI_STATUS EFIAPI OnoLoaderMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *System
     PrintHex(Kernel.VirtualBase);
     Print(L"\r\n");
 
-    // Boot information block.
-    LOADER_BLOCK *Lb = AllocPages(PAGES(sizeof(LOADER_BLOCK)), EfiLoaderData);
-    if (!Lb)
-        return Fail(L"out of memory", EFI_OUT_OF_RESOURCES);
-    memset(Lb, 0, sizeof(*Lb));
-    Lb->Signature = ONOOS_LOADER_BLOCK_SIGNATURE;
-    Lb->Version = ONOOS_LOADER_BLOCK_VERSION;
-    Lb->Size = sizeof(LOADER_BLOCK);
     Lb->KernelPhysicalBase = Kernel.PhysicalBase;
     Lb->KernelVirtualBase = Kernel.VirtualBase;
     Lb->KernelImageSize = Kernel.ImageSize;
     GetFramebuffer(&Lb->Framebuffer);
     GetAcpiRsdp(Lb);
     GetCommandLine(Lb);
-    LoadBootFiles(Lb);
+    LoadBootFiles(Lb, Log);
 
     // Firmware Secure Boot state, for the kernel's information.
     {
@@ -577,8 +622,33 @@ EFI_STATUS EFIAPI OnoLoaderMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *System
     // RDRAND, through the loader's own generator).
     if (CrRandomBytes(Lb->BootEntropy, sizeof(Lb->BootEntropy)) == CR_OK)
         Lb->BootFlags |= LB_BOOT_ENTROPY;
-    // Encrypted volumes: key files and passphrases (docs/DISK-ENCRYPTION.md).
-    OnoUnlockVolumes(gST, Lb);
+
+    // Raise the minimums to what just verified (they never go down): the
+    // kernel and the drivers of this release share the kernel's SVN.
+    ONO_ROLLBACK_POLICY Raise = { 1, 0, Sig.SecurityVersion, Sig.SecurityVersion };
+    if (!OnoRaiseRollbackPolicy(gST, &Raise))
+        Print(L"  (could not record the kernel's security version in firmware)\r\n");
+    if (!OnoRaiseVolumeRollback(&Sys, &Raise))
+        Print(L"  (could not record the kernel's security version in the system volume)\r\n");
+    OnoForgetSystemVolume(&Sys);
+    if (Raise.MinDriverSvn > Policy.MinDriverSvn)
+        Policy.MinDriverSvn = Raise.MinDriverSvn;
+    Lb->MinDriverSvn = Policy.MinDriverSvn;
+    Lb->KernelSvn = Sig.SecurityVersion;
+
+    if (Log) {
+        CrMeasureExtend(Log, ONO_MEASURE_COMMAND_LINE, 0, Lb->CommandLine, strlen(Lb->CommandLine), "command line");
+        CrMeasureExtend(Log, ONO_MEASURE_ROLLBACK, 0, &Policy, sizeof(Policy), "anti-rollback minimums");
+        Lb->MeasurementLog = (uint64_t)(UINTN)Log;
+        Lb->BootFlags |= LB_BOOT_MEASURED;
+        char Fp[20];
+        CrMeasureFingerprint(Log, Fp);
+        Print(L"Measured boot: ");
+        PrintHex(Log->Count);
+        Print(L" events, fingerprint ");
+        PrintAscii(Fp);
+        Print(L"\r\n");
+    }
 
     // A first memory map, to size the page tables and the final map buffer.
     UINTN MapSize = 0, MapKey, DescSize;

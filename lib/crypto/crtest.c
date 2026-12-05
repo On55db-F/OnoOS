@@ -173,6 +173,46 @@ static const uint8_t KwWrapped[40] = {
     0x7a, 0x02, 0xdd, 0x21,
 };
 
+
+// SHA-384 ("abc", FIPS 180-4), HMAC-SHA-256/384 (RFC 4231 case 2),
+// HKDF-SHA-256 (RFC 5869 case 1), AES-256-GCM (McGrew-Viega case 14),
+// ChaCha20-Poly1305 (RFC 8439 2.8.2 tag), and SHA-256 of both AEADs over a
+// 77-byte message (partial blocks, associated data).
+static const uint8_t Sha384Abc[48] = {
+    0xcb, 0x00, 0x75, 0x3f, 0x45, 0xa3, 0x5e, 0x8b, 0xb5, 0xa0, 0x3d, 0x69, 0x9a, 0xc6, 0x50, 0x07,
+    0x27, 0x2c, 0x32, 0xab, 0x0e, 0xde, 0xd1, 0x63, 0x1a, 0x8b, 0x60, 0x5a, 0x43, 0xff, 0x5b, 0xed,
+    0x80, 0x86, 0x07, 0x2b, 0xa1, 0xe7, 0xcc, 0x23, 0x58, 0xba, 0xec, 0xa1, 0x34, 0xc8, 0x25, 0xa7,
+};
+static const uint8_t Hmac256Expected[32] = {
+    0x5b, 0xdc, 0xc1, 0x46, 0xbf, 0x60, 0x75, 0x4e, 0x6a, 0x04, 0x24, 0x26, 0x08, 0x95, 0x75, 0xc7,
+    0x5a, 0x00, 0x3f, 0x08, 0x9d, 0x27, 0x39, 0x83, 0x9d, 0xec, 0x58, 0xb9, 0x64, 0xec, 0x38, 0x43,
+};
+static const uint8_t Hmac384Expected[48] = {
+    0xaf, 0x45, 0xd2, 0xe3, 0x76, 0x48, 0x40, 0x31, 0x61, 0x7f, 0x78, 0xd2, 0xb5, 0x8a, 0x6b, 0x1b,
+    0x9c, 0x7e, 0xf4, 0x64, 0xf5, 0xa0, 0x1b, 0x47, 0xe4, 0x2e, 0xc3, 0x73, 0x63, 0x22, 0x44, 0x5e,
+    0x8e, 0x22, 0x40, 0xca, 0x5e, 0x69, 0xe2, 0xc7, 0x8b, 0x32, 0x39, 0xec, 0xfa, 0xb2, 0x16, 0x49,
+};
+static const uint8_t Hkdf256Expected[42] = {
+    0x3c, 0xb2, 0x5f, 0x25, 0xfa, 0xac, 0xd5, 0x7a, 0x90, 0x43, 0x4f, 0x64, 0xd0, 0x36, 0x2f, 0x2a,
+    0x2d, 0x2d, 0x0a, 0x90, 0xcf, 0x1a, 0x5a, 0x4c, 0x5d, 0xb0, 0x2d, 0x56, 0xec, 0xc4, 0xc5, 0xbf,
+    0x34, 0x00, 0x72, 0x08, 0xd5, 0xb8, 0x87, 0x18, 0x58, 0x65,
+};
+static const uint8_t GcmTc14[32] = {
+    0xce, 0xa7, 0x40, 0x3d, 0x4d, 0x60, 0x6b, 0x6e, 0x07, 0x4e, 0xc5, 0xd3, 0xba, 0xf3, 0x9d, 0x18,
+    0xd0, 0xd1, 0xc8, 0xa7, 0x99, 0x99, 0x6b, 0xf0, 0x26, 0x5b, 0x98, 0xb5, 0xd4, 0x8a, 0xb9, 0x19,
+};
+static const uint8_t ChaChaPolyTag[16] = {
+    0x1a, 0xe1, 0x0b, 0x59, 0x4f, 0x09, 0xe2, 0x6a, 0x7e, 0x90, 0x2e, 0xcb, 0xd0, 0x60, 0x06, 0x91,
+};
+static const uint8_t Gcm77Hash[32] = {
+    0xec, 0x8a, 0x5a, 0xa3, 0xcf, 0xe3, 0xdb, 0xe0, 0x01, 0x56, 0x75, 0xda, 0xb9, 0x8c, 0x6f, 0x96,
+    0x36, 0xb2, 0xf0, 0xf1, 0x13, 0x3f, 0x81, 0x8b, 0x92, 0x15, 0x6c, 0xf8, 0x8e, 0x35, 0x92, 0x31,
+};
+static const uint8_t ChaCha77Hash[32] = {
+    0x7c, 0x2d, 0xd9, 0x02, 0x5d, 0x4c, 0x25, 0x0f, 0x85, 0x3b, 0x70, 0xb0, 0x26, 0x3c, 0xcb, 0x35,
+    0x82, 0xbc, 0x14, 0xdc, 0xf2, 0xe8, 0x34, 0xf8, 0xd1, 0x26, 0x3a, 0xc1, 0x54, 0x04, 0xe9, 0xa0,
+};
+
 static bool Equal(const void *A, const void *B, size_t N)
 {
     return RtlCryptoEqual(A, B, N);
@@ -275,6 +315,65 @@ static void TestSymmetric(void)
     Wrapped[5] ^= 1;
     Report(KwOk && CrAesKeyUnwrap(Key, Wrapped, 40, Unwrapped) == CR_DECRYPT_FAILED,
            "crypto: AES-256 key wrap (RFC 3394), tampering detected");
+}
+
+static void TestAead(void)
+{
+    uint8_t D[48];
+    Report(CrHash(ONO_ALG_SHA2_384, "abc", 3, D, 48) == CR_OK && Equal(D, Sha384Abc, 48), "crypto: SHA-384");
+    CR_HASH_CTX H;
+    bool Ok = CrHashInit(&H, ONO_ALG_SHA2_384) == CR_OK;
+    CrHashUpdate(&H, "a", 1);
+    CrHashUpdate(&H, "bc", 2);
+    CrHashPeek(&H, D);
+    Ok = Ok && Equal(D, Sha384Abc, 48);
+    CrHashFinal(&H, D);
+    Report(Ok && Equal(D, Sha384Abc, 48), "crypto: incremental hash, peek keeps the context");
+    Report(CrHmac(ONO_ALG_SHA2_256, "Jefe", 4, "what do ya want for nothing?", 28, D) == CR_OK &&
+               Equal(D, Hmac256Expected, 32) &&
+               CrHmac(ONO_ALG_SHA2_384, "Jefe", 4, "what do ya want for nothing?", 28, D) == CR_OK &&
+               Equal(D, Hmac384Expected, 48),
+           "crypto: HMAC-SHA-256 and HMAC-SHA-384 (RFC 4231)");
+    uint8_t Ikm[22], Salt[13], Info[10], Prk[32], Okm[42];
+    for (int i = 0; i < 22; i++) Ikm[i] = 0x0B;
+    for (int i = 0; i < 13; i++) Salt[i] = (uint8_t)i;
+    for (int i = 0; i < 10; i++) Info[i] = (uint8_t)(0xF0 + i);
+    Report(CrHkdfExtract(ONO_ALG_SHA2_256, Salt, 13, Ikm, 22, Prk) == CR_OK &&
+               CrHkdfExpand(ONO_ALG_SHA2_256, Prk, 32, Info, 10, Okm, 42) == CR_OK && Equal(Okm, Hkdf256Expected, 42),
+           "crypto: HKDF-SHA-256 (RFC 5869)");
+
+    uint8_t Zero[32] = { 0 }, Out[32], Back[16];
+    Ok = CrAeadSeal(ONO_ALG_AES_256_GCM, Zero, 32, Zero, 12, NULL, 0, Zero, 16, Out) == CR_OK &&
+         Equal(Out, GcmTc14, 32) &&
+         CrAeadOpen(ONO_ALG_AES_256_GCM, Zero, 32, Zero, 12, NULL, 0, Out, 32, Back) == CR_OK && Equal(Back, Zero, 16);
+    Out[31] ^= 1;
+    Report(Ok && CrAeadOpen(ONO_ALG_AES_256_GCM, Zero, 32, Zero, 12, NULL, 0, Out, 32, Back) == CR_DECRYPT_FAILED,
+           "crypto: AES-256-GCM (SP 800-38D), tampering refused");
+
+    static const char Sunscreen[] = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip "
+                                    "for the future, sunscreen would be it.";
+    static const uint8_t CcNonce[12] = { 0x07, 0, 0, 0, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47 };
+    static const uint8_t CcAd[12] = { 0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7 };
+    uint8_t CcKey[32], Sealed[114 + 16];
+    for (int i = 0; i < 32; i++) CcKey[i] = (uint8_t)(0x80 + i);
+    Report(CrAeadSeal(ONO_ALG_CHACHA20_POLY1305, CcKey, 32, CcNonce, 12, CcAd, 12, Sunscreen, 114, Sealed) == CR_OK &&
+               Equal(Sealed + 114, ChaChaPolyTag, 16),
+           "crypto: ChaCha20-Poly1305 (RFC 8439)");
+
+    uint8_t Key[32], Nonce[12], Msg[77], Ct[77 + 16];
+    for (int i = 0; i < 32; i++) Key[i] = (uint8_t)i;
+    for (int i = 0; i < 12; i++) Nonce[i] = (uint8_t)i;
+    for (int i = 0; i < 77; i++) Msg[i] = (uint8_t)(i * 7);
+    static const ONO_CRYPT_ALG Aeads[2] = { ONO_ALG_AES_256_GCM, ONO_ALG_CHACHA20_POLY1305 };
+    const uint8_t *Hashes[2] = { Gcm77Hash, ChaCha77Hash };
+    Ok = true;
+    for (int a = 0; a < 2; a++) {
+        Ok = Ok && CrAeadSeal(Aeads[a], Key, 32, Nonce, 12, "OnoOS AEAD", 10, Msg, 77, Ct) == CR_OK &&
+             HashIs(Ct, sizeof(Ct), Hashes[a]) &&
+             CrAeadOpen(Aeads[a], Key, 32, Nonce, 12, "OnoOS AEAD", 10, Ct, sizeof(Ct), Ct) == CR_OK &&
+             Equal(Ct, Msg, 77);
+    }
+    Report(Ok, "crypto: AEAD partial blocks with associated data, in place");
 }
 
 static void TestMlDsa(void)
@@ -431,6 +530,7 @@ const char *CrRunSelfTests(void (*ReportCallback)(bool Ok, const char *What))
     Failed = NULL;
     ReportFn = ReportCallback;
     TestSymmetric();
+    TestAead();
     TestMlDsa();
     TestMlKem();
     TestHashBased();
