@@ -13,7 +13,11 @@ All of it was written from public sources: the Intel and AMD manuals (SMEP, SMAP
 | Zeroed locals (`-ftrivial-auto-var-init=zero`) | whole kernel | stores on function entry; +9 % code size |
 | UMIP, with emulation for user mode | `ke/amd64/cpu.c`, `trap.c` | none, except a #GP for each emulated instruction |
 | CR0.WP / CR4 pinning | `amd64.h`, `ke/sched.c` | two register reads per context switch |
-| LFENCE after SWAPGS, AC cleared on entry | `ke/amd64/trap.S` | one LFENCE per interrupt or exception from user mode |
+| LFENCE after SWAPGS, AC cleared on every entry | `ke/amd64/trap.S` | one LFENCE per entry from user mode, a POPFQ per interrupt |
+| Kernel ASLR (KASLR), 18 bits | `boot/uefi/osloader.c` | none at run time |
+| 2 KiB stack frame limit (build error) | `CMakeLists.txt` | none |
+| Last system calls per processor on the STOP screen | `ke/syscall.c` | a few stores per system call |
+| Stack cookies in user images (`/GS`) | `dll/gs`, ntdll loader | as in the kernel |
 | Paranoid GS base for NMI, #DF, #MC | `ke/amd64/trap.S` | an MSR read on those three vectors only |
 | Service index masked against speculation | `ke/syscall.c` | two instructions per system call |
 | Hardened pool | `ex/pool.c` | a checksum per allocation and free |
@@ -73,9 +77,45 @@ CR0.WP and CR4.SMEP/SMAP/UMIP are pinned. `KeWriteCr0` and `KeWriteCr4` always s
 ### Entry and exit paths
 
 - **SWAPGS speculation:** after each SWAPGS on entry from user mode, an LFENCE keeps the processor from speculatively running kernel code with the user GS base, and the reverse.
-- **RFLAGS.AC:** user mode can set AC. The entry path clears it so that SMAP is in force from the first kernel instruction.
+- **RFLAGS.AC:** the entry path clears AC on every interrupt and exception, so SMAP is in force from the first kernel instruction. This covers AC set by user mode and AC left set by a kernel user-memory copy that was interrupted; the IRETQ gives the copy its AC back.
 - **Paranoid GS for NMI, #DF and #MC:** these can arrive on the instructions next to SWAPGS, where the CS of the interrupted code no longer tells which GS base is loaded. For these vectors the entry path reads IA32_GS_BASE and runs SWAPGS only when it does not hold a kernel address. It records that choice in bit 63 of the frame's error code, so the exit path undoes exactly what the entry did.
 - **System service number:** after the bounds check, the number is masked with a CMP/SBB sequence (`KiIndexNoSpeculation`), so a mispredicted check cannot read past the service table (Spectre variant 1).
+
+### Kernel ASLR
+
+The UEFI loader loads `ONOKRNL.EXE` at a random 2 MiB boundary of its 512 GiB slot (0xFFFFF80000000000 to 0xFFFFF87FFFFFFFFF), which gives 18 bits of entropy. It mixes three sources: `EFI_RNG_PROTOCOL`, RDRAND and the time stamp counter.
+
+The loader then applies the kernel's DIR64 relocations. The headers keep the file's `ImageBase`. The kernel's start-up check that compares its read-only sections with the file on disk applies the same fixups to the file copy first.
+
+The STOP screen prints the image base, so an address in it can be turned into an offset in the file.
+
+### Bounded stack use
+
+- **Frame limit:** no kernel function may use more than 2 KiB of stack (`-Wframe-larger-than=2048` is an error). Large buffers go to the pool.
+- **Exception:** the vendored post-quantum and Argon2 code keeps its temporaries on the stack and gets 8 KiB. Kernel stacks are 32 KiB.
+- **Recursion:** every recursive function in the kernel and ntdll has a fixed bound:
+  - the namespace walk at boot stops at depth 8;
+  - page tables have four levels;
+  - forwarded exports are followed at most 8 deep;
+  - symbolic links are followed at most 32 times per lookup.
+- **Intermediate arrays:**
+  - handles: at most 64;
+  - groups: at most 256;
+  - privileges: at most 64;
+  - object type nodes: at most 256.
+
+  The limit is checked before anything is allocated.
+
+### System service audit
+
+Every `Nt*` service was reviewed for the same rules:
+
+- each user pointer is reached only through `MmCopyFromUser`/`MmCopyToUser`/`MmProbeFor*`;
+- variable-length data is captured into kernel memory once, then validated;
+- a length that is read twice is checked again after the second read;
+- sizes are bounded before any addition or multiplication that could wrap.
+
+The audit found three integer-wrap cases and fixed them: the view size in `MmMapViewOfSection`, and the base plus size in `MmFreeVirtualMemory` and `MmProtectVirtualMemory`. None corrupted memory, but each could create empty or wrong ranges.
 
 ### Pool
 
@@ -111,6 +151,14 @@ An image whose headers allow it (`DYNAMIC_BASE`, relocations not stripped) gets 
 The relocation is applied to the image's shared segment pages as they are read from disk. The segment keeps a per-page index of its DIR64 fixups and patches `OptionalHeader.ImageBase` in the headers. Every process maps the image at that base and shares its pages, as on other NT systems: no private copies and no per-process cost.
 
 If a process already uses that range, the image is mapped elsewhere and relocated by copy-on-write, as before. Images that cannot move (no `DYNAMIC_BASE`, relocations stripped, other fixup types, or a fixup that crosses a page) keep their preferred base.
+
+### Stack cookies in user mode
+
+User images are compiled with `-fstack-protector-strong` and linked with `dll/gs` (`onoos_gs`). That library provides `__security_cookie`, its check and the image's load configuration (`_load_config_used`), which publishes the cookie's address.
+
+Before any code of a module runs, the ntdll loader replaces the linker's default cookie of every module with a random value for this process. It does the same for programs built with Microsoft's tools, which carry the same structure.
+
+A mismatch ends the process with `STATUS_STACK_BUFFER_OVERRUN` through a direct system call. That path does no unwinding and runs no handlers, so it does not depend on anything the overflow may have damaged. `onoinit` checks at every boot that its cookie was randomised.
 
 ## Fuzzing
 
@@ -161,6 +209,20 @@ CI runs it on two processors (about 5 minutes under TCG).
 
 A new system service needs an entry in `Signatures[]` to be fuzzed in depth. If it could end the process or unmap its memory, it also needs a rule in `Prepare()`.
 
+### Corpus
+
+`tests/fuzz/corpus/<target>` keeps the inputs that the fuzzers found interesting, minimised: valid structures and the edge cases.
+
+- `tools/fuzz-host.sh` replays every input before fuzzing, and CI does the same on every push. A change to the security structures or to `Rtl*` is therefore checked against all of them at once.
+- `tools/fuzz-host.sh replay` only replays.
+- `tools/fuzz-host.sh merge` adds the new coverage of earlier runs to the corpus. Commit the new files.
+
+### Reproducing a crash
+
+- **The seed:** `onofuzz` prints its seed first. Build with `-DONOFUZZ_SEED=n` to replay the same sequence of calls.
+- **The last calls:** the kernel keeps the last 16 system calls of each processor (time stamp, process, thread, service, first four arguments) and the STOP screen prints them. A crash that depends on a race between processors shows which calls ran just before it, and in which order.
+- **Races:** the kernel runs two fuzzer instances at once, and they share a few object names (`\BaseNamedObjects\OnoFuzz0`–`3`). Their create, open, security and close calls on those names therefore race on different processors.
+
 ### Bugs found and fixed
 
 - An access-allowed ACE could grant ACCESS_SYSTEM_SECURITY or MAXIMUM_ALLOWED as ordinary rights (host fuzzer).
@@ -171,8 +233,12 @@ A new system service needs an entry in `Signatures[]` to be fuzzed in depth. If 
 
 ## Not done yet
 
-- **Kernel ASLR:** the kernel and drivers load at fixed addresses. The loader already relocates drivers, so the next step is a random base chosen by the UEFI loader.
-- **CET shadow stacks:** user and kernel shadow stacks need XSAVES state management and a CET-aware user mode.
-- **Indirect call checks:** forward-edge checks like Clang's KCFI are not used, because KCFI needs a type hash in front of every called function and drivers built with other toolchains (Windows drivers) have none. A check against a bitmap of valid call targets, in the style of Control Flow Guard, would work with such drivers and is the planned route.
+- **CET shadow stacks:** user and kernel shadow stacks need XSAVES state management and a CET-aware user mode. The QEMU emulator that CI uses cannot run CET, so this needs hardware to test.
+- **Indirect call checks:** forward-edge checks like Clang's KCFI are not used, because KCFI needs a type hash in front of every called function and drivers built with other toolchains (Windows drivers) have none. A check against a bitmap of valid call targets, in the style of Control Flow Guard, would work with such drivers and is the planned route. Clang 18 already emits the call checks for x86-64 Windows targets (`-cfguard`, a dispatch through `__guard_dispatch_icall_fptr`). The kernel side is still missing:
+  - a load configuration with the guard fields;
+  - a bitmap of valid targets built at boot;
+  - an assembly dispatch routine that keeps the argument registers;
+  - the rule that drivers without guard tables are valid as a whole.
 - **Hypervisor-enforced code integrity:** needs the hypervisor work on the roadmap.
-- **Stack cookies in user mode:** the compiler flags apply to the kernel. Setting the `SecurityCookie` of each image's load configuration at load time (for programs built with `/GS`) belongs to the ntdll loader.
+- **Drivers in a random place:** driver images already load at addresses chosen at run time in system space, but not yet at random ones.
+- **Protecting the mitigation variables:** `KiCr4Pinned` and the pool secret sit in writable data. An attacker who already has an arbitrary kernel write could change them. Hypervisor protection would close this.
