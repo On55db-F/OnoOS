@@ -139,8 +139,15 @@ NTSTATUS SeFilterToken(TOKEN *Source, uint32_t Flags, uint32_t DisableCount, con
 bool SeTokenIsRestricted(TOKEN *Token);
 // Links an elevated (full) token and its filtered (limited) token: their
 // elevation types become Full and Limited and TokenLinkedToken returns the
-// other one.
-void SeLinkTokens(TOKEN *Full, TOKEN *Limited);
+// other one. Refused (STATUS_INVALID_PARAMETER) unless Limited is a strict
+// reduction of Full (SeTokenIsSubset): linking never lets a token reach a
+// more powerful one it was not derived from.
+NTSTATUS SeLinkTokens(TOKEN *Full, TOKEN *Limited);
+// True if everything Small can do, Large can do: same user, every group
+// Small may use (enabled or deny-only) is in Large, every privilege Small
+// holds is in Large, Small's integrity is not above Large's, and if Large
+// is restricted, Small is restricted to a subset of the same SIDs.
+bool SeTokenIsSubset(TOKEN *Small, TOKEN *Large);
 // The token linked to Token, referenced, or NULL.
 TOKEN *SeReferenceLinkedToken(TOKEN *Token);
 
@@ -169,6 +176,33 @@ NTSTATUS SeImpersonateClient(PETHREAD_OPAQUE Thread, TOKEN *Token, bool Effectiv
 TOKEN *SeReferenceThreadToken(PETHREAD_OPAQUE Thread, bool *EffectiveOnly);
 // Drops the impersonation token of a dying thread (ps delete routine).
 void SeReleaseThreadSecurity(PETHREAD_OPAQUE Thread);
+// Stops Thread impersonating, whatever it held (thread exit: a dead thread
+// must not keep its client's identity for whoever still has a handle).
+void SeRevertThreadImpersonation(PETHREAD_OPAQUE Thread);
+
+// Scoped impersonation for kernel code that acts for a client: the current
+// thread impersonates Client until the scope ends, then gets back exactly
+// the token it had before (or none). Declare the scope with
+// SE_SCOPED_IMPERSONATION so that SeEndImpersonation runs on every path out
+// of the block, error paths and early returns included:
+//
+//     SE_SCOPED_IMPERSONATION(Scope);
+//     if (!NT_SUCCESS(Status = SeBeginImpersonation(&Scope, Client, UserMode)))
+//         return Status;
+//     ... work as the client; any return reverts ...
+//
+// SeEndImpersonation may also be called early; it does nothing the second
+// time. Never ends with the client's identity left on the thread.
+typedef struct {
+    PETHREAD_OPAQUE Thread;
+    TOKEN *Previous;                    // referenced while the scope is active
+    bool PreviousEffectiveOnly;
+    bool Active;
+} SE_IMPERSONATION_SCOPE;
+NTSTATUS SeBeginImpersonation(SE_IMPERSONATION_SCOPE *Scope, TOKEN *Client, KPROCESSOR_MODE Mode);
+void SeEndImpersonation(SE_IMPERSONATION_SCOPE *Scope);
+#define SE_SCOPED_IMPERSONATION(Name) \
+    SE_IMPERSONATION_SCOPE Name __attribute__((cleanup(SeEndImpersonation))) = { 0 }
 // The anonymous logon token (S-1-5-7), referenced.
 TOKEN *SeReferenceAnonymousToken(void);
 // Integrity RID of the token (SECURITY_MANDATORY_*_RID).

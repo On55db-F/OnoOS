@@ -9,6 +9,7 @@
 // first sessions.
 
 #include <onoos/ntapi.h>
+#include "lsa.h"
 
 static void Print(const char *Format, ...)
 {
@@ -736,6 +737,184 @@ static bool CheckTokenServices(void)
     return true;
 }
 
+// --- Minimal LSA ------------------------------------------------------------------
+
+// A test-only verifier: one fixed secret, compared in constant time. The
+// real one comes with the credential store.
+static const char TestSecret[] = "onoinit-test-only";
+
+static NTSTATUS VerifyTestSecret(const char *Account, uint32_t Rid, const void *Secret, size_t SecretLength)
+{
+    (void)Account;
+    (void)Rid;
+    if (SecretLength != sizeof(TestSecret) - 1)
+        return STATUS_LOGON_FAILURE;
+    uint8_t Difference = 0;
+    for (size_t i = 0; i < SecretLength; i++)
+        Difference |= ((const uint8_t *)Secret)[i] ^ (uint8_t)TestSecret[i];
+    return Difference ? STATUS_LOGON_FAILURE : STATUS_SUCCESS;
+}
+
+static bool TokenAuthenticationId(HANDLE Token, LUID *Id)
+{
+    TOKEN_STATISTICS S;
+    ULONG Length;
+    if (!NT_SUCCESS(NtQueryInformationToken(Token, TokenStatistics, &S, sizeof(S), &Length)))
+        return false;
+    *Id = S.AuthenticationId;
+    return true;
+}
+
+static bool SameLuid(LUID A, LUID B)
+{
+    return A.LowPart == B.LowPart && A.HighPart == B.HighPart;
+}
+
+static ULONG ElevationType(HANDLE Token)
+{
+    ULONG Type = 0, Length;
+    NtQueryInformationToken(Token, TokenElevationType, &Type, sizeof(Type), &Length);
+    return Type;
+}
+
+static uint32_t IntegrityRid(HANDLE Token)
+{
+    uint64_t Buffer[16];
+    ULONG Length;
+    if (!NT_SUCCESS(NtQueryInformationToken(Token, TokenIntegrityLevel, Buffer, sizeof(Buffer), &Length)))
+        return ~0u;
+    SID *Sid = (SID *)((TOKEN_MANDATORY_LABEL *)Buffer)->Label.Sid;
+    return Sid->SubAuthority[Sid->SubAuthorityCount - 1];
+}
+
+// The token's user is S-1-5-21-0-0-0-Rid (or S-1-5-Rid for a service).
+static bool UserRid(HANDLE Token, uint32_t *Rid)
+{
+    uint64_t Buffer[16];
+    ULONG Length;
+    if (!NT_SUCCESS(NtQueryInformationToken(Token, TokenUser, Buffer, sizeof(Buffer), &Length)))
+        return false;
+    SID *Sid = (SID *)((TOKEN_USER *)Buffer)->User.Sid;
+    *Rid = Sid->SubAuthority[Sid->SubAuthorityCount - 1];
+    return true;
+}
+
+// Exactly one logon SID, S-1-5-5-X-Y.
+static bool HasLogonSid(HANDLE Token)
+{
+    uint64_t Buffer[16];
+    ULONG Length;
+    if (!NT_SUCCESS(NtQueryInformationToken(Token, TokenLogonSid, Buffer, sizeof(Buffer), &Length)))
+        return false;
+    TOKEN_GROUPS *G = (TOKEN_GROUPS *)Buffer;
+    SID *Sid = G->GroupCount == 1 ? (SID *)G->Groups[0].Sid : NULL;
+    return Sid && Sid->SubAuthorityCount == 3 && Sid->SubAuthority[0] == SECURITY_LOGON_IDS_RID &&
+           (G->Groups[0].Attributes & SE_GROUP_LOGON_ID) == SE_GROUP_LOGON_ID;
+}
+
+static bool CheckLsa(void)
+{
+    HANDLE Self;
+    if (!NT_SUCCESS(NtOpenProcessToken(NtCurrentProcess(), TOKEN_QUERY, &Self)))
+        SECURITY_FAIL("LSA: open own token");
+    bool CreateTokenBefore = PrivilegeEnabled(Self, SE_CREATE_TOKEN_PRIVILEGE);
+    bool TcbBefore = PrivilegeEnabled(Self, SE_TCB_PRIVILEGE);
+
+    if (!NT_SUCCESS(LsaAddAccount("OnoUser", 1001, LsaAccountUser)) ||
+        !NT_SUCCESS(LsaAddAccount("OnoAdmin", 1002, LsaAccountAdministrator)) ||
+        LsaAddAccount("onouser", 1003, LsaAccountUser) != STATUS_USER_EXISTS ||
+        LsaAddAccount("Other", 1001, LsaAccountUser) != STATUS_USER_EXISTS ||
+        LsaAddAccount("Low", 500, LsaAccountUser) != STATUS_INVALID_PARAMETER ||
+        LsaAddAccount("Bad Name", 1004, LsaAccountUser) != STATUS_INVALID_PARAMETER)
+        SECURITY_FAIL("LSA: account table");
+
+    // No verifier installed: nobody logs on interactively.
+    LSA_LOGON_RESULT User, Admin, Service, Bad;
+    const SIZE_T SecretLength = sizeof(TestSecret) - 1;
+    if (LsaLogonUser("OnoUser", LsaLogonInteractive, TestSecret, SecretLength, &User) != STATUS_LOGON_FAILURE)
+        SECURITY_FAIL("LSA: logon without a credential verifier");
+    LsaSetCredentialVerifier(VerifyTestSecret);
+    if (LsaLogonUser("OnoUser", LsaLogonInteractive, "wrong", 5, &Bad) != STATUS_LOGON_FAILURE || Bad.Token ||
+        LsaLogonUser("Nobody", LsaLogonInteractive, TestSecret, SecretLength, &Bad) != STATUS_LOGON_FAILURE ||
+        LsaLogonUser("OnoUser", LsaLogonService, TestSecret, SecretLength, &Bad) != STATUS_LOGON_TYPE_NOT_GRANTED ||
+        LsaLogonUser("LocalService", LsaLogonInteractive, NULL, 0, &Bad) != STATUS_LOGON_TYPE_NOT_GRANTED ||
+        LsaLogonUser("LocalService", LsaLogonService, "x", 1, &Bad) != STATUS_LOGON_FAILURE)
+        SECURITY_FAIL("LSA: refused logons");
+
+    // A standard user: a new session, its own user and logon SIDs, medium.
+    LUID Id;
+    uint32_t Rid;
+    static const LUID System = SYSTEM_LUID, LocalServiceSession = LOCALSERVICE_LUID;
+    if (!NT_SUCCESS(LsaLogonUser("onouser", LsaLogonInteractive, TestSecret, SecretLength, &User)) ||
+        !User.OwnsSession || !TokenAuthenticationId(User.Token, &Id) || !SameLuid(Id, User.LogonId) ||
+        SameLuid(Id, System) || !UserRid(User.Token, &Rid) || Rid != 1001 || !HasLogonSid(User.Token) ||
+        IntegrityRid(User.Token) != SECURITY_MANDATORY_MEDIUM_RID ||
+        ElevationType(User.Token) != TokenElevationTypeDefault ||
+        !PrivilegeEnabled(User.Token, SE_CHANGE_NOTIFY_PRIVILEGE) || PrivilegeEnabled(User.Token, SE_SHUTDOWN_PRIVILEGE))
+        SECURITY_FAIL("LSA: standard user logon");
+
+    // An administrator: a limited token, linked to the full one.
+    BOOLEAN Equal = true;
+    TOKEN_LINKED_TOKEN Link = { NULL };
+    ULONG Length;
+    if (!NT_SUCCESS(LsaLogonUser("OnoAdmin", LsaLogonInteractive, TestSecret, SecretLength, &Admin)) ||
+        ElevationType(Admin.Token) != TokenElevationTypeLimited ||
+        IntegrityRid(Admin.Token) != SECURITY_MANDATORY_MEDIUM_RID || PrivilegeEnabled(Admin.Token, SE_DEBUG_PRIVILEGE) ||
+        !NT_SUCCESS(NtQueryInformationToken(Admin.Token, TokenLinkedToken, &Link, sizeof(Link), &Length)) ||
+        ElevationType(Link.LinkedToken) != TokenElevationTypeFull ||
+        IntegrityRid(Link.LinkedToken) != SECURITY_MANDATORY_HIGH_RID ||
+        !TokenAuthenticationId(Link.LinkedToken, &Id) || !SameLuid(Id, Admin.LogonId) ||
+        !NT_SUCCESS(NtCompareTokens(Admin.Token, Link.LinkedToken, &Equal)) || Equal)
+        SECURITY_FAIL("LSA: administrator logon (linked tokens)");
+    NtClose(Link.LinkedToken);
+    // Two logons, two sessions.
+    if (SameLuid(Admin.LogonId, User.LogonId))
+        SECURITY_FAIL("LSA: one session per logon");
+
+    // A service: the account's well-known session, never ended by logoff.
+    if (!NT_SUCCESS(LsaLogonUser("LocalService", LsaLogonService, NULL, 0, &Service)) || Service.OwnsSession ||
+        !TokenAuthenticationId(Service.Token, &Id) || !SameLuid(Id, LocalServiceSession) ||
+        !UserRid(Service.Token, &Rid) || Rid != SECURITY_LOCAL_SERVICE_RID || !HasLogonSid(Service.Token) ||
+        !PrivilegeEnabled(Service.Token, SE_IMPERSONATE_PRIVILEGE))
+        SECURITY_FAIL("LSA: service logon");
+
+    // Logoff ends the sessions it made: they cannot be ended twice.
+    BOOLEAN Was;
+    LUID UserSession = User.LogonId, AdminSession = Admin.LogonId;
+    if (!NT_SUCCESS(LsaLogoff(&User)) || !NT_SUCCESS(LsaLogoff(&Admin)) || !NT_SUCCESS(LsaLogoff(&Service)) ||
+        !NT_SUCCESS(RtlAdjustPrivilege(SE_TCB_PRIVILEGE, true, false, &Was)) ||
+        NtDeleteLogonSession(&UserSession) != STATUS_NO_SUCH_LOGON_SESSION ||
+        NtDeleteLogonSession(&AdminSession) != STATUS_NO_SUCH_LOGON_SESSION ||
+        NtDeleteLogonSession(&LocalServiceSession) == STATUS_SUCCESS)
+        SECURITY_FAIL("LSA: logoff ends the session");
+    if (!Was)
+        RtlAdjustPrivilege(SE_TCB_PRIVILEGE, false, false, &Was);
+
+    // A logon that fails half way leaves no session and no token behind.
+    LUID Earlier = AdminSession;
+    for (int Step = 1; Step <= 2; Step++) {
+        LUID Abandoned;
+        LsapInjectFault(Step, NULL);
+        NTSTATUS Status = LsaLogonUser("OnoAdmin", LsaLogonInteractive, TestSecret, SecretLength, &Bad);
+        LsapInjectFault(0, &Abandoned);
+        if (NT_SUCCESS(Status) || Bad.Token || SameLuid(Abandoned, Earlier) || !(Abandoned.LowPart | Abandoned.HighPart) ||
+            !NT_SUCCESS(RtlAdjustPrivilege(SE_TCB_PRIVILEGE, true, false, &Was)) ||
+            NtDeleteLogonSession(&Abandoned) != STATUS_NO_SUCH_LOGON_SESSION)
+            SECURITY_FAIL("LSA: failed logon undone");
+        Earlier = Abandoned;
+        if (!Was)
+            RtlAdjustPrivilege(SE_TCB_PRIVILEGE, false, false, &Was);
+    }
+
+    // The privileges the LSA turned on are back to what they were.
+    if (PrivilegeEnabled(Self, SE_CREATE_TOKEN_PRIVILEGE) != CreateTokenBefore ||
+        PrivilegeEnabled(Self, SE_TCB_PRIVILEGE) != TcbBefore)
+        SECURITY_FAIL("LSA: privileges restored");
+    LsaSetCredentialVerifier(NULL);
+    NtClose(Self);
+    return true;
+}
+
 // --- User APCs ------------------------------------------------------------------
 
 static volatile int ApcCalls;
@@ -827,6 +1006,9 @@ NTSTATUS NtProcessStartup(ONOOS_PEB *Peb)
         return STATUS_UNSUCCESSFUL;
     Print("onoinit: security: impersonation, NtCreateToken, restricted and linked tokens, "
           "object type access checks work\n");
+    if (!CheckLsa())
+        return STATUS_UNSUCCESSFUL;
+    Print("onoinit: lsa: logon sessions, user/administrator/service tokens, logoff and failed logons work\n");
 
     if (!CheckMitigations())
         return STATUS_UNSUCCESSFUL;

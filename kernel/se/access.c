@@ -213,9 +213,12 @@ typedef struct {
     const GENERIC_MAPPING *Mapping;
     bool Maximum;
     ACCESS_MASK Forbidden;              // removed by the integrity policy
-    // Work arrays, Count entries each.
+    // Work arrays, Count entries each, allocated once before the lock is
+    // taken: the evaluation itself never allocates and never recurses.
     ACCESS_MASK *Remaining, *Have, *Allowed, *Denied;
     bool *Failed;
+    int16_t *ParentOf;                  // -1 for the root
+    uint16_t *EndOf;                    // one past the node's subtree
 } SEP_CHECK;
 
 static int32_t FindNode(const SEP_CHECK *C, const SE_GUID *Guid)
@@ -233,22 +236,38 @@ static uint32_t Level(const SEP_CHECK *C, uint32_t i)
     return C->Nodes ? C->Nodes[i].Level : 0;
 }
 
+// Fills ParentOf and EndOf in one pass over a valid tree (levels start at
+// 0 and grow by at most one): a stack of the open ancestors, at most
+// ACCESS_MAX_LEVEL + 1 deep.
+static void IndexTree(SEP_CHECK *C)
+{
+    int16_t Open[ACCESS_MAX_LEVEL + 1];
+    int Depth = 0;
+    for (uint32_t i = 0; i < C->Count; i++) {
+        uint32_t L = Level(C, i);
+        while (Depth > (int)L) {
+            Depth--;
+            C->EndOf[Open[Depth]] = (uint16_t)i;    // the subtree closes before i
+        }
+        C->ParentOf[i] = Depth ? Open[Depth - 1] : -1;
+        Open[Depth++] = (int16_t)i;
+    }
+    while (Depth > 0) {
+        Depth--;
+        C->EndOf[Open[Depth]] = (uint16_t)C->Count;
+    }
+}
+
 // One past the last node of the subtree rooted at Node.
 static uint32_t SubtreeEnd(const SEP_CHECK *C, uint32_t Node)
 {
-    uint32_t End = Node + 1;
-    while (End < C->Count && Level(C, End) > Level(C, Node))
-        End++;
-    return End;
+    return C->EndOf[Node];
 }
 
 // Parent of Node, or -1 for a root.
 static int32_t Parent(const SEP_CHECK *C, uint32_t Node)
 {
-    for (int32_t i = (int32_t)Node - 1; i >= 0; i--)
-        if (Level(C, (uint32_t)i) < Level(C, Node))
-            return i;
-    return -1;
+    return C->ParentOf[Node];
 }
 
 static void ApplyAllow(SEP_CHECK *C, uint32_t i, ACCESS_MASK Mask)
@@ -432,17 +451,27 @@ NTSTATUS SeAccessCheckByType(PSECURITY_DESCRIPTOR Sd, PSID PrincipalSelf, TOKEN 
     }
 
     // Work arrays: on the stack for the usual single node.
+    // Count is at most SE_MAX_OBJECT_TYPES (checked above), so the block
+    // size cannot overflow.
     ACCESS_MASK SmallMasks[6];
     bool SmallFlags[2];
+    int16_t SmallParent[1];
+    uint16_t SmallEnd[1];
     ACCESS_MASK *Masks = SmallMasks;
     bool *Flags = SmallFlags;
+    int16_t *ParentOf = SmallParent;
+    uint16_t *EndOf = SmallEnd;
     void *Pool = NULL;
     if (Count > 1) {
-        Pool = ExAllocatePoolZero(Count * (6 * sizeof(ACCESS_MASK) + 2 * sizeof(bool)), ACCESS_TAG);
+        Pool = ExAllocatePoolZero(Count * (6 * sizeof(ACCESS_MASK) + 2 * sizeof(bool) + sizeof(int16_t) +
+                                           sizeof(uint16_t)),
+                                  ACCESS_TAG);
         if (!Pool)
             return STATUS_INSUFFICIENT_RESOURCES;
         Masks = Pool;
-        Flags = (bool *)(Masks + 6 * Count);
+        ParentOf = (int16_t *)(Masks + 6 * Count);
+        EndOf = (uint16_t *)(ParentOf + Count);
+        Flags = (bool *)(EndOf + Count);
     }
     SEP_CHECK C = { 0 };
     C.Token = Token;
@@ -456,6 +485,9 @@ NTSTATUS SeAccessCheckByType(PSECURITY_DESCRIPTOR Sd, PSID PrincipalSelf, TOKEN 
     C.Allowed = Masks + 2 * Count;
     C.Denied = Masks + 3 * Count;
     C.Failed = Flags;
+    C.ParentOf = ParentOf;
+    C.EndOf = EndOf;
+    IndexTree(&C);
     ACCESS_MASK *FirstHave = Masks + 4 * Count;
     bool *FirstFailed = Flags + Count;
 

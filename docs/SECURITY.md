@@ -29,7 +29,8 @@ The security reference monitor never records what users do. Audit ACEs are accep
 | Impersonation | `kernel/se/impersonate.c` | Thread tokens, the effective token, the rules of who may impersonate whom |
 | Services | `kernel/se/tokensvc.c`, `impsvc.c`, `logonsvc.c` | The system services below |
 | Object glue | `kernel/ob/obsec.c` | Descriptor of each object, checks on handle creation, namespace security |
-| Self-tests | `kernel/se/setest.c`, `programs/onoinit` | About 75 boot checks in the kernel, and end-to-end tests from user mode (impersonation, `NtCreateToken`, restricted and linked tokens, `NtAccessCheckByType`) |
+| LSA | `programs/onoinit/lsa.c` | The minimal user-mode logon service: accounts, logon sessions, token issuance |
+| Self-tests | `kernel/se/setest.c`, `programs/onoinit`, `tests/fuzz` | About 90 boot checks in the kernel, end-to-end tests from user mode (impersonation, `NtCreateToken`, restricted and linked tokens, `NtAccessCheckByType`, LSA logons), host fuzzing with a versioned seed corpus |
 
 ## Tokens
 
@@ -43,7 +44,7 @@ A token holds the user SID, groups with their attributes (enabled, deny-only, ow
 
 ### Logon sessions
 
-Every token belongs to a logon session (its `AuthenticationId`). The well-known sessions (system `0x3E7`, anonymous `0x3E6`, local service `0x3E5`, network service `0x3E4`) always exist. The kernel creates a session for a logon (`SeCreateLogonSession`) and ends it (`SeDeleteLogonSession`); an ended session takes no new token and goes away with its last token. `NtCreateToken` only accepts an existing session (`STATUS_NO_SUCH_LOGON_SESSION`). Nothing is recorded about who logged on or when.
+Every token belongs to a logon session (its `AuthenticationId`). The well-known sessions (system `0x3E7`, anonymous `0x3E6`, local service `0x3E5`, network service `0x3E4`) always exist. The kernel creates a session for a logon (`SeCreateLogonSession`) and ends it (`SeDeleteLogonSession`), and so can a user-mode logon service holding `SeTcbPrivilege` (`NtCreateLogonSession`, `NtDeleteLogonSession`, services `0x3A`/`0x3B`); an ended session takes no new token and goes away with its last token. At most 4096 created sessions exist at once (`STATUS_QUOTA_EXCEEDED`), so a caller cannot exhaust pool with sessions it never ends; the well-known sessions cannot be ended. `NtCreateToken` only accepts an existing session (`STATUS_NO_SUCH_LOGON_SESSION`). Nothing is recorded about who logged on or when.
 
 ### Impersonation
 
@@ -54,12 +55,14 @@ A thread impersonates by holding an impersonation token (`NtSetInformationThread
 - OnoOS also reduces to identification, **even with `SeImpersonatePrivilege`**: a token above the caller's integrity level, and an unrestricted token for a restricted caller. A sandboxed or low-integrity process can therefore never act with more rights than it has by impersonating.
 - `NtImpersonateThread` gives the server a static copy of the client's effective token, never above the client's own impersonation level.
 - `NtOpenThreadToken(OpenAsSelf)` checks access with the process token instead of the impersonated one.
+- **Impersonation always ends.** Kernel code that acts for a client uses a scope guard: `SE_SCOPED_IMPERSONATION(Scope)` then `SeBeginImpersonation(&Scope, Client, Mode)`; when the block is left, by any `return`, `break` or `goto`, the thread gets back exactly the token (and effective-only flag) it had before, so nested scopes restore their outer one. `SeEndImpersonation` may also be called early and is idempotent. A thread that exits drops its impersonation token before its process's handles are closed (`PspExitThread`), so a dead thread never keeps a client's identity.
 
 ### Restricted, filtered and linked tokens
 
 - `NtFilterToken` (`CreateRestrictedToken`) copies a token and: makes the listed SIDs **deny-only**; deletes the listed privileges (`DISABLE_MAX_PRIVILEGE`: all but `SeChangeNotifyPrivilege`); adds **restricting SIDs** (intersected with the existing ones when the token is already restricted); `WRITE_RESTRICTED`, `SANDBOX_INERT`; `LUA_TOKEN` makes the limited token of an administrator (Administrators deny-only, at most medium integrity, only the privileges of a standard user, elevation type *Limited*).
 - A restricted token passes **two access checks**: one with its user and groups, one with its restricting SIDs, and gets only what both grant. A write-restricted token makes the second check for the write rights only (the same set as no-write-up).
-- **Linked tokens** (UAC-style elevation pairs): the full token and its limited token point at each other (`SeLinkTokens`, or `NtSetInformationToken(TokenLinkedToken)` with `SeCreateTokenPrivilege`; the token whose handle is given becomes the *Full* one). `TokenLinkedToken` returns the other token: the token itself to a caller with `SeTcbPrivilege`, an identification-level copy to others. The limited token holds a reference on the full one; the full one points back without a reference (no cycle).
+- **Linked tokens** (UAC-style elevation pairs): the full token and its limited token point at each other (`SeLinkTokens`, or `NtSetInformationToken(TokenLinkedToken)` with `SeCreateTokenPrivilege`; the token whose handle is given becomes the *Full* one). `TokenLinkedToken` returns the other token: the token itself to a caller with `SeTcbPrivilege`, an identification-level copy to others. The limited token holds a reference on the full one; the full one points back without a reference (no cycle): closing the last handle of the limited token frees both.
+- **A restricted token never climbs to its parent.** `SeLinkTokens` (and so `TokenLinkedToken`) refuses a pair unless the limited token is a subset of the full one (`SeTokenIsSubset`): same user; every usable (enabled, not deny-only) group of the limited token is in the full one; every privilege of the limited token is in the full one; integrity no higher; and if the full token is restricted, the limited one is restricted to a subset of its restricting SIDs. Linking a token to itself or in reverse is refused. `TokenLinkedToken` hands out the real full token only to a trusted caller (not restricted, not filtered, `SeTcbPrivilege` enabled); everyone else gets an identification-level copy, which cannot be used to act. Duplicating or filtering a token never copies its link.
 - `NtCreateToken` (with `SeCreateTokenPrivilege`) builds any token for a logon process: user, groups (attributes validated), privileges (well-known values only), owner, primary group, default DACL, source, existing logon session. A token made without an integrity group is *untrusted* (OnoOS's choice: fail closed). Its originating logon session is the creator's.
 
 ## Security descriptors
@@ -92,7 +95,7 @@ Not implemented yet: merging inherited ACEs into an explicit DACL (auto-inherita
 8. A `PRINCIPAL SELF` (`S-1-5-10`) ACE stands for the SID the caller passes to `NtAccessCheckByType`, and matches nothing otherwise.
 9. A restricted token is checked a second time with its restricting SIDs (see above).
 
-**Object type trees** (`SeAccessCheckByType`, `NtAccessCheckByType`, `NtAccessCheckByTypeResultList`): the caller describes the object as a tree of GUIDs (`OBJECT_TYPE_LIST`, level 0 the object, then property sets and properties, up to level 4, in pre-order; malformed trees and duplicate GUIDs are refused, at most 256 nodes). An object ACE whose type is in the tree applies to that node: an **allow** to the node and everything below it, a **deny** to the node, everything below it **and every node above it**; a node whose children all hold a right holds it too. Plain ACEs and object ACEs without a type apply to the whole tree; object ACEs with a type that is not in the tree (or when no tree is given, as in `SeAccessCheck`) are skipped. The result-list form returns one result per node.
+**Object type trees** (`SeAccessCheckByType`, `NtAccessCheckByType`, `NtAccessCheckByTypeResultList`): the caller describes the object as a tree of GUIDs (`OBJECT_TYPE_LIST`, level 0 the object, then property sets and properties, up to level 4, in pre-order; malformed trees and duplicate GUIDs are refused, at most 256 nodes). The tree is evaluated without recursion: one pass with a fixed-size stack (one slot per level) records each node's parent and the end of its subtree, in arrays allocated once and bounded by the node count, so every later lookup is constant time and the work is linear in the size of the tree. An object ACE whose type is in the tree applies to that node: an **allow** to the node and everything below it, a **deny** to the node, everything below it **and every node above it**; a node whose children all hold a right holds it too. Plain ACEs and object ACEs without a type apply to the whole tree; object ACEs with a type that is not in the tree (or when no tree is given, as in `SeAccessCheck`) are skipped. The result-list form returns one result per node.
 
 **Kernel-mode callers are trusted**: no check unless they pass `OBJ_FORCE_ACCESS_CHECK`. User-mode requests are always checked.
 
@@ -109,6 +112,21 @@ Not implemented yet: merging inherited ACEs into an explicit DACL (auto-inherita
 
 ntdll also exports the `Rtl*` routines of `rtlsec.h` (including `RtlAddAccessAllowedObjectAce` / `RtlAddAccessDeniedObjectAce`), `RtlAdjustPrivilege` and `RtlImpersonateSelf`. `OBJECT_ATTRIBUTES.SecurityDescriptor` and `SecurityQualityOfService` are now accepted by every service that takes object attributes.
 
+## Logon service (LSA)
+
+`programs/onoinit/lsa.c` is a minimal local security authority in user mode. It runs inside onoinit (single-threaded) until there is a way to call it from other processes. From the Microsoft Learn documentation of `LsaLogonUser`, `LogonUser`, "Logon Sessions", "How User Account Control works" and "Well-known SIDs":
+
+- **Accounts**: a bounded table (16) with the built-in service accounts LocalService (`S-1-5-19`) and NetworkService (`S-1-5-20`), and local accounts `S-1-5-21-0-0-0-RID` (RID 1000 or more; the machine domain is a fixed placeholder for now) added with `LsaAddAccount` as standard users or administrators. Names are 1 to 32 printable ASCII characters, compared without case.
+- **Credentials** are not checked by the LSA itself: the owner of the credential store installs a verifier (`LsaSetCredentialVerifier`). With none, every interactive logon fails. Every failure to prove an identity, unknown account included, is `STATUS_LOGON_FAILURE`, so accounts cannot be enumerated; a logon type the account does not have is `STATUS_LOGON_TYPE_NOT_GRANTED`.
+- **Interactive logon**: a new logon session (`NtCreateLogonSession`) and a primary token for it with the user, Everyone, LOCAL, INTERACTIVE, Authenticated Users, Users, a fresh **logon SID** `S-1-5-5-X-Y` (`SE_GROUP_LOGON_ID`), the integrity level, the privileges of the account's role (never `SeAuditPrivilege`), and a default DACL giving the user and SYSTEM full control and the logon SID read and execute. An **administrator** also gets Administrators, and the session runs with the limited (`LUA_TOKEN`) copy of that token, linked to the full high-integrity one: only the system can get the full token back.
+- **Service logon** (LocalService, NetworkService): the account's well-known session, system integrity, no secret accepted.
+- **Least privilege inside the LSA**: `SeTcbPrivilege` and `SeCreateTokenPrivilege` are turned on only around the calls that need them, by scope guards that put back the previous state on every path. A logon in progress is a scope guard too: unless it completes, its token handles are closed and the session it created is ended, whatever step failed. `LsaLogoff` closes the token and ends the session (it goes away with its last token).
+- onoinit tests all of this: refused logons (no verifier, wrong secret, unknown account, wrong type), user, administrator and service logons (SIDs, logon SID, session, integrity, elevation type, linked token), logoff, logons that fail half way (fault injection after the session and after the tokens), and that the LSA's own privileges are back to their previous state.
+
+## Fuzzing the security code
+
+`tools/fuzz-host.sh` builds `tests/fuzz/fuzz_security` (descriptor capture, `SeAccessCheck`, `SeAccessCheckByType` over arbitrary object type trees, inheritance, query and set, on arbitrary tokens, restricted ones included) and `fuzz_rtlsec` with libFuzzer, ASan and UBSan. Seed inputs are versioned in `tests/fuzz/corpus/<target>/` (raw libFuzzer inputs, named by their SHA-1) and replayed before each run; the security seeds cover deep and invalid object type trees, object ACEs with restricted tokens, a LUA token's deny-only Administrators group with inheritance, and restricting SIDs that name a deny-only group.
+
 ## Code integrity
 
 Kernel-mode images (the kernel and every driver) must be signed; see
@@ -116,4 +134,4 @@ Kernel-mode images (the kernel and every driver) must be signed; see
 
 ## Not done yet
 
-A user-mode logon service (LSA) and a way for it to create logon sessions (today only the kernel creates them), dynamic context tracking for impersonation (copies are always static), AppContainer and capability SIDs, callback ACEs and conditional expressions, auto-inheritance when a parent's DACL changes, auditing (deliberately absent).
+A credential store and a real verifier for the LSA (with the crypto work), calling the LSA from other processes (LPC/ALPC), UAC consent prompts on top of linked tokens, dynamic context tracking for impersonation (copies are always static), AppContainer and capability SIDs, callback ACEs and conditional expressions, auto-inheritance when a parent's DACL changes, auditing (deliberately absent).

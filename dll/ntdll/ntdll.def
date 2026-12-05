@@ -20,8 +20,10 @@ EXPORTS
     NtCreateEvent
     NtCreateFile
     NtCreateSection
+    NtCreateLogonSession
     NtCreateToken
     NtDelayExecution
+    NtDeleteLogonSession
     NtDisplayString
     NtDuplicateObject
     NtDuplicateToken
@@ -78,8 +80,10 @@ EXPORTS
     ZwCreateEvent=NtCreateEvent
     ZwCreateFile=NtCreateFile
     ZwCreateSection=NtCreateSection
+    ZwCreateLogonSession=NtCreateLogonSession
     ZwCreateToken=NtCreateToken
     ZwDelayExecution=NtDelayExecution
+    ZwDeleteLogonSession=NtDeleteLogonSession
     ZwDisplayString=NtDisplayString
     ZwDuplicateObject=NtDuplicateObject
     ZwDuplicateToken=NtDuplicateToken

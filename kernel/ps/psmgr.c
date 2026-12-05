@@ -98,6 +98,8 @@ NORETURN void PspExitThread(NTSTATUS ExitStatus)
         Process->ExitStatus = ExitStatus;
         Process->Exiting = true;
     }
+    // A dead thread keeps no client identity (handles to it may outlive it).
+    SeRevertThreadImpersonation(PsGetCurrentThread());
     // The last thread closes the process's handles, in the process's context.
     if (Process->Pcb.ThreadCount <= 1)
         ObKillProcess(&Process->Pcb);

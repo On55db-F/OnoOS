@@ -81,8 +81,10 @@
     X(0x0036, NtWriteFile, 9)                   \
     X(0x0037, NtQueryInformationFile, 5)        \
     X(0x0038, NtSetInformationFile, 5)          \
-    X(0x0039, NtFlushVirtualMemory, 4)
+    X(0x0039, NtFlushVirtualMemory, 4)         \
+    X(0x003A, NtCreateLogonSession, 1)          \
+    X(0x003B, NtDeleteLogonSession, 1)
 
-#define ONOOS_SYSTEM_SERVICE_COUNT 58
+#define ONOOS_SYSTEM_SERVICE_COUNT 60
 
 #endif

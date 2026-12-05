@@ -332,6 +332,28 @@ static NTSTATUS BuildInformation(TOKEN *T, TOKEN_INFORMATION_CLASS Class, INFO_O
     case TokenOrigin:
         PutValue(O, &T->OriginatingLogonSession, sizeof(LUID));
         return STATUS_SUCCESS;
+    case TokenLogonSid: {
+        // The logon SID groups (S-1-5-5-X-Y, SE_GROUP_LOGON_ID).
+        uint32_t N = 0, First = 0;
+        for (uint32_t i = 1; i < T->UserAndGroupCount; i++)
+            if ((T->UserAndGroups[i].Attributes & SE_GROUP_LOGON_ID) == SE_GROUP_LOGON_ID && !N++)
+                First = i;
+        if (!N)
+            return STATUS_NOT_FOUND;
+        uint32_t *Header = Reserve(O, 8, 8);
+        SID_AND_ATTRIBUTES *Entries = Reserve(O, N * sizeof(SID_AND_ATTRIBUTES), 8);
+        if (Header)
+            Header[0] = N, Header[1] = 0;
+        for (uint32_t i = First, j = 0; j < N; i++) {
+            if ((T->UserAndGroups[i].Attributes & SE_GROUP_LOGON_ID) != SE_GROUP_LOGON_ID)
+                continue;
+            void *Sid = PutSid(O, T->UserAndGroups[i].Sid);
+            if (Entries)
+                Entries[j].Sid = Sid, Entries[j].Attributes = T->UserAndGroups[i].Attributes;
+            j++;
+        }
+        return STATUS_SUCCESS;
+    }
     case TokenPrivileges: {
         uint32_t N = 0;
         for (uint32_t i = 0; i < T->PrivilegeCount; i++)
@@ -458,7 +480,14 @@ static NTSTATUS QueryLinkedToken(TOKEN *Token, void *Information, ULONG Length, 
     if (!Linked)
         return STATUS_NO_SUCH_LOGON_SESSION;
     HANDLE Handle;
-    if (SeSinglePrivilegeCheck(SeLuid(SE_TCB_PRIVILEGE), UserMode)) {
+    // The token itself only to a trusted caller (SeTcbPrivilege) that is not
+    // itself restricted. Going from a limited token up to its full token is
+    // otherwise never more than an identification-level copy.
+    TOKEN *Caller = SeReferenceEffectiveToken();
+    bool Trusted = !SeTokenIsRestricted(Caller) && !(Caller->TokenFlags & SEP_TOKEN_FILTERED) &&
+                   SePrivilegeEnabled(Caller, SeLuid(SE_TCB_PRIVILEGE), UserMode);
+    ObDereferenceObject(Caller);
+    if (Trusted) {
         Status = ObOpenObjectByPointer(Linked, 0, MAXIMUM_ALLOWED, SeTokenObjectType, UserMode, &Handle);
     } else {
         TOKEN *Copy;
@@ -646,10 +675,7 @@ NTSTATUS NtSetInformationToken(HANDLE TokenHandle, TOKEN_INFORMATION_CLASS Class
         if (!NT_SUCCESS(Status = MmCopyFromUser(&Linked, Information, sizeof(Linked))) ||
             !NT_SUCCESS(Status = SepReferenceToken(Linked.LinkedToken, TOKEN_QUERY, &Limited)))
             break;
-        if (Limited == Token)
-            Status = STATUS_INVALID_PARAMETER;
-        else
-            SeLinkTokens(Token, Limited);
+        Status = SeLinkTokens(Token, Limited);       // refused unless Limited is a reduction of Token
         ObDereferenceObject(Limited);
         break;
     }

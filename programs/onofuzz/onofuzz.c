@@ -157,6 +157,7 @@ static const struct {
     { "NtCompareTokens", "hhp" }, { "NtAdjustGroupsToken", "hbplpp" }, { "NtCreateFile", "Haoppiiiipl" },
     { "NtOpenFile", "Haopii" }, { "NtReadFile", "hhzxpplpp" }, { "NtWriteFile", "hhzxpplpp" },
     { "NtQueryInformationFile", "hppli" }, { "NtSetInformationFile", "hppli" }, { "NtFlushVirtualMemory", "hppp" },
+    { "NtCreateLogonSession", "p" }, { "NtDeleteLogonSession", "p" },
 };
 
 static const char *KindsOf(const SERVICE *S)
