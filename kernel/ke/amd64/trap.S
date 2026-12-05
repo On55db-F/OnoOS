@@ -76,11 +76,40 @@ KiInterruptStubs:
     .globl KiTrapCommon
 KiTrapCommon:
     testb   $3, 24(%rsp)              // CS.RPL: from user mode?
-    jz      1f
+    jz      3f
     swapgs
+    lfence                            // no speculative GS-relative load with the wrong base (Spectre v1, SWAPGS)
     pushfq                            // SMAP: never inherit RFLAGS.AC from user mode
     andq    $~0x40000, (%rsp)
     popfq
+    jmp     1f
+3:  // From kernel mode. NMI, #DF and #MC can arrive between the SWAPGS and
+    // the stack switch of the SYSCALL entry, or between the SWAPGS and the
+    // SYSRET/IRETQ of an exit: CS is the kernel's but GS still holds the
+    // user base, which user mode controls. Ask the MSR instead of trusting
+    // CS, and mark the frame (error code bit 63: these three vectors have
+    // none, or always 0) so that the exit swaps back.
+    cmpq    $2, (%rsp)
+    je      4f
+    cmpq    $8, (%rsp)
+    je      4f
+    cmpq    $18, (%rsp)
+    je      4f
+    lfence
+    jmp     1f
+4:  pushq   %rax
+    pushq   %rcx
+    pushq   %rdx
+    movl    $0xC0000101, %ecx         // IA32_GS_BASE
+    rdmsr
+    testl   %edx, %edx                // upper half (kernel address): already right
+    js      5f
+    swapgs
+    btsq    $63, 32(%rsp)             // the frame's error code
+5:  popq    %rdx
+    popq    %rcx
+    popq    %rax
+    lfence
 1:
     pushq   %rax
     pushq   %rbx
@@ -121,11 +150,16 @@ KiTrapExit:                           // RSP = KTRAP_FRAME
     popq    %rcx
     popq    %rbx
     popq    %rax
+    btq     $63, 8(%rsp)              // entered with the user GS in kernel mode (see KiTrapCommon)
+    jc      3f
     addq    $16, %rsp                 // vector + error code
     testb   $3, 8(%rsp)               // returning to user mode?
     jz      2f
     swapgs
 2:
+    iretq
+3:  addq    $16, %rsp
+    swapgs                            // give back the user GS the interrupted code had
     iretq
 
 // void KiSwapContext(KTHREAD *Old, KTHREAD *New)

@@ -58,6 +58,17 @@ void KiInitializeSystemCalls(void)
     KeWriteMsr(MSR_EFER, KeReadMsr(MSR_EFER) | EFER_SCE);
 }
 
+// Index & (Index < Size ? ~0 : 0), computed without a branch: the bound is
+// enforced even on a mispredicted path (Spectre variant 1, bounds check
+// bypass), so a user-chosen service number can never steer a speculative
+// load or call past the table.
+static inline uint32_t KiIndexNoSpeculation(uint32_t Index, uint32_t Size)
+{
+    uint64_t Mask;
+    __asm__("cmpq %2, %1\n\tsbbq %0, %0" : "=r"(Mask) : "r"((uint64_t)Index), "r"((uint64_t)Size) : "cc");
+    return Index & (uint32_t)Mask;
+}
+
 void KiSystemServiceDispatch(KTRAP_FRAME *Frame)
 {
     uint32_t Number = (uint32_t)Frame->Rax;
@@ -65,6 +76,7 @@ void KiSystemServiceDispatch(KTRAP_FRAME *Frame)
         Frame->Rax = (uint64_t)(int64_t)STATUS_INVALID_SYSTEM_SERVICE;
         return;
     }
+    Number = KiIndexNoSpeculation(Number, ONOOS_SYSTEM_SERVICE_COUNT);
 
     const KI_SERVICE_ENTRY *Service = &KiServiceTable[Number];
     uint64_t A[ONOOS_MAX_SYSCALL_ARGUMENTS] = { Frame->R10, Frame->Rdx, Frame->R8, Frame->R9 };

@@ -48,6 +48,19 @@ set(ONOOS_FREESTANDING_FLAGS
     -Wno-unused-parameter
 )
 
+# Exploit mitigations of the kernel (docs/HARDENING.md has the costs):
+#   - stack protector on functions with arrays or address-taken locals,
+#     random cookie per boot (kernel/ke/gs.c);
+#   - every local variable zeroed when not initialised: no kernel stack
+#     contents can leak through padding or forgotten fields.
+# Not KCFI (-fsanitize=kcfi): its checks need a type hash in front of every
+# called function, which drivers built elsewhere (Windows drivers) never
+# have, and the kernel calls driver code through many callbacks.
+set(ONOOS_KERNEL_MITIGATION_FLAGS
+    -fstack-protector-strong
+    -ftrivial-auto-var-init=zero
+)
+
 # Flags for user-mode images (ntdll, system DLLs, system programs). Unlike the
 # kernel they may use SSE (the x64 ABI requires it) and keep unwind data.
 set(ONOOS_USER_FLAGS

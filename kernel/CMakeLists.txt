@@ -23,6 +23,7 @@ add_executable(onokrnl
     ke/apc.c
     ke/smptest.c
     ke/random.c
+    ke/gs.c
     hal/serial.c
     hal/pic.c
     hal/apic.c
@@ -79,7 +80,7 @@ add_executable(onokrnl
 )
 set_target_properties(onokrnl PROPERTIES OUTPUT_NAME "ONOKRNL" SUFFIX ".EXE")
 target_include_directories(onokrnl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_compile_options(onokrnl PRIVATE $<$<COMPILE_LANGUAGE:C>:${ONOOS_FREESTANDING_FLAGS}>)
+target_compile_options(onokrnl PRIVATE $<$<COMPILE_LANGUAGE:C>:${ONOOS_FREESTANDING_FLAGS} ${ONOOS_KERNEL_MITIGATION_FLAGS}>)
 target_link_options(onokrnl PRIVATE
     ${ONOOS_LINK_FLAGS}
     -Wl,/subsystem:native

@@ -216,7 +216,9 @@ static void RunSelfTests(void)
     SeRunSelfTests();
 }
 
-void KiInitializeKernel(uint64_t LoaderBlockPa)
+// Never returns, and is live while the stack cookie changes: no stack
+// protector check of its own.
+__attribute__((no_stack_protector)) void KiInitializeKernel(uint64_t LoaderBlockPa)
 {
     // The loader's tables map all RAM at ONOOS_DIRECT_MAP_BASE too.
     LOADER_BLOCK *Lb = MmPhysToVirt(LoaderBlockPa);
@@ -245,6 +247,7 @@ void KiInitializeKernel(uint64_t LoaderBlockPa)
 
     KeInitializeProcessor();
     KeInitializeRandom(LoaderBlockPa ^ Lb->KernelPhysicalBase ^ Lb->Framebuffer.Base);
+    KiInitializeSecurityCookie();
     KiInitializeSystemCalls();      // per-processor MSRs: each processor sets its own
     KdPrint("ke: GDT, TSS and IDT loaded; NX enabled\n");
 

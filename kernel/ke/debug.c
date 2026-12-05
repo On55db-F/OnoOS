@@ -85,6 +85,7 @@ static const char *StopCodeName(uint32_t Code)
     case KE_STOP_HAL_INITIALIZATION: return "HAL_INITIALIZATION_FAILED";
     case KE_STOP_OBJECT_MANAGER:   return "OBJECT_MANAGER_ERROR";
     case KE_STOP_MEMORY_MANAGEMENT: return "MEMORY_MANAGEMENT";
+    case KE_STOP_SECURITY_CHECK_FAILURE: return "KERNEL_SECURITY_CHECK_FAILURE";
     default:                       return "UNKNOWN";
     }
 }

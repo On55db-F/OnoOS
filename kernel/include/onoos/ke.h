@@ -730,5 +730,6 @@ void KiFxInitialize(KFX_SAVE_AREA *Area);
 void KeInitializeRandom(uint64_t BootEntropy);
 uint64_t KeGetRandom64(void);
 bool KeHasHardwareRandom(void);
+void KiInitializeSecurityCookie(void);
 
 #endif

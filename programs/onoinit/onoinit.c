@@ -783,6 +783,28 @@ static bool CheckApcs(void)
 // A table of pointers: the image needs base relocations if it is moved.
 static const char *const Words[] = { "hello", "from", "user", "mode!" };
 
+// Exploit mitigations seen from user mode: with UMIP (when the processor
+// has it) SGDT/SIDT/SMSW are emulated by the kernel with fixed values, so
+// no kernel table address reaches user mode; the instructions still work.
+static bool CheckMitigations(void)
+{
+    uint32_t A, B, C, D;
+    __asm__ volatile("cpuid" : "=a"(A), "=b"(B), "=c"(C), "=d"(D) : "a"(7), "c"(0));
+    bool Umip = C & (1u << 2);
+    struct __attribute__((packed)) { uint16_t Limit; uint64_t Base; } Idt = { 0, 0 }, Gdt = { 0, 0 };
+    uint64_t Msw = 0;
+    __asm__ volatile("sidt %0" : "=m"(Idt));
+    __asm__ volatile("sgdt %0" : "=m"(Gdt));
+    __asm__ volatile("smsw %0" : "=r"(Msw));
+    Print("onoinit: UMIP %s; SIDT base %p, SGDT base %p, SMSW 0x%llx\n", Umip ? "on" : "not supported by this CPU",
+          (void *)Idt.Base, (void *)Gdt.Base, (unsigned long long)Msw);
+    if (Umip && (Idt.Base != 0xFFFFFFFFFFFE0000ULL || Gdt.Base != 0xFFFFFFFFFFFE0000ULL || Msw != 0x33)) {
+        Print("onoinit: UMIP emulation returned unexpected values\n");
+        return false;
+    }
+    return true;
+}
+
 NTSTATUS NtProcessStartup(ONOOS_PEB *Peb)
 {
     ONOOS_TEB *Teb = NtCurrentTeb();
@@ -805,6 +827,9 @@ NTSTATUS NtProcessStartup(ONOOS_PEB *Peb)
         return STATUS_UNSUCCESSFUL;
     Print("onoinit: security: impersonation, NtCreateToken, restricted and linked tokens, "
           "object type access checks work\n");
+
+    if (!CheckMitigations())
+        return STATUS_UNSUCCESSFUL;
 
     if (!CheckObjects()) {
         Print("onoinit: object services check failed\n");
