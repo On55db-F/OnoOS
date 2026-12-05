@@ -57,7 +57,7 @@ jobs:
   fuzz-host:
     name: Fuzz SeAccessCheck and Rtl security (host, libFuzzer)
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       # The repository uses SHA-256 object IDs, which actions/checkout does
       # not support yet, so the shallow checkout is done with plain git.
@@ -77,6 +77,16 @@ jobs:
           sudo apt-get install -y -q --no-install-recommends clang-18 libclang-rt-18-dev
       - name: Crypto provider known-answer tests (ASan, UBSan)
         run: tools/crypto-test.sh build-crypto-test
+      - name: Go and Node.js (OpenSSL 3.5) for the TLS interoperability tests
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: TLS 1.3 tests (loopback; OpenSSL, Go and OpenSSL 3.5 interop)
+        run: TLS_TEST_REQUIRE_ALL=1 tools/tls-test.sh build-tls-test
       - name: Fuzz (2 minutes per target)
         run: tools/fuzz-host.sh 120 build-fuzz
       - name: Upload crash inputs
@@ -128,6 +138,12 @@ jobs:
       - name: Build
         run: cmake --build build --target iso
 
+      - name: CET landing pads (ENDBR64) in the kernel and drivers
+        run: |
+          python3 tools/check-endbr.py --objdump llvm-objdump-18 \
+            --kernel build/kernel/ONOKRNL.EXE \
+            --driver build/drivers/sample/onotest/ONOTEST.SYS
+
       - name: Boot test, 1 processor (QEMU + OVMF)
         env:
           ONOOS_QEMU_SMP: 1
@@ -175,14 +191,20 @@ jobs:
       - name: Storage and keyboard test (AHCI, IDE, FAT, PS/2)
         run: tools/io-test.sh build/onoos-*-x86_64-vm-test-only.iso 180
 
+      - name: User Account Control test (secure consent and credential prompts answered on the keyboard)
+        run: tools/uac-test.sh build/onoos-*-x86_64-vm-test-only.iso 240
+
       - name: Code integrity test (bad loaders refused by the shim, bad kernels by the loader)
         run: tools/signing-test.sh build 90
 
       - name: UEFI Secure Boot test (enrolled keys, signed and unsigned shim, tampered loader)
         run: tools/secureboot-test.sh build 240
 
-      - name: Disk encryption test (key file, passphrase, recovery code, wrong passphrase)
+      - name: Disk encryption test (key file, passphrase, recovery code, wrong passphrase, encrypted system volume)
         run: FDE_TEST_LOGS=build tools/fde-test.sh build 300
+
+      - name: Measured boot and anti-rollback test (security versions, persistent UEFI variables)
+        run: tools/rollback-test.sh build 180
 
       - name: Checksums
         if: always()
@@ -217,12 +239,76 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  # CET (shadow stacks, indirect branch tracking) cannot run under QEMU's TCG
+  # emulator, and CI runners have no CET hardware to pass through. Bochs 3.1
+  # emulates CET and boots UEFI through OVMF: the ISO boots there with a
+  # CET-capable CPU model and the CET self-tests must see #CP.
+  cet-bochs:
+    name: CET test (Bochs, emulated CET processor)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      # The repository uses SHA-256 object IDs, which actions/checkout does
+      # not support yet, so the shallow checkout is done with plain git.
+      - name: Checkout (shallow, SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          git -c http.extraheader="$auth" fetch -q --no-tags --depth=1 origin "+${GITHUB_REF}:refs/remotes/origin/ci"
+          git checkout -q --detach refs/remotes/origin/ci
+          git log -1 --format='Checked out %H (%s)'
+
+      - name: Install toolchain (LLVM 18) and image tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            clang-18 lld-18 cmake ninja-build mtools dosfstools xorriso \
+            python3 sbsigntool openssl python3-pip
+          pip3 install --user --quiet virt-firmware
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Bochs from cache
+        id: bochs-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/bochs
+          key: bochs-3.1-cet-${{ hashFiles('tools/build-bochs.sh') }}
+
+      - name: Build Bochs 3.1 (x86-64, CET, AVX-512)
+        if: steps.bochs-cache.outputs.cache-hit != 'true'
+        run: tools/build-bochs.sh "$HOME/bochs"
+
+      - name: Build
+        run: |
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-x86_64-onoos.cmake \
+            -DONOOS_LLVM_SUFFIX=-18
+          cmake --build build --target iso
+
+      - name: Boot with CET enforced (Bochs, Tiger Lake CPU model)
+        env:
+          SERIAL_LOG: build/cet-serial.log
+        run: BOCHS="$HOME/bochs/bin/bochs" BXSHARE="$HOME/bochs/share/bochs" tools/cet-test.sh build/onoos-*-x86_64-vm-test-only.iso 4500
+
+      - name: Upload CET test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cet-test-log
+          path: build/cet-serial.log
+          if-no-files-found: ignore
+          retention-days: 14
+
   # Every push to `test` (that builds and passes the boot test) refreshes the
   # rolling pre-release "test-latest" with the new ISO. Binaries are published
   # as release assets, never committed to the repository.
   release-test:
     name: Publish test ISO (pre-release test-latest)
-    needs: [licences, build, fuzz-host]
+    needs: [licences, build, fuzz-host, cet-bochs]
     if: github.event_name == 'push' && github.ref == 'refs/heads/test'
     runs-on: ubuntu-24.04
     permissions:

@@ -158,6 +158,11 @@ static const struct {
     { "NtOpenFile", "Haopii" }, { "NtReadFile", "hhzxpplpp" }, { "NtWriteFile", "hhzxpplpp" },
     { "NtQueryInformationFile", "hppli" }, { "NtSetInformationFile", "hppli" }, { "NtFlushVirtualMemory", "hppp" },
     { "NtCreateLogonSession", "p" }, { "NtDeleteLogonSession", "p" },
+    { "NtCreateLowBoxToken", "Hhaopipix" },
+    { "NtAlpcCreatePort", "Hop" }, { "NtAlpcConnectPort", "Hpoopipppp" },
+    { "NtAlpcAcceptConnectPort", "Hhiopppppb" }, { "NtAlpcSendWaitReceivePort", "hipppppp" },
+    { "NtAlpcImpersonateClientOfPort", "hpo" }, { "NtAlpcDisconnectPort", "hi" }, { "NtGetRandomBytes", "pl" },
+    { "NtSecurePrompt", "hpp" },
 };
 
 static const char *KindsOf(const SERVICE *S)
@@ -427,12 +432,18 @@ static void FillScratch(void)
         // One of a few names every instance uses: the kernel runs two
         // instances at once, so they race on the same named objects
         // (create, open, set security, close) from two processors.
-        static const char Shared[] = "\\BaseNamedObjects\\OnoFuzz0";
+        // Ports too, the LSA's included (it must survive anything).
+        static const char *const Names[] = { "\\BaseNamedObjects\\OnoFuzz0", "\\RPC Control\\OnoFuzz0",
+                                             "\\RPC Control\\OnoLsa" };
+        const char *Shared = Names[Below(ARRAY_SIZE(Names))];
         WCHAR *Text = (WCHAR *)(Scratch + 0x2000);
-        uint16_t Chars = (uint16_t)(sizeof(Shared) - 1);
+        uint16_t Chars = 0;
+        while (Shared[Chars])
+            Chars++;
         for (uint16_t i = 0; i < Chars; i++)
             Text[i] = (WCHAR)Shared[i];
-        Text[Chars - 1] = (WCHAR)('0' + Below(4));
+        if (Text[Chars - 1] == '0')
+            Text[Chars - 1] = (WCHAR)('0' + Below(4));
         uint16_t Bytes = (uint16_t)(Chars * 2);
         uint64_t Buffer = (uint64_t)Text;
         memcpy(Scratch + 0x100, &Bytes, 2);
@@ -532,6 +543,21 @@ static bool Prepare(SERVICE *S, uint64_t A[16])
         A[4] = TimeoutSlot(0);
     } else if (Is(S, "NtDelayExecution")) {
         A[1] = TimeoutSlot(0);
+    } else if (Is(S, "NtAlpcConnectPort")) {
+        A[10] = TimeoutSlot(0);         // nobody may ever accept
+    } else if (Is(S, "NtAlpcSendWaitReceivePort")) {
+        A[7] = TimeoutSlot(0);          // nor reply, nor send anything
+    } else if (Is(S, "NtSecurePrompt")) {
+        // Never a prompt that waits long for a key nobody types: the
+        // structure is the fuzzer's own, with a timeout of a few ms.
+        static ONO_SECURE_PROMPT Prompt;
+        uint8_t *B = (uint8_t *)&Prompt;
+        for (size_t i = 0; i < sizeof(Prompt); i++)
+            B[i] = (uint8_t)Rand();
+        if (Chance(70))
+            Prompt.Kind = 1 + (uint32_t)Below(2);
+        Prompt.TimeoutMs = 1 + (uint32_t)Below(20);
+        A[2] = (uint64_t)&Prompt;
     } else if (Is(S, "NtQueueApcThread")) {
         A[1] = (uint64_t)ApcLanding;
     } else if (Is(S, "NtContinue")) {
@@ -737,9 +763,11 @@ NTSTATUS NtProcessStartup(ONOOS_PEB *Peb)
     for (uint32_t It = 0; It < ONOFUZZ_ITERATIONS; It++) {
         if (Chance(2)) {
             // Numbers past the table, and with high bits set.
-            uint32_t N = Chance(50) ? (uint32_t)SERVICE_COUNT + Below(64) : (uint32_t)Rand();
-            if (N < SERVICE_COUNT)
-                N += SERVICE_COUNT;
+            // The table has gaps: the first number past it is the table
+            // size, not the number of services.
+            uint32_t N = Chance(50) ? (uint32_t)ONOOS_SYSTEM_SERVICE_COUNT + Below(64) : (uint32_t)Rand();
+            if (N < ONOOS_SYSTEM_SERVICE_COUNT)
+                N += ONOOS_SYSTEM_SERVICE_COUNT;
             Gentle = false;
             for (int i = 0; i < 16; i++)
                 A[i] = Argument();

@@ -11,6 +11,8 @@ add_executable(ntdll
     rtl.c
     rtlsec.c
     rtlpriv.c
+    rtlappc.c
+    ${CMAKE_SOURCE_DIR}/lib/crypto/sha2.c
     print.c
 )
 set_target_properties(ntdll PROPERTIES OUTPUT_NAME "NTDLL" SUFFIX ".DLL")

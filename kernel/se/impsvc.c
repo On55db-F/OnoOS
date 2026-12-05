@@ -40,19 +40,6 @@ NTSTATUS NtSetInformationThread(HANDLE ThreadHandle, ULONG Class, void *Informat
     return Status;
 }
 
-// The token a thread acts with: its impersonation token, else its
-// process's primary token. Referenced.
-static TOKEN *ReferenceThreadEffectiveToken(ETHREAD *Thread, bool *Impersonating)
-{
-    TOKEN *Token = SeReferenceThreadToken(Thread, NULL);
-    *Impersonating = Token != NULL;
-    if (!Token) {
-        Token = Thread->Process->Token;
-        ObReferenceObject(Token);
-    }
-    return Token;
-}
-
 NTSTATUS NtImpersonateThread(HANDLE ServerThreadHandle, HANDLE ClientThreadHandle,
                              SECURITY_QUALITY_OF_SERVICE *UserQos)
 {
@@ -70,22 +57,14 @@ NTSTATUS NtImpersonateThread(HANDLE ServerThreadHandle, HANDLE ClientThreadHandl
         return Status;
     }
 
-    // The server gets a static copy of the client's token, never above the
-    // level the client's own impersonation token allows.
-    bool ClientImpersonates;
-    TOKEN *Source = ReferenceThreadEffectiveToken(Client, &ClientImpersonates);
-    SECURITY_IMPERSONATION_LEVEL Level = Qos.ImpersonationLevel;
-    if (ClientImpersonates && Level > Source->ImpersonationLevel)
-        Level = Source->ImpersonationLevel;
-    TOKEN *Copy;
-    Status = SeDuplicateToken(Source, TokenImpersonation, Level, Qos.EffectiveOnly != 0, &Copy);
+    // Static tracking: the server gets a copy of the client's token now;
+    // dynamic: it acts with the client's live token (impersonate.c).
+    SE_CLIENT_CONTEXT Context;
+    Status = SeCreateClientSecurity(Client, &Qos, &Context);
     if (NT_SUCCESS(Status)) {
-        Status = ObAssignObjectSecurity(Copy, NULL, Source, KernelMode);
-        if (NT_SUCCESS(Status))
-            Status = SeImpersonateClient(Server, Copy, false, UserMode);
-        ObDereferenceObject(Copy);
+        Status = SeImpersonateClientEx(&Context, Server, UserMode);
+        SeDeleteClientSecurity(&Context);
     }
-    ObDereferenceObject(Source);
     ObDereferenceObject(Client);
     ObDereferenceObject(Server);
     return Status;

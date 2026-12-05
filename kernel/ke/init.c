@@ -13,6 +13,7 @@
 #include <onoos/io.h>
 #include <onoos/ps.h>
 #include <onoos/ci.h>
+#include <onoos/alpc.h>
 
 
 static void PrintBanner(void)
@@ -29,6 +30,9 @@ void KiRunMultiprocessorSelfTests(void);
 void ObRunSelfTests(void);
 void SeInitSystem(void);
 void SeRunSelfTests(void);
+void SbInitSystem(void);
+void SbRunSelfTests(void);
+void SbRunSandboxedProgramTest(void);
 const char *CrRunSelfTests(void (*Report)(bool Ok, const char *What));
 void CrSetBootEntropy(const uint8_t *Seed, size_t Length);   // crypto/crenv.c
 void CrZeroize(void *Buffer, size_t Length);
@@ -239,8 +243,11 @@ static void RunSelfTests(void)
     KiRunMultiprocessorSelfTests();
     ObRunSelfTests();
     SeRunSelfTests();
+    SbRunSelfTests();
     KdPrint("Control-flow guard self-tests:\n");
     KiGuardSelfTest(KiSelfTestCheck);
+    KdPrint("CET self-tests:\n");
+    KiCetSelfTest(KiSelfTestCheck);
 }
 
 // Never returns, and is live while the stack cookie changes: no stack
@@ -272,6 +279,7 @@ __attribute__((no_stack_protector)) void KiInitializeKernel(uint64_t LoaderBlock
     if (Lb->CommandLine[0])
         KdPrint("ke: command line: %s\n", Lb->CommandLine);
 
+    KiCetParseCommandLine(Lb->CommandLine);
     KeInitializeProcessor();
     KeInitializeRandom(LoaderBlockPa ^ Lb->KernelPhysicalBase ^ Lb->Framebuffer.Base);
     KiInitializeSecurityCookie();
@@ -315,6 +323,8 @@ static void KiPhase1Initialize(LOADER_BLOCK *Lb)
     ExInitializeWorkerThreads();
     ObInitSystem();
     SeInitSystem();
+    SbInitSystem();
+    AlpcInitSystem();
     ExInitializeExecutiveObjects();
     MmInitSystemPhase1();   // section objects, working-set manager
 
@@ -329,6 +339,7 @@ static void KiPhase1Initialize(LOADER_BLOCK *Lb)
     KdPrint("\n");
     CrRunSelfTests(KiSelfTestCheck);
     KdPrint("ke: firmware Secure Boot %s\n", Lb->BootFlags & LB_BOOT_SECURE_BOOT ? "enforced" : "off");
+    KeInitializeMeasurements(Lb);
 
     // ACPI, PCI, storage, file systems, keyboard.
     IoInitSystem(Lb);
@@ -345,10 +356,26 @@ static void KiPhase1Initialize(LOADER_BLOCK *Lb)
     KdPrint("\n");
     PsInitialize(Lb);
     MmRunSectionSelfTests();
+    // The LSA serves logons through its port (docs/SECURITY.md); it runs
+    // beside onoinit and the programs after it.
+    EPROCESS *Lsa = NULL;
+    ETHREAD *LsaThread = NULL;
+    NTSTATUS LsaStatus = PsStartSystemProgram("ONOLSA.EXE", &Lsa, &LsaThread);
+    if (!NT_SUCCESS(LsaStatus))
+        KdPrint("ke: the LSA (ONOLSA.EXE) did not start: 0x%08x\n", (unsigned)LsaStatus);
     NTSTATUS InitStatus = PsRunInitialProcess();
     if (!NT_SUCCESS(InitStatus))
         KeBugCheck(KE_STOP_SESSION_INIT_FAILED, (uint64_t)(uint32_t)InitStatus, 0, 0, 0);
+    // App Sandbox: a strict app checks its confinement from user mode.
+    SbRunSandboxedProgramTest();
     KiRunSyscallFuzzer();
+    if (Lsa) {
+        // The LSA must still be serving: it stops only when told to.
+        bool Running = LsaThread->Tcb.State != Terminated;
+        PsStopSystemProgram(Lsa, LsaThread);
+        if (!Running)
+            KeBugCheck(KE_STOP_SESSION_INIT_FAILED, STATUS_UNSUCCESSFUL, 1, 0, 0);
+    }
 
     uint64_t InUse, Reserved, Count;
     ExGetPoolStatistics(&InUse, &Reserved, &Count);

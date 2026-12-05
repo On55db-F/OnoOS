@@ -7,6 +7,7 @@ add_executable(onokrnl
     ke/amd64/start.S
     ke/amd64/trap.S
     ke/amd64/cpu.c
+    ke/amd64/cet.c
     ke/amd64/trap.c
     ke/init.c
     ke/debug.c
@@ -23,6 +24,7 @@ add_executable(onokrnl
     ke/apc.c
     ke/smptest.c
     ke/random.c
+    ke/measure.c
     ke/gs.c
     ke/guard.c
     ke/amd64/guard.S
@@ -52,6 +54,7 @@ add_executable(onokrnl
     ob/obtest.c
     ob/obsec.c
     se/sd.c
+    se/prompt.c
     se/access.c
     se/token.c
     se/tokensvc.c
@@ -59,7 +62,13 @@ add_executable(onokrnl
     se/impersonate.c
     se/impsvc.c
     se/logonsvc.c
+    se/appcontainer.c
+    lpc/alpc.c
+    se/claims.c
+    se/condexpr.c
     se/setest.c
+    sb/sandbox.c
+    sb/sbtest.c
     ${CMAKE_SOURCE_DIR}/dll/ntdll/rtlsec.c
     rtl/unicode.c
     ex/display.c
@@ -74,6 +83,7 @@ add_executable(onokrnl
     rtl/imgverify.c
     ci/ci.c
     crypto/crenv.c
+    crypto/crsvc.c
     mm/sysload.c
     io/ioload.c
     vid/fbcon.c

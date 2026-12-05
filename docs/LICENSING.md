@@ -28,6 +28,7 @@ The licence of a file is set by the directory it lives in. These directories do 
 | `programs/` | User-mode system programs and services (session manager, subsystem server, shell, tools shipped in the OS) | GPL-2.0-or-later |
 | `dll/` | User-mode system DLLs: `ntdll`, `kernelbase`, `kernel32`, `user32`, `gdi32`, CRT DLLs, etc. | LGPL-2.1-or-later |
 | `include/` | Headers shared between the kernel and the DLLs, and public API headers used to build OnoOS and third-party software | LGPL-2.1-or-later |
+| `lib/` | Libraries built into the kernel, the boot loader, the host tools **and** user-mode DLLs. Today `lib/crypto/`: the OnoOS crypto provider (SHA-2, Ed25519, AES, HKDF, AEAD, the glue to the vendored PQ libraries), and `lib/tls/`: the TLS 1.3 library on top of it | LGPL-2.1-or-later |
 | `tools/`, `cmake/`, root build files, `.github/`, config files | Build system, host tools, CI | GPL-2.0-or-later |
 | `tests/` and `*/tests/` | Tests | Same licence as the code they test (tests in `dll/` are LGPL, others GPL) |
 | `*.md`, `docs/` | Documentation | CC-BY-SA-4.0 |
@@ -45,7 +46,8 @@ These rules matter most. Breaking one of them can silently turn LGPL code into G
 4. **DLLs never include kernel-internal headers.** Code in `dll/` may only include headers from `include/` (and from `dll/` itself). Anything the kernel and the DLLs both need (system-call numbers, shared structures, status codes) goes into `include/`, under LGPL-2.1-or-later. CI checks include paths.
 5. **No static GPL code in the DLLs.** A DLL must not link a static library built from GPL directories.
 6. **Moving a file across the boundary is a licence change.** It needs its own pull request, labelled `licence`, and rule 2 applies.
-7. **Static code that ends up inside third-party binaries** (import libraries, CRT startup objects, header inline functions beyond small macros) has extra obligations under the LGPL. No such code exists yet; each case gets a decision recorded here before it is merged (a permissive licence or a linking exception may be needed).
+7. **`lib/` is LGPL code that the kernel also compiles in.** The kernel binary as a whole stays GPL-2.0-or-later (rule 3). A `lib/` file must never include a kernel-internal header or call a kernel-only function: what it needs from its host (memory, entropy, locks) goes through the environment hooks declared in its public header, implemented separately in each image (`kernel/crypto/crenv.c` is GPL, a DLL's own file is LGPL).
+8. **Static code that ends up inside third-party binaries** (import libraries, CRT startup objects, header inline functions beyond small macros) has extra obligations under the LGPL. No such code exists yet; each case gets a decision recorded here before it is merged (a permissive licence or a linking exception may be needed).
 
 ## 4. SPDX headers
 
@@ -99,7 +101,7 @@ Third-party code, data, fonts, images or sounds may only enter the repository if
 - **Monocypher**: small, audited (Cure53, 2020), constant time, no dependencies. Supplies X25519 (hybrid key exchange), Argon2id (disk passphrase KDF), BLAKE2b and ChaCha20 (random generator).
 - **Not chosen:** OpenSSL 3.5+ / AWS-LC / BoringSSL (Apache-2.0 or OpenSSL licences: Apache-2.0 is incompatible with GPL-2.0, and they need a C library, threads and an allocator in the kernel); wolfSSL (GPL-3.0-or-later or commercial: would force the kernel to GPL-3.0); mbedTLS / TF-PSA-Crypto (no stable release with ML-KEM and ML-DSA when checked, 2026-12); liboqs (MIT, but its ML-KEM/ML-DSA are the same PQ Code Package sources wrapped in a larger library with a libc dependency); Rustls (Rust: no Rust toolchain in OnoOS yet).
 
-**How they are vendored.** Only the library directories are copied (`mldsa/`, `mlkem/`, `src/monocypher.*`), unchanged, without the native assembly backends (the kernel is built without SSE/AVX; the portable C backend is used everywhere). The OnoOS configuration (`kernel/crypto/onoos_*_config.h`) plugs in the OnoOS allocator, random generator and zeroisation. To update a component: copy the new release over the directory, update the table, rerun `tools/crypto-test.sh` and the boot test (the known-answer tests in `kernel/crypto/crtest.c` must still pass).
+**How they are vendored.** Only the library directories are copied (`mldsa/`, `mlkem/`, `src/monocypher.*`), unchanged, without the native assembly backends (the kernel is built without SSE/AVX; the portable C backend is used everywhere). The OnoOS configuration (`lib/crypto/onoos_*_config.h`) plugs in the OnoOS allocator, random generator and zeroisation. To update a component: copy the new release over the directory, update the table, rerun `tools/crypto-test.sh` and the boot test (the known-answer tests in `lib/crypto/crtest.c` must still pass).
 
 **Policy (recommendation, 2026-12-04):** no third-party code by default, except where writing it ourselves would be less safe (cryptography, see above). A component is considered only if it is large, well isolated, would take years to rewrite, and has a compatible licence. Candidates to evaluate when their phase starts: DXVK and VKD3D-Proton (graphics translation, Phase 5) and an ACPI interpreter such as ACPICA or uACPI (Phase 6). Each one still needs approval and a row in the table above.
 
@@ -124,3 +126,17 @@ CI runs, on every pull request:
 - **[ScanCode](https://github.com/aboutcode-org/scancode-toolkit)**: scans for licence texts and copyright notices, and flags any licence not allowed in that directory, or text that matches known third-party code.
 
 Planned in [ROADMAP.md](../ROADMAP.md), Phase 0. Until the first file exists in `dll/` or `include/`, `reuse lint` reports the LGPL licence text as unused; this is expected.
+
+## Relicensing record
+
+- **2026-12-05, crypto provider to `lib/crypto/` (LGPL-2.1-or-later).** The
+  OnoOS-written crypto files (`crcore.c`, `crpk.c`, `craes.c`, `crtest.c`,
+  `mldsa.c`, `mlkem.c`, `crpq.h`, the two PQ configuration headers, formerly
+  in `kernel/crypto/`; `sha2.c`, `ed25519.c`, formerly in `kernel/rtl/`; the
+  headers `cr.h` and `crypto.h`, formerly in `kernel/include/onoos/`) moved
+  from GPL-2.0-or-later to LGPL-2.1-or-later so that user-mode libraries (the
+  TLS stack, a BCrypt-compatible DLL) can use the same audited code as the
+  kernel. Every commit touching these files was authored by the project owner
+  (GitHub `On55db-F`), who decided this relicensing in the project
+  discussion (rule 2). `kernel/crypto/crvol.c` (volume format) and
+  `kernel/crypto/crenv.c` (kernel environment) stay GPL-2.0-or-later.

@@ -4,3 +4,5 @@
 # User-mode system programs shipped with OnoOS.
 add_subdirectory(onoinit)
 add_subdirectory(onofuzz)
+add_subdirectory(onosbtest)
+add_subdirectory(onolsa)

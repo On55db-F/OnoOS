@@ -183,13 +183,28 @@ NTSTATUS NtOpenThreadTokenEx(HANDLE ThreadHandle, ACCESS_MASK DesiredAccess, BOO
                                        (void **)&Thread, NULL);
     if (!NT_SUCCESS(Status))
         return Status;
-    TOKEN *Token = SeReferenceThreadToken(Thread, NULL);
+    SECURITY_IMPERSONATION_LEVEL Level;
+    bool Dynamic;
+    TOKEN *Token = SeReferenceThreadTokenEx(Thread, &Level, &Dynamic);
     ObDereferenceObject(Thread);
     if (!Token)
         return STATUS_NO_TOKEN;
-    if (Token->ImpersonationLevel == SecurityAnonymous) {
+    if (Level == SecurityAnonymous) {
         ObDereferenceObject(Token);
         return STATUS_CANT_OPEN_ANONYMOUS;
+    }
+    if (Dynamic) {
+        // A dynamically tracked client's live token is never handed out:
+        // the caller gets a copy at the level the thread acts at, under the
+        // live token's own descriptor.
+        TOKEN *Copy;
+        Status = SeDuplicateToken(Token, TokenImpersonation, Level, false, &Copy);
+        if (NT_SUCCESS(Status))
+            ObSetObjectSecurity(Copy, ObGetObjectSecurity(Token));
+        ObDereferenceObject(Token);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        Token = Copy;
     }
     // OpenAsSelf: the check is made with the process's own token, not with
     // the client's the thread may be impersonating.
@@ -280,6 +295,72 @@ static void PutSidList(INFO_OUT *O, const SID_AND_ATTRIBUTES *List, uint32_t Cou
 static void PutGroups(INFO_OUT *O, TOKEN *T, uint32_t First, uint32_t Count)
 {
     PutSidList(O, T->UserAndGroups + First, Count);
+}
+
+// A CLAIM_SECURITY_ATTRIBUTES_INFORMATION from the token's block. Token
+// lock held.
+static void PutClaims(INFO_OUT *O, const SEP_CLAIMS *Claims)
+{
+    uint32_t Count = Claims ? Claims->Count : 0;
+    CLAIM_SECURITY_ATTRIBUTES_INFORMATION *Info = Reserve(O, sizeof(*Info), 8);
+    CLAIM_SECURITY_ATTRIBUTE_V1 *A = Reserve(O, Count * sizeof(*A), 8);
+    if (Info) {
+        Info->Version = CLAIM_SECURITY_ATTRIBUTES_INFORMATION_VERSION_V1;
+        Info->Reserved = 0;
+        Info->AttributeCount = Count;
+        Info->pAttributeV1 = Count ? UserAddress(O, A) : NULL;
+    }
+    const uint8_t *Base = (const uint8_t *)Claims;
+    for (uint32_t i = 0; i < Count; i++) {
+        const SEP_CLAIM *C = &Claims->Claims[i];
+        uint8_t *Name = Reserve(O, C->NameBytes + 2, 2);
+        if (Name) {
+            memcpy(Name, Base + C->NameOffset, C->NameBytes);
+            Name[C->NameBytes] = Name[C->NameBytes + 1] = 0;
+        }
+        bool Inline = C->Type == CLAIM_SECURITY_ATTRIBUTE_TYPE_INT64 || C->Type == CLAIM_SECURITY_ATTRIBUTE_TYPE_UINT64 ||
+                      C->Type == CLAIM_SECURITY_ATTRIBUTE_TYPE_BOOLEAN;
+        // Values: inline integers, or an array of pointers / octet string
+        // descriptors followed by the data.
+        uint32_t Entry = Inline ? 8 : C->Type == CLAIM_SECURITY_ATTRIBUTE_TYPE_STRING ? sizeof(void *)
+                                                                                     : sizeof(CLAIM_SECURITY_ATTRIBUTE_OCTET_STRING_VALUE);
+        uint8_t *Values = Reserve(O, C->ValueCount * Entry, 8);
+        for (uint32_t v = 0; v < C->ValueCount; v++) {
+            const uint8_t *Slot = Base + C->ValuesOffset + 8 * v;
+            if (Inline) {
+                if (Values)
+                    memcpy(Values + 8 * v, Slot, 8);
+                continue;
+            }
+            uint32_t Off, Len;
+            memcpy(&Off, Slot, 4);
+            memcpy(&Len, Slot + 4, 4);
+            bool String = C->Type == CLAIM_SECURITY_ATTRIBUTE_TYPE_STRING;
+            uint8_t *Data = Reserve(O, Len + (String ? 2 : 0), String ? 2 : 4);
+            if (Data) {
+                memcpy(Data, Base + Off, Len);
+                if (String)
+                    Data[Len] = Data[Len + 1] = 0;
+            }
+            if (!Values)
+                continue;
+            if (String) {
+                void *P = UserAddress(O, Data);
+                memcpy(Values + Entry * v, &P, sizeof(P));
+            } else {
+                CLAIM_SECURITY_ATTRIBUTE_OCTET_STRING_VALUE Ov = { UserAddress(O, Data), Len };
+                memcpy(Values + Entry * v, &Ov, sizeof(Ov));
+            }
+        }
+        if (A) {
+            A[i].Name = UserAddress(O, Name);
+            A[i].ValueType = C->Type;
+            A[i].Reserved = 0;
+            A[i].Flags = C->Flags;
+            A[i].ValueCount = C->ValueCount;
+            A[i].Values.pUint64 = UserAddress(O, Values);
+        }
+    }
 }
 
 // Token lock held.
@@ -453,6 +534,25 @@ static NTSTATUS BuildInformation(TOKEN *T, TOKEN_INFORMATION_CLASS Class, INFO_O
         PutValue(O, &U32, 4);
         return STATUS_SUCCESS;
     case TokenIsAppContainer:
+        U32 = T->AppContainerSid != NULL;
+        PutValue(O, &U32, 4);
+        return STATUS_SUCCESS;
+    case TokenAppContainerNumber:
+        PutValue(O, &T->AppContainerNumber, 4);
+        return STATUS_SUCCESS;
+    case TokenSecurityAttributes:
+        PutClaims(O, T->Claims);
+        return STATUS_SUCCESS;
+    case TokenCapabilities:
+        PutSidList(O, T->Capabilities, T->CapabilityCount);
+        return STATUS_SUCCESS;
+    case TokenAppContainerSid: {
+        PSID *E = Reserve(O, sizeof(TOKEN_APPCONTAINER_INFORMATION), 8);
+        void *Sid = T->AppContainerSid ? PutSid(O, T->AppContainerSid) : NULL;
+        if (E)
+            *E = Sid;
+        return STATUS_SUCCESS;
+    }
     case TokenVirtualizationAllowed:
     case TokenVirtualizationEnabled:
     case TokenUIAccess:
@@ -696,6 +796,22 @@ NTSTATUS NtSetInformationToken(HANDLE TokenHandle, TOKEN_INFORMATION_CLASS Class
         if (!Token->OriginatingLogonSession.LowPart && !Token->OriginatingLogonSession.HighPart)
             Token->OriginatingLogonSession = Origin.OriginatingLogonSession;
         KeReleaseSpinLock(&Token->Lock, Old);
+        break;
+    }
+    case TokenSecurityAttributes: {
+        // Replaces the whole set (SeTcbPrivilege): the attributes are
+        // facts the system asserts about the user, like groups.
+        if (!SeSinglePrivilegeCheck(SeLuid(SE_TCB_PRIVILEGE), UserMode)) {
+            Status = STATUS_PRIVILEGE_NOT_HELD;
+            break;
+        }
+        if (Length < sizeof(CLAIM_SECURITY_ATTRIBUTES_INFORMATION)) {
+            Status = STATUS_INFO_LENGTH_MISMATCH;
+            break;
+        }
+        SEP_CLAIMS *Claims;
+        if (NT_SUCCESS(Status = SepCaptureClaims(Information, UserMode, &Claims)))
+            SepSetTokenClaims(Token, Claims);
         break;
     }
     case TokenMandatoryPolicy:
@@ -1254,14 +1370,9 @@ NTSTATUS NtSetSecurityObject(HANDLE Handle, SECURITY_INFORMATION Information, PS
     void *Object;
     Status = ObReferenceObjectByHandle(Handle, Access, NULL, UserMode, &Object, NULL);
     if (NT_SUCCESS(Status)) {
-        PSECURITY_DESCRIPTOR Current = ObGetObjectSecurity(Object), New;
         TOKEN *Subject = SeReferenceEffectiveToken();
-        Status = SeSetSecurityDescriptorInfo(Current, Information, Modification, Subject,
-                                             &ObGetObjectType(Object)->TypeInfo.GenericMapping, UserMode, &New);
+        Status = ObSetSecurityObjectEx(Object, Information, Modification, Subject, UserMode);
         ObDereferenceObject(Subject);
-        SeReleaseSecurityDescriptor(Current);
-        if (NT_SUCCESS(Status))
-            ObSetObjectSecurity(Object, New);
         ObDereferenceObject(Object);
     }
     SeReleaseSecurityDescriptor(Modification);

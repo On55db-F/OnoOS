@@ -71,6 +71,12 @@ typedef struct MMVAD {
     uint64_t FirstPage;             // segment page mapped at Start
     bool SharedWrite;               // writes go to the section's pages (else copy-on-write)
     bool AllowExecute;              // the section may be mapped executable
+    // CET shadow stack of a user thread (MmCreateUserShadowStack): private,
+    // committed read-only; its pages are mapped with the shadow-stack
+    // encoding (dirty, not writable) that only CALL, RET and the shadow
+    // stack instructions may write. User mode can neither free nor
+    // re-protect it.
+    bool ShadowStack;
 } MMVAD;
 
 struct MM_ADDRESS_SPACE {

@@ -22,6 +22,10 @@ typedef struct EPROCESS {
     bool AddressSpaceCreated;
     char ImageFileName[48];
     struct TOKEN *Token;            // primary access token (se/), referenced
+    // App Sandbox (sb/, docs/APP-SANDBOX.md): NULL when not sandboxed.
+    // Set at creation, never changed: children inherit it.
+    struct SB_SANDBOX *Sandbox;     // referenced
+    const uint8_t *SyscallFilter;   // Sandbox->SyscallFilter, read on every system call
 } EPROCESS;
 
 typedef struct ETHREAD {
@@ -39,6 +43,14 @@ typedef struct ETHREAD {
     KSPIN_LOCK SecurityLock;
     struct TOKEN *ImpersonationToken;   // referenced, or NULL
     bool ImpersonationEffectiveOnly;
+    // The level the thread acts at (the token's own level, or below it
+    // for a dynamically tracked client), and whether ImpersonationToken is
+    // a client's live token (dynamic tracking) rather than the thread's own.
+    int ImpersonationLevel;             // SECURITY_IMPERSONATION_LEVEL
+    bool ImpersonationDynamic;
+    // Ports (lpc/alpc.c): the request this thread waits a reply for, under
+    // the port lock.
+    struct ALPC_MESSAGE *AlpcWaitMessage;
 } ETHREAD;
 
 static inline ETHREAD *PsGetCurrentThread(void)
@@ -57,8 +69,18 @@ void PsInitialize(LOADER_BLOCK *Lb);
 // PsThreadType; the caller holds one reference on each: wait on
 // &Thread->Tcb (or &Process->Pcb), then PsDeleteProcess drops them.
 NTSTATUS PsCreateUserProcess(const char *ImageName, EPROCESS **Process, ETHREAD **Thread);
+// The same in an app sandbox (sb.h). Sandbox NULL: the creator's own
+// sandbox, if it has one (a sandbox is never left).
+struct SB_SANDBOX;
+NTSTATUS PsCreateSandboxedProcess(const char *ImageName, struct SB_SANDBOX *Sandbox, EPROCESS **Process,
+                                  ETHREAD **Thread);
+NTSTATUS PsRunSandboxedProgram(const char *ImageName, struct SB_SANDBOX *Sandbox);
 void PsDeleteProcess(EPROCESS *Process, ETHREAD *Thread);
 NTSTATUS PsRunSystemPrograms(const char *ImageName, uint32_t Count, NTSTATUS *Statuses);
+// A system program that runs beside the others (a service such as the
+// LSA): started, then stopped (terminated if still running) and deleted.
+NTSTATUS PsStartSystemProgram(const char *ImageName, EPROCESS **Process, ETHREAD **Thread);
+NTSTATUS PsStopSystemProgram(EPROCESS *Process, ETHREAD *Thread);
 // Starts onoinit and waits for it. Returns its exit status.
 NTSTATUS PsRunInitialProcess(void);
 NTSTATUS PsRunSystemProgram(const char *ImageName);

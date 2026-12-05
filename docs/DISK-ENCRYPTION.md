@@ -108,8 +108,36 @@ offset 1 MiB    data: XTS-AES-256, one data unit per sector (512 or 4096
    mounted.
 
 A volume left locked does not stop the boot; the system just does not see
-it. (When the system volume itself is encrypted, the kernel will have no
-system to start: that is the point.)
+it.
+
+## Encrypted system volume
+
+The EFI system partition must stay readable by the firmware, so it holds only
+the signed shim and loader (`\EFI\BOOT\BOOTX64.EFI`, `\EFI\ONOOS\ONOLDR.EFI`).
+Everything else (kernel, boot files, drivers, user-mode programs) can live in
+an ONOVOL partition:
+
+1. Before asking for anything, the loader prints the **boot fingerprint**
+   (MEASURED-BOOT.md): if it is not the one the user knows, the boot chain is
+   not the expected one and the passphrase should not be typed.
+2. After unlocking, the loader publishes a read-only, decrypting
+   `EFI_BLOCK_IO_PROTOCOL` on a new handle (sector `n` of the view = data
+   sector `n` decrypted with XTS-AES-256) and lets the firmware connect its
+   FAT driver to it. If that file system holds `\ONOOS\SYSTEM\ONOKRNL.EXE`,
+   the kernel and every boot file are read from it (and verified as usual);
+   the ESP's own `\ONOOS\SYSTEM` is then ignored, so a file planted there
+   has no effect. Writes through the view are refused.
+3. The loader block carries `LB_BOOT_SYSTEM_VOLUME` and the volume id; the
+   kernel stacks `\Device\OnoVolN` as for any volume and picks it as the
+   boot volume because its `ONOKRNL.EXE` matches the loaded kernel.
+4. The volume header also stores the anti-rollback minimum security versions
+   (`MinLoaderSvn`, `MinKernelSvn`, `MinDriverSvn`, covered by the header
+   MAC): the loader raises them after a successful boot of a newer release
+   and re-seals both header copies. A disk moved to another machine keeps
+   its rollback protection.
+
+Installing a system this way is done with host tools for now (see
+`tools/fde-test.sh`, case `system`); an installer is future work.
 
 ## Using onovol
 
@@ -131,9 +159,9 @@ was requested.
 
 ## Side channels and limits
 
-- AES runs only on AES-NI (no table lookups that leak through the cache);
-  without AES-NI the volume stays locked (a constant-time bitsliced fallback
-  is on the roadmap). Argon2id, HKDF, HMAC and ML-KEM are constant time with
+- AES runs on AES-NI, or without it on the constant-time bit-sliced
+  implementation (no table lookups that leak through the cache; about 10x
+  slower, enough for a system disk on old processors). Argon2id, HKDF, HMAC and ML-KEM are constant time with
   respect to secrets; MAC tags are compared in constant time.
 - XTS gives confidentiality, not integrity, for the data: like every
   sector-level disk encryption without extra space, an attacker who can
@@ -151,4 +179,4 @@ was requested.
 | --- | --- |
 | `tools/crypto-test.sh` | every slot type, wrong credentials, two-factor without the file, recovery code typed with typos/case changes, tampered primary (backup used) and both copies (refused), hostile Argon2id cost, slot removal, XTS round trip |
 | `tools/fuzz-host.sh` (`fuzz_volhdr`) | header parser and unlock on mutated headers: a modified copy is never accepted, a wrong key never returned |
-| `tools/fde-test.sh BUILD` | boots with the key file on a second disk, the passphrase typed at the prompt, the recovery code (F2), and three wrong passphrases (volume stays locked, boot continues); the kernel reads a file through `\Device\OnoVol1` and writes another, which is then found encrypted on the image and readable after `onovol unlock` |
+| `tools/fde-test.sh BUILD` | boots with the key file on a second disk, the passphrase typed at the prompt, the recovery code (F2), and three wrong passphrases (volume stays locked, boot continues); the kernel reads a file through `\Device\OnoVol1` and writes another, which is then found encrypted on the image and readable after `onovol unlock`; case `system`: no ISO, the ESP holds only shim + loader, the kernel and drivers are read from an encrypted system volume after the boot fingerprint and the passphrase, nothing of the system is visible in plaintext on the disk, the header records the kernel's security version |

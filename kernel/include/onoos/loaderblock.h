@@ -11,7 +11,7 @@
 #include <stdint.h>
 
 #define ONOOS_LOADER_BLOCK_SIGNATURE 0x4B4C424F4E4F4E4FULL  // "ONONOBLK"
-#define ONOOS_LOADER_BLOCK_VERSION   3
+#define ONOOS_LOADER_BLOCK_VERSION   4
 
 // Virtual memory layout set up by the loader and kept by the kernel.
 #define ONOOS_DIRECT_MAP_BASE  0xFFFF800000000000ULL  // all RAM, PML4 slot 256
@@ -74,6 +74,8 @@ typedef struct {
 
 #define LB_BOOT_SECURE_BOOT  0x00000001u   // firmware Secure Boot enforced
 #define LB_BOOT_ENTROPY      0x00000002u   // BootEntropy is filled
+#define LB_BOOT_SYSTEM_VOLUME 0x00000004u  // kernel and boot files came from an encrypted volume
+#define LB_BOOT_MEASURED     0x00000008u   // MeasurementLog is filled
 
 typedef struct {
     char     Name[LB_BOOT_FILE_NAME_LENGTH];  // upper case, e.g. "NTDLL.DLL"
@@ -115,6 +117,12 @@ typedef struct {
     uint32_t VolumeKeyCount;
     uint32_t BootFlags;         // LB_BOOT_*
     uint8_t  BootEntropy[64];   // from the firmware RNG / RDRAND, wiped by the kernel after use
+
+    // Version 4 (docs/MEASURED-BOOT.md).
+    uint64_t MeasurementLog;    // physical address of an ONO_MEASUREMENT_LOG, 0 if none
+    uint32_t MinDriverSvn;      // anti-rollback: oldest driver SVN the kernel may load
+    uint32_t KernelSvn;         // SVN of the running kernel's signature
+    uint8_t  SystemVolumeId[16];// LB_BOOT_SYSTEM_VOLUME: the ONOVOL volume holding \SystemRoot
 } LOADER_BLOCK;
 
 #endif

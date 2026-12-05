@@ -47,6 +47,7 @@ typedef struct {
     uint8_t Digest512[SHA512_DIGEST_SIZE];  // SHA-512 image digest
     const IMGSIG_TRUSTED_KEY *Key;          // the signer that verified (IMGSIG_OK only)
     uint64_t SigningTime;
+    uint32_t SecurityVersion;               // SVN in the signed header (anti-rollback)
     uint32_t RecordCount;                   // records of the entry examined last
     uint16_t RecordAlgorithm[ONOSIG_MAX_RECORDS];
     uint64_t RecordOffset[ONOSIG_MAX_RECORDS];   // file offset of each record's signature bytes

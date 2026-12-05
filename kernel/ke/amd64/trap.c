@@ -57,6 +57,7 @@ static NTSTATUS ExceptionCode(uint64_t Vector)
     case 13: return STATUS_PRIVILEGED_INSTRUCTION;
     case 14: return STATUS_ACCESS_VIOLATION;
     case 17: return STATUS_DATATYPE_MISALIGNMENT;
+    case 21: return STATUS_STACK_BUFFER_OVERRUN;   // CET violation, as Windows reports it
     default: return STATUS_UNSUCCESSFUL;
     }
 }
@@ -75,6 +76,7 @@ static void UserException(KTRAP_FRAME *Frame, NTSTATUS Code, uint64_t Address)
 
 bool KiIsFrozen(void);
 bool KiEmulateUmip(KTRAP_FRAME *Frame);
+const char *KiCetViolationName(uint64_t ErrorCode);
 
 static void DispatchException(KTRAP_FRAME *Frame)
 {
@@ -104,6 +106,7 @@ static void DispatchException(KTRAP_FRAME *Frame)
             // return address is on top of the interrupted stack.
             KiFaultProbe.Armed = false;
             KiFaultProbe.Faulted = true;
+            KiFaultProbe.Vector = 14;
             KiFaultProbe.ErrorCode = Frame->ErrorCode;
             KiFaultProbe.Address = Address;
             Frame->Rip = *(uint64_t *)Frame->Rsp;
@@ -127,6 +130,31 @@ static void DispatchException(KTRAP_FRAME *Frame)
         KeDisableInterrupts();
         KiLastTrapFrame = Frame;
         KeBugCheck(KE_STOP_PAGE_FAULT, Address, Frame->ErrorCode, Frame->Rip, (uint64_t)Status);
+    }
+
+    if (Frame->Vector == 21) {
+        // Control protection fault (CET, ke/amd64/cet.c): a return that does
+        // not match the shadow stack, or an indirect branch to an
+        // instruction other than ENDBR64.
+        if (Mode == KernelMode && KiFaultProbe.Armed) {
+            KiFaultProbe.Armed = false;
+            KiFaultProbe.Faulted = true;
+            KiFaultProbe.Vector = 21;
+            KiFaultProbe.ErrorCode = Frame->ErrorCode;
+            KiFaultProbe.Address = Frame->Rip;
+            Frame->Rip = *(uint64_t *)Frame->Rsp;
+            Frame->Rsp += 8;
+            return;
+        }
+        if (Mode == UserMode) {
+            KdPrint("ke: CET %s violation at %p in thread %s (shadow stack pointer %p)\n",
+                    KiCetViolationName(Frame->ErrorCode), (void *)Frame->Rip, KeGetCurrentThread()->Name,
+                    (void *)KeReadMsr(MSR_PL3_SSP));
+        } else {
+            KiLastTrapFrame = Frame;
+            KeBugCheck(KE_STOP_SECURITY_CHECK_FAILURE, KE_SECURITY_CHECK_CONTROL_PROTECTION, Frame->ErrorCode,
+                       Frame->Rip, Frame->Rsp);
+        }
     }
 
     if (Mode == UserMode && Frame->Vector != 2 && Frame->Vector != 8 && Frame->Vector != 18) {

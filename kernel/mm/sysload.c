@@ -417,6 +417,12 @@ NTSTATUS MmLoadSystemImage(const char *Path, LDR_MODULE **Out)
         // pointers aimed at the kernel's checks (before they turn read-only).
         if (NT_SUCCESS(Status))
             Status = KiGuardRegisterImage(C.Base, C.ImageSize);
+        // CET: landing pads for kernel indirect branch tracking.
+        if (NT_SUCCESS(Status)) {
+            Status = KiCetCheckDriverImage(C.Base, C.ImageSize, Name);
+            if (!NT_SUCCESS(Status))
+                KiGuardUnregisterImage(C.Base);
+        }
     }
     if (!NT_SUCCESS(Status)) {
         if (C.Base)

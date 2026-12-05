@@ -14,6 +14,7 @@
 
 #include <onoos/se.h>
 #include <onoos/ps.h>
+#include "sep.h"
 
 #define TOKEN_TAG   POOL_TAG('S', 'e', 'T', 'k')
 #define DACL_TAG    POOL_TAG('S', 'e', 'D', 'a')
@@ -55,6 +56,8 @@ static SEP_STATIC_SID SepSids[] = {
     SEP_SID1(5, SECURITY_PRINCIPAL_SELF_RID),                           // S-1-5-10
     SEP_SID1(5, SECURITY_ANONYMOUS_LOGON_RID),                          // S-1-5-7
     SEP_SID1(5, SECURITY_RESTRICTED_CODE_RID),                          // S-1-5-12
+    SEP_SID2(15, SECURITY_APP_PACKAGE_BASE_RID, SECURITY_BUILTIN_PACKAGE_ANY_PACKAGE),            // S-1-15-2-1
+    SEP_SID2(15, SECURITY_APP_PACKAGE_BASE_RID, SECURITY_BUILTIN_PACKAGE_ANY_RESTRICTED_PACKAGE), // S-1-15-2-2
 };
 
 PSID SeNullSid = &SepSids[0], SeWorldSid = &SepSids[1], SeLocalSid = &SepSids[2];
@@ -65,6 +68,7 @@ PSID SeAliasAdminsSid = &SepSids[11], SeAliasUsersSid = &SepSids[12], SeAliasGue
 PSID SeUntrustedMandatorySid = &SepSids[14], SeLowMandatorySid = &SepSids[15];
 PSID SeMediumMandatorySid = &SepSids[16], SeHighMandatorySid = &SepSids[17], SeSystemMandatorySid = &SepSids[18];
 PSID SePrincipalSelfSid = &SepSids[19], SeAnonymousLogonSid = &SepSids[20], SeRestrictedCodeSid = &SepSids[21];
+PSID SeAllAppPackagesSid = &SepSids[22], SeAllRestrictedAppPackagesSid = &SepSids[23];
 static TOKEN *SepAnonymousToken;
 
 // Guards the LinkedToken fields of every token.
@@ -74,6 +78,7 @@ typedef struct SEP_LOGON_SESSION SEP_LOGON_SESSION;
 NTSTATUS SepReferenceLogonSession(LUID LogonId, SEP_LOGON_SESSION **Session);
 void SepDereferenceLogonSession(SEP_LOGON_SESSION *Session);
 void SepInitializeLogonSessions(void);
+void SepInitializeAppContainers(void);
 
 // --- LUIDs -------------------------------------------------------------------
 
@@ -108,6 +113,7 @@ static void TokenDelete(void *Object)
     if (Linked && Held)
         ObDereferenceObject(Linked);
     SepDereferenceLogonSession(Token->LogonSession);
+    SepReleaseClaims(Token->Claims);
     if (Token->Storage)
         ExFreePoolWithTag(Token->Storage, TOKEN_TAG);
     if (Token->DefaultDacl)
@@ -185,6 +191,18 @@ NTSTATUS SepCreateToken(const SE_TOKEN_TEMPLATE *T, TOKEN **Result)
             return STATUS_INVALID_SID;
         SidBytes += (RtlLengthSid(T->RestrictedSids[i].Sid) + 3) & ~3u;
     }
+    if (T->AppContainerSid) {
+        if (!SeIsAppContainerSid(T->AppContainerSid) || T->CapabilityCount > SE_MAX_CAPABILITIES)
+            return STATUS_INVALID_PARAMETER;
+        SidBytes += (RtlLengthSid(T->AppContainerSid) + 3) & ~3u;
+        for (uint32_t i = 0; i < T->CapabilityCount; i++) {
+            if (!SeIsCapabilitySid(T->Capabilities[i].Sid))
+                return STATUS_INVALID_SID;
+            SidBytes += (RtlLengthSid(T->Capabilities[i].Sid) + 3) & ~3u;
+        }
+    } else if (T->CapabilityCount) {
+        return STATUS_INVALID_PARAMETER;        // capabilities only make sense in an AppContainer
+    }
     int32_t OwnerIndex = T->Owner ? FindSid(T, T->Owner) : 0;
     int32_t GroupIndex = T->PrimaryGroup ? FindSid(T, T->PrimaryGroup) : 0;
     if (OwnerIndex < 0)
@@ -206,7 +224,8 @@ NTSTATUS SepCreateToken(const SE_TOKEN_TEMPLATE *T, TOKEN **Result)
     Token->LogonSession = Session;              // released by TokenDelete from now on
 
     uint32_t Restricted = T->RestrictedSidCount;
-    size_t Size = (Count + Restricted) * sizeof(SID_AND_ATTRIBUTES) +
+    uint32_t Capabilities = T->AppContainerSid ? T->CapabilityCount : 0;
+    size_t Size = (Count + Restricted + Capabilities) * sizeof(SID_AND_ATTRIBUTES) +
                   T->PrivilegeCount * sizeof(LUID_AND_ATTRIBUTES) + SidBytes + 8;
     uint8_t *Storage = ExAllocatePoolZero(Size, TOKEN_TAG);
     if (!Storage) {
@@ -216,7 +235,8 @@ NTSTATUS SepCreateToken(const SE_TOKEN_TEMPLATE *T, TOKEN **Result)
     Token->Storage = Storage;
     Token->UserAndGroups = (SID_AND_ATTRIBUTES *)Storage;
     Token->RestrictedSids = Token->UserAndGroups + Count;
-    Token->Privileges = (LUID_AND_ATTRIBUTES *)(Token->RestrictedSids + Restricted);
+    Token->Capabilities = Token->RestrictedSids + Restricted;
+    Token->Privileges = (LUID_AND_ATTRIBUTES *)(Token->Capabilities + Capabilities);
     uint8_t *Sids = (uint8_t *)(Token->Privileges + T->PrivilegeCount);
     Sids = (uint8_t *)(((uintptr_t)Sids + 3) & ~(uintptr_t)3);
     for (uint32_t i = 0; i < Restricted; i++) {
@@ -227,6 +247,21 @@ NTSTATUS SepCreateToken(const SE_TOKEN_TEMPLATE *T, TOKEN **Result)
         Sids += (L + 3) & ~3u;
     }
     Token->RestrictedSidCount = Restricted;
+    if (T->AppContainerSid) {
+        uint32_t L = RtlLengthSid(T->AppContainerSid);
+        memcpy(Sids, T->AppContainerSid, L);
+        Token->AppContainerSid = Sids;
+        Sids += (L + 3) & ~3u;
+        for (uint32_t i = 0; i < Capabilities; i++) {
+            L = RtlLengthSid(T->Capabilities[i].Sid);
+            memcpy(Sids, T->Capabilities[i].Sid, L);
+            Token->Capabilities[i].Sid = Sids;
+            Token->Capabilities[i].Attributes = SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT;
+            Sids += (L + 3) & ~3u;
+        }
+        Token->CapabilityCount = Capabilities;
+        Token->AppContainerNumber = T->AppContainerNumber;
+    }
     Token->TokenFlags = T->TokenFlags;
     Token->OriginatingLogonSession = T->OriginatingLogonSession;
 
@@ -279,6 +314,11 @@ typedef struct {
     const LUID_AND_ATTRIBUTES *PrivilegesToDelete;
     uint32_t RestrictCount;
     const SID_AND_ATTRIBUTES *RestrictingSids;
+    // SeCreateLowBoxToken: the AppContainer the copy runs in (NULL: none).
+    PSID Package;
+    uint32_t PackageNumber;
+    uint32_t CapabilityCount;
+    const SID_AND_ATTRIBUTES *Capabilities;
 } SEP_FILTER;
 
 static bool SidListed(const SID_AND_ATTRIBUTES *List, uint32_t Count, PSID Sid)
@@ -303,7 +343,7 @@ static bool KeepPrivilege(const SEP_FILTER *F, LUID_AND_ATTRIBUTES P)
         return true;
     if ((F->Flags & DISABLE_MAX_PRIVILEGE) && !(P.Luid.HighPart == 0 && P.Luid.LowPart == SE_CHANGE_NOTIFY_PRIVILEGE))
         return false;
-    if ((F->Flags & LUA_TOKEN) && !(P.Luid.HighPart == 0 && LuaPrivilege(P.Luid.LowPart)))
+    if (((F->Flags & LUA_TOKEN) || F->Package) && !(P.Luid.HighPart == 0 && LuaPrivilege(P.Luid.LowPart)))
         return false;
     for (uint32_t i = 0; i < F->DeleteCount; i++)
         if (F->PrivilegesToDelete[i].Luid.LowPart == P.Luid.LowPart &&
@@ -330,16 +370,19 @@ static NTSTATUS SepCopyToken(TOKEN *Source, TOKEN_TYPE Type, SECURITY_IMPERSONAT
     uint32_t Count = Source->UserAndGroupCount, PrivilegeCount = Source->PrivilegeCount;
     uint32_t SourceRestricted = Source->RestrictedSidCount;
     uint32_t MaxRestricted = SourceRestricted + (Filter ? Filter->RestrictCount : 0);
-    size_t Size = (Count + MaxRestricted) * (sizeof(SID_AND_ATTRIBUTES) + SECURITY_MAX_SID_SIZE) +
+    uint32_t CapabilityCount = Source->CapabilityCount;     // fixed at creation, like the arrays above
+    size_t Size = (Count + MaxRestricted + CapabilityCount + 1) * (sizeof(SID_AND_ATTRIBUTES) + SECURITY_MAX_SID_SIZE) +
                   PrivilegeCount * sizeof(LUID_AND_ATTRIBUTES) + 8;
     uint8_t *Snapshot = ExAllocatePoolZero(Size, TOKEN_TAG);
     if (!Snapshot)
         return STATUS_INSUFFICIENT_RESOURCES;
     SID_AND_ATTRIBUTES *Groups = (SID_AND_ATTRIBUTES *)Snapshot;
     SID_AND_ATTRIBUTES *Restricted = Groups + Count;
-    uint8_t (*Sids)[SECURITY_MAX_SID_SIZE] = (void *)(Restricted + MaxRestricted);
+    SID_AND_ATTRIBUTES *Caps = Restricted + MaxRestricted;
+    uint8_t (*Sids)[SECURITY_MAX_SID_SIZE] = (void *)(Caps + CapabilityCount + 1);
     uint8_t (*RestrictedSids)[SECURITY_MAX_SID_SIZE] = Sids + Count;
-    LUID_AND_ATTRIBUTES *Privileges = (LUID_AND_ATTRIBUTES *)(RestrictedSids + MaxRestricted);
+    uint8_t (*CapSids)[SECURITY_MAX_SID_SIZE] = RestrictedSids + MaxRestricted;     // + 1: the package SID
+    LUID_AND_ATTRIBUTES *Privileges = (LUID_AND_ATTRIBUTES *)(CapSids + CapabilityCount + 1);
     ACL *Dacl = NULL;
     uint32_t DaclCapacity = 0;
 
@@ -372,7 +415,12 @@ static NTSTATUS SepCopyToken(TOKEN *Source, TOKEN_TYPE Type, SECURITY_IMPERSONAT
         if (EffectiveOnly && !(A & (SE_GROUP_ENABLED | SE_GROUP_INTEGRITY | SE_GROUP_USE_FOR_DENY_ONLY)))
             continue;
         PSID Sid = Source->UserAndGroups[i].Sid;
-        if (Filter && (A & SE_GROUP_INTEGRITY) && (Filter->Flags & LUA_TOKEN)) {
+        if (Filter && (A & SE_GROUP_INTEGRITY) && Filter->Package) {
+            // An AppContainer token never runs above low integrity.
+            SID *Label = Sid;
+            if (Label->SubAuthority[0] > SECURITY_MANDATORY_LOW_RID)
+                Sid = SeLowMandatorySid;
+        } else if (Filter && (A & SE_GROUP_INTEGRITY) && (Filter->Flags & LUA_TOKEN)) {
             // A limited token never runs above medium integrity.
             SID *Label = Sid;
             if (Label->SubAuthority[0] > SECURITY_MANDATORY_MEDIUM_RID)
@@ -453,8 +501,29 @@ static NTSTATUS SepCopyToken(TOKEN *Source, TOKEN_TYPE Type, SECURITY_IMPERSONAT
         if (Filter->Flags & LUA_TOKEN)
             T.TokenFlags |= SEP_TOKEN_LUA;
     }
+    if (Filter && Filter->Package) {
+        T.AppContainerSid = Filter->Package;
+        T.AppContainerNumber = Filter->PackageNumber;
+        T.CapabilityCount = Filter->CapabilityCount;
+        T.Capabilities = Filter->Capabilities;
+        T.TokenFlags |= SEP_TOKEN_LOWBOX;
+    } else if (Source->AppContainerSid) {
+        // An AppContainer token stays in its container, whatever is copied.
+        RtlCopySid(SECURITY_MAX_SID_SIZE, CapSids[CapabilityCount], Source->AppContainerSid);
+        T.AppContainerSid = CapSids[CapabilityCount];
+        T.AppContainerNumber = Source->AppContainerNumber;
+        for (uint32_t i = 0; i < CapabilityCount; i++) {
+            RtlCopySid(SECURITY_MAX_SID_SIZE, CapSids[i], Source->Capabilities[i].Sid);
+            Caps[i].Sid = CapSids[i];
+            Caps[i].Attributes = Source->Capabilities[i].Attributes;
+        }
+        T.CapabilityCount = CapabilityCount;
+        T.Capabilities = Caps;
+    }
     uint32_t Policy = Source->MandatoryPolicy;
     TOKEN_ELEVATION_TYPE Elevation = Source->ElevationType;
+    SEP_CLAIMS *Claims = Source->Claims;            // shared, immutable
+    SepReferenceClaims(Claims);
     KeReleaseSpinLock(&Source->Lock, Old);
 
     // An owner or primary group that was dropped falls back to the user.
@@ -463,8 +532,11 @@ static NTSTATUS SepCopyToken(TOKEN *Source, TOKEN_TYPE Type, SECURITY_IMPERSONAT
     ExFreePoolWithTag(Snapshot, TOKEN_TAG);
     if (Dacl)
         ExFreePoolWithTag(Dacl, DACL_TAG);
-    if (!NT_SUCCESS(Status))
+    if (!NT_SUCCESS(Status)) {
+        SepReleaseClaims(Claims);
         return Status;
+    }
+    Token->Claims = Claims;
     Token->MandatoryPolicy = Policy;
     Token->ElevationType = (Filter && (Filter->Flags & LUA_TOKEN)) ? TokenElevationTypeLimited : Elevation;
     *NewToken = Token;
@@ -489,10 +561,23 @@ NTSTATUS SeFilterToken(TOKEN *Source, uint32_t Flags, uint32_t DisableCount, con
     for (uint32_t i = 0; i < RestrictCount; i++)
         if (!RtlValidSid(RestrictingSids[i].Sid))
             return STATUS_INVALID_SID;
-    SEP_FILTER F = { Flags, DisableCount, SidsToDisable, DeleteCount, PrivilegesToDelete, RestrictCount,
-                     RestrictingSids };
+    SEP_FILTER F = { .Flags = Flags, .DisableCount = DisableCount, .SidsToDisable = SidsToDisable,
+                     .DeleteCount = DeleteCount, .PrivilegesToDelete = PrivilegesToDelete,
+                     .RestrictCount = RestrictCount, .RestrictingSids = RestrictingSids };
     SECURITY_IMPERSONATION_LEVEL Level = Source->ImpersonationLevel;
     return SepCopyToken(Source, Source->TokenType, Level, false, &F, NewToken);
+}
+
+// SeCreateLowBoxToken's copy (se/appcontainer.c): arguments validated there.
+NTSTATUS SepCopyLowBoxToken(TOKEN *Source, PSID Package, uint32_t Number, uint32_t CapabilityCount,
+                            const SID_AND_ATTRIBUTES *Capabilities, TOKEN **NewToken)
+{
+    SEP_FILTER F = { 0 };
+    F.Package = Package;
+    F.PackageNumber = Number;
+    F.CapabilityCount = CapabilityCount;
+    F.Capabilities = Capabilities;
+    return SepCopyToken(Source, Source->TokenType, Source->ImpersonationLevel, false, &F, NewToken);
 }
 
 bool SeTokenIsRestricted(TOKEN *Token)
@@ -560,6 +645,15 @@ static bool SubsetLocked(TOKEN *Small, TOKEN *Large)
                             : ((SID *)Large->UserAndGroups[Large->IntegrityLevelIndex].Sid)->SubAuthority[0];
     if (SmallRid > LargeRid)
         return false;
+    if (Large->AppContainerSid) {
+        // Large is confined to a container: so must Small be, to the same
+        // one, with no capability Large lacks.
+        if (!Small->AppContainerSid || !RtlEqualSid(Small->AppContainerSid, Large->AppContainerSid))
+            return false;
+        for (uint32_t i = 0; i < Small->CapabilityCount; i++)
+            if (!HasSid(Large->Capabilities, Large->CapabilityCount, Small->Capabilities[i].Sid, false))
+                return false;
+    }
     if (Large->RestrictedSidCount) {
         if (!Small->RestrictedSidCount)
             return false;
@@ -778,6 +872,7 @@ void SeInitSystem(void)
 {
     KeInitializeSpinLock(&SepLinkLock);
     SepInitializeLogonSessions();
+    SepInitializeAppContainers();
 
     OBJECT_TYPE_INITIALIZER Init = { 0 };
     Init.GenericMapping = (GENERIC_MAPPING){ TOKEN_READ, TOKEN_WRITE, TOKEN_EXECUTE, TOKEN_ALL_ACCESS };

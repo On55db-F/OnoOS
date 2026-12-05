@@ -6,7 +6,7 @@ set_target_properties(onotest PROPERTIES OUTPUT_NAME "ONOTEST" SUFFIX ".SYS")
 target_include_directories(onotest PRIVATE ${CMAKE_SOURCE_DIR}/kernel/include)
 # Built with control-flow guard, like the kernel: its indirect calls are
 # checked by the kernel's routines once the loader has patched it in.
-target_compile_options(onotest PRIVATE $<$<COMPILE_LANGUAGE:C>:${ONOOS_FREESTANDING_FLAGS} "SHELL:-Xclang -cfguard">)
+target_compile_options(onotest PRIVATE $<$<COMPILE_LANGUAGE:C>:${ONOOS_FREESTANDING_FLAGS} "SHELL:-Xclang -cfguard" ${ONOOS_IBT_FLAGS}>)
 target_link_libraries(onotest PRIVATE onoos_drvguard)
 target_link_options(onotest PRIVATE
     ${ONOOS_LINK_FLAGS}

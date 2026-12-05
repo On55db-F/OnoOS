@@ -48,15 +48,31 @@ TOKEN *SeReferenceThreadToken(ETHREAD *Thread, bool *EffectiveOnly)
     return Token;
 }
 
+TOKEN *SeReferenceThreadTokenEx(ETHREAD *Thread, SECURITY_IMPERSONATION_LEVEL *Level, bool *Dynamic)
+{
+    KIRQL Old;
+    KeAcquireSpinLock(&Thread->SecurityLock, &Old);
+    TOKEN *Token = Thread->ImpersonationToken;
+    if (Token)
+        ObReferenceObject(Token);
+    if (Level)
+        *Level = Token ? Thread->ImpersonationLevel : SecurityAnonymous;
+    if (Dynamic)
+        *Dynamic = Token && Thread->ImpersonationDynamic;
+    KeReleaseSpinLock(&Thread->SecurityLock, Old);
+    return Token;
+}
+
 TOKEN *SeReferenceEffectiveTokenEx(bool *Impersonating, SECURITY_IMPERSONATION_LEVEL *Level)
 {
     ETHREAD *Thread = CurrentEThread();
-    TOKEN *Token = Thread ? SeReferenceThreadToken(Thread, NULL) : NULL;
+    SECURITY_IMPERSONATION_LEVEL ThreadLevel;
+    TOKEN *Token = Thread ? SeReferenceThreadTokenEx(Thread, &ThreadLevel, NULL) : NULL;
     if (Impersonating)
         *Impersonating = Token != NULL;
     if (Token) {
         if (Level)
-            *Level = Token->ImpersonationLevel;     // fixed at creation
+            *Level = ThreadLevel;           // kept on the thread, not taken from the token
         return Token;
     }
     if (Level)
@@ -82,10 +98,11 @@ static bool SameUser(TOKEN *A, TOKEN *B)
     return Same;
 }
 
-// The level at which the caller (its primary token) may impersonate Token.
-static SECURITY_IMPERSONATION_LEVEL AllowedLevel(TOKEN *Token, KPROCESSOR_MODE Mode)
+// The level, at most Level, at which the caller (its primary token) may
+// impersonate Token.
+static SECURITY_IMPERSONATION_LEVEL AllowedLevel(TOKEN *Token, SECURITY_IMPERSONATION_LEVEL Level,
+                                                 KPROCESSOR_MODE Mode)
 {
-    SECURITY_IMPERSONATION_LEVEL Level = Token->ImpersonationLevel;
     if (Mode == KernelMode || Level <= SecurityIdentification)
         return Level;
     TOKEN *Caller = SeReferencePrimaryToken();
@@ -93,6 +110,10 @@ static SECURITY_IMPERSONATION_LEVEL AllowedLevel(TOKEN *Token, KPROCESSOR_MODE M
     if (Ok && SeTokenIntegrityLevel(Token) > SeTokenIntegrityLevel(Caller))
         Ok = false;
     if (Ok && SeTokenIsRestricted(Caller) && !SeTokenIsRestricted(Token))
+        Ok = false;
+    // An AppContainer never acts outside its own container.
+    if (Ok && Caller->AppContainerSid &&
+        (!Token->AppContainerSid || !RtlEqualSid(Caller->AppContainerSid, Token->AppContainerSid)))
         Ok = false;
     ObDereferenceObject(Caller);
     return Ok ? Level : SecurityIdentification;
@@ -108,7 +129,7 @@ static NTSTATUS PrepareToken(TOKEN *Token, bool EffectiveOnly, KPROCESSOR_MODE M
         return STATUS_SUCCESS;
     if (Token->TokenType != TokenImpersonation)
         return STATUS_BAD_TOKEN_TYPE;
-    SECURITY_IMPERSONATION_LEVEL Level = AllowedLevel(Token, Mode);
+    SECURITY_IMPERSONATION_LEVEL Level = AllowedLevel(Token, Token->ImpersonationLevel, Mode);
     if (Level == Token->ImpersonationLevel && !EffectiveOnly) {
         ObReferenceObject(Token);
         *New = Token;
@@ -127,19 +148,43 @@ static NTSTATUS PrepareToken(TOKEN *Token, bool EffectiveOnly, KPROCESSOR_MODE M
     return STATUS_SUCCESS;
 }
 
-// Swaps Thread's impersonation token for New (whose reference it takes
-// over). Returns the previous token, still referenced, and its flag.
-static TOKEN *SwapToken(ETHREAD *Thread, TOKEN *New, bool EffectiveOnly, bool *PreviousEffectiveOnly)
+// What a thread impersonates: the token (referenced), the level it acts
+// at, and whether the token is a client's live one.
+typedef struct {
+    TOKEN *Token;
+    SECURITY_IMPERSONATION_LEVEL Level;
+    bool EffectiveOnly;
+    bool Dynamic;
+} SEP_THREAD_IMPERSONATION;
+
+// Swaps Thread's impersonation state for *New (whose token reference it
+// takes over); *New receives the previous state, its token still referenced.
+static void SwapState(ETHREAD *Thread, SEP_THREAD_IMPERSONATION *New)
 {
+    SEP_THREAD_IMPERSONATION Previous;
     KIRQL Old;
     KeAcquireSpinLock(&Thread->SecurityLock, &Old);
-    TOKEN *Previous = Thread->ImpersonationToken;
-    if (PreviousEffectiveOnly)
-        *PreviousEffectiveOnly = Thread->ImpersonationEffectiveOnly;
-    Thread->ImpersonationToken = New;
-    Thread->ImpersonationEffectiveOnly = New && EffectiveOnly;
+    Previous.Token = Thread->ImpersonationToken;
+    Previous.Level = Thread->ImpersonationLevel;
+    Previous.EffectiveOnly = Thread->ImpersonationEffectiveOnly;
+    Previous.Dynamic = Thread->ImpersonationDynamic;
+    Thread->ImpersonationToken = New->Token;
+    Thread->ImpersonationLevel = New->Token ? New->Level : SecurityAnonymous;
+    Thread->ImpersonationEffectiveOnly = New->Token && New->EffectiveOnly;
+    Thread->ImpersonationDynamic = New->Token && New->Dynamic;
     KeReleaseSpinLock(&Thread->SecurityLock, Old);
-    return Previous;
+    *New = Previous;
+}
+
+// Swaps in a static token (its own level). Returns the previous token,
+// still referenced, and its flag.
+static TOKEN *SwapToken(ETHREAD *Thread, TOKEN *New, bool EffectiveOnly, bool *PreviousEffectiveOnly)
+{
+    SEP_THREAD_IMPERSONATION State = { New, New ? New->ImpersonationLevel : SecurityAnonymous, EffectiveOnly, false };
+    SwapState(Thread, &State);
+    if (PreviousEffectiveOnly)
+        *PreviousEffectiveOnly = State.EffectiveOnly;
+    return State.Token;
 }
 
 NTSTATUS SeImpersonateClient(ETHREAD *Thread, TOKEN *Token, bool EffectiveOnly, KPROCESSOR_MODE Mode)
@@ -167,8 +212,13 @@ NTSTATUS SepBeginImpersonationOn(SE_IMPERSONATION_SCOPE *Scope, ETHREAD *Thread,
     NTSTATUS Status = PrepareToken(Client, false, Mode, &New);
     if (!NT_SUCCESS(Status))
         return Status;
+    SEP_THREAD_IMPERSONATION State = { New, New ? New->ImpersonationLevel : SecurityAnonymous, false, false };
+    SwapState(Thread, &State);
     Scope->Thread = Thread;
-    Scope->Previous = SwapToken(Thread, New, false, &Scope->PreviousEffectiveOnly);
+    Scope->Previous = State.Token;
+    Scope->PreviousEffectiveOnly = State.EffectiveOnly;
+    Scope->PreviousLevel = State.Level;
+    Scope->PreviousDynamic = State.Dynamic;
     Scope->Active = true;
     return STATUS_SUCCESS;
 }
@@ -184,10 +234,12 @@ void SeEndImpersonation(SE_IMPERSONATION_SCOPE *Scope)
         return;
     Scope->Active = false;
     // Put back exactly what the thread had before the scope began.
-    TOKEN *Client = SwapToken(Scope->Thread, Scope->Previous, Scope->PreviousEffectiveOnly, NULL);
+    SEP_THREAD_IMPERSONATION State = { Scope->Previous, Scope->PreviousLevel, Scope->PreviousEffectiveOnly,
+                                       Scope->PreviousDynamic };
+    SwapState(Scope->Thread, &State);
     Scope->Previous = NULL;
-    if (Client)
-        ObDereferenceObject(Client);
+    if (State.Token)
+        ObDereferenceObject(State.Token);
 }
 
 void SeRevertThreadImpersonation(ETHREAD *Thread)
@@ -203,4 +255,126 @@ void SeReleaseThreadSecurity(ETHREAD *Thread)
     Thread->ImpersonationToken = NULL;
     if (Token)
         ObDereferenceObject(Token);
+}
+
+// --- Client security contexts ---------------------------------------------------------
+
+// The token the client thread acts with now (referenced) and the highest
+// level a server may get from it: the requested one, never above the
+// level the client itself impersonates at.
+static TOKEN *ClientEffectiveToken(ETHREAD *Client, SECURITY_IMPERSONATION_LEVEL *Level)
+{
+    SECURITY_IMPERSONATION_LEVEL ClientLevel;
+    TOKEN *Token = SeReferenceThreadTokenEx(Client, &ClientLevel, NULL);
+    if (Token) {
+        if (ClientLevel < *Level)
+            *Level = ClientLevel;
+        return Token;
+    }
+    Token = Client->Process->Token;     // the thread references its process
+    ObReferenceObject(Token);
+    return Token;
+}
+
+NTSTATUS SeCreateClientSecurity(ETHREAD *ClientThread, const SECURITY_QUALITY_OF_SERVICE *Qos,
+                                SE_CLIENT_CONTEXT *Context)
+{
+    memset(Context, 0, sizeof(*Context));
+    if (Qos->ImpersonationLevel < SecurityAnonymous || Qos->ImpersonationLevel > SecurityDelegation ||
+        Qos->ContextTrackingMode > SECURITY_DYNAMIC_TRACKING)
+        return STATUS_BAD_IMPERSONATION_LEVEL;
+    Context->Level = Qos->ImpersonationLevel;
+    Context->EffectiveOnly = Qos->EffectiveOnly != 0;
+    if (Context->Level == SecurityAnonymous) {
+        // Nothing of the client's identity is passed on at all.
+        Context->Token = SeReferenceAnonymousToken();
+        return STATUS_SUCCESS;
+    }
+    if (Qos->ContextTrackingMode == SECURITY_DYNAMIC_TRACKING && !Context->EffectiveOnly) {
+        ObReferenceObject(ClientThread);
+        Context->ClientThread = ClientThread;
+        Context->Dynamic = true;
+        return STATUS_SUCCESS;
+    }
+    // Static: a copy now.
+    SECURITY_IMPERSONATION_LEVEL Level = Context->Level;
+    TOKEN *Source = ClientEffectiveToken(ClientThread, &Level), *Copy;
+    NTSTATUS Status = SeDuplicateToken(Source, TokenImpersonation, Level, Context->EffectiveOnly, &Copy);
+    if (NT_SUCCESS(Status)) {
+        Status = ObAssignObjectSecurity(Copy, NULL, Source, KernelMode);
+        if (NT_SUCCESS(Status))
+            Context->Token = Copy;
+        else
+            ObDereferenceObject(Copy);
+    }
+    ObDereferenceObject(Source);
+    return Status;
+}
+
+void SeDeleteClientSecurity(SE_CLIENT_CONTEXT *Context)
+{
+    if (Context->Token)
+        ObDereferenceObject(Context->Token);
+    if (Context->ClientThread)
+        ObDereferenceObject(Context->ClientThread);
+    memset(Context, 0, sizeof(*Context));
+}
+
+// The state a server thread takes on to impersonate the client now.
+static NTSTATUS ClientState(SE_CLIENT_CONTEXT *Context, KPROCESSOR_MODE Mode, SEP_THREAD_IMPERSONATION *State)
+{
+    if (!Context->Dynamic) {
+        if (!Context->Token)
+            return STATUS_NO_TOKEN;
+        State->Dynamic = false;
+        State->EffectiveOnly = false;           // already a copy without what was disabled
+        NTSTATUS Status = PrepareToken(Context->Token, false, Mode, &State->Token);
+        if (NT_SUCCESS(Status))
+            State->Level = State->Token->ImpersonationLevel;
+        return Status;
+    }
+    SECURITY_IMPERSONATION_LEVEL Level = Context->Level;
+    TOKEN *Live = ClientEffectiveToken(Context->ClientThread, &Level);
+    State->Token = Live;                        // the client's own object, not a copy
+    State->Level = AllowedLevel(Live, Level, Mode);
+    State->EffectiveOnly = false;
+    State->Dynamic = true;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS SeImpersonateClientEx(SE_CLIENT_CONTEXT *Context, ETHREAD *Server, KPROCESSOR_MODE Mode)
+{
+    SEP_THREAD_IMPERSONATION State;
+    NTSTATUS Status = ClientState(Context, Mode, &State);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    SwapState(Server, &State);
+    if (State.Token)
+        ObDereferenceObject(State.Token);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS SepBeginClientImpersonationOn(SE_IMPERSONATION_SCOPE *Scope, ETHREAD *Thread, SE_CLIENT_CONTEXT *Context,
+                                       KPROCESSOR_MODE Mode)
+{
+    memset(Scope, 0, sizeof(*Scope));
+    if (!Thread)
+        return STATUS_INVALID_PARAMETER;
+    SEP_THREAD_IMPERSONATION State;
+    NTSTATUS Status = ClientState(Context, Mode, &State);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    SwapState(Thread, &State);
+    Scope->Thread = Thread;
+    Scope->Previous = State.Token;
+    Scope->PreviousEffectiveOnly = State.EffectiveOnly;
+    Scope->PreviousLevel = State.Level;
+    Scope->PreviousDynamic = State.Dynamic;
+    Scope->Active = true;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS SeBeginClientImpersonation(SE_IMPERSONATION_SCOPE *Scope, SE_CLIENT_CONTEXT *Context, KPROCESSOR_MODE Mode)
+{
+    return SepBeginClientImpersonationOn(Scope, CurrentEThread(), Context, Mode);
 }

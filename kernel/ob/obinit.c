@@ -7,6 +7,7 @@
 #include <onoos/ob.h>
 #include <onoos/ex.h>
 #include <onoos/se.h>
+#include <onoos/sb.h>
 
 #define OB_TAG      POOL_TAG('O', 'b', 'j', ' ')
 #define OB_NAME_TAG POOL_TAG('O', 'b', 'N', 'm')
@@ -16,6 +17,8 @@ OBJECT_TYPE *ObpTypeObjectType;
 OBJECT_TYPE *ObpDirectoryObjectType;
 OBJECT_TYPE *ObpSymbolicLinkObjectType;
 OBJECT_DIRECTORY *ObpRootDirectoryObject;
+OBJECT_DIRECTORY *ObpBaseNamedObjectsDirectory;   // swapped for an app's own directory (sb/)
+OBJECT_DIRECTORY *ObpRpcControlDirectory;         // sandboxed apps connect there, never create
 OBJECT_TYPE *PsProcessType;
 OBJECT_TYPE *PsThreadType;
 
@@ -37,6 +40,9 @@ NTSTATUS ObpCaptureCreationSecurity(void *Object, void *Explicit);
 void ObpDeleteObjectSecurity(OBJECT_HEADER *H);
 bool ObpNeedsSecurity(void *Object);
 NTSTATUS ObpAssignSecurity(void *Object, void *Parent, void *Explicit, struct TOKEN *Token, KPROCESSOR_MODE Mode);
+void ObpLockSecurityChanges(void);
+void ObpUnlockSecurityChanges(void);
+void ObpInitializeSecurityChanges(void);
 NTSTATUS ObCheckObjectAccess(void *Object, ACCESS_MASK DesiredAccess, KPROCESSOR_MODE Mode, struct TOKEN *Token,
                              ACCESS_MASK *GrantedAccess);
 
@@ -363,9 +369,23 @@ static NTSTATUS PathFrom(OB_PATH *P, const WCHAR *A, size_t ALen, const WCHAR *B
 // an absolute path). StopBeforeLast: resolve only the parent of the last
 // component, returned in *LastComponent (pointing into *Owned).
 // Returns a referenced object.
+// App Sandbox (docs/APP-SANDBOX.md): for a sandboxed app, the directory
+// \BaseNamedObjects is its own private directory, however the walk reaches
+// it (absolute name, RootDirectory handle, symbolic link such as
+// \??\GLOBALROOT). The swap is one pointer compare per directory crossed.
+static void *RedirectDirectory(void *Cur, void *Redirect)
+{
+    if (Redirect && Cur == ObpBaseNamedObjectsDirectory) {
+        ObReferenceObject(Redirect);
+        ObDereferenceObject(Cur);
+        return Redirect;
+    }
+    return Cur;
+}
+
 static NTSTATUS Lookup(void *Start, const UNICODE_STRING *Path, uint32_t Attributes, OBJECT_TYPE *Type,
                        ACCESS_MASK Access, KPROCESSOR_MODE Mode, void *ParseContext, bool StopBeforeLast,
-                       UNICODE_STRING *LastComponent, OB_PATH *Owned, void **Result)
+                       UNICODE_STRING *LastComponent, OB_PATH *Owned, void *Redirect, void **Result)
 {
     bool CaseInsensitive = Attributes & OBJ_CASE_INSENSITIVE;
     NTSTATUS Status = PathFrom(Owned, Path->Buffer, Path->Length / sizeof(WCHAR), NULL, 0);
@@ -386,6 +406,7 @@ static NTSTATUS Lookup(void *Start, const UNICODE_STRING *Path, uint32_t Attribu
             Cur = ObpRootDirectoryObject;
             ObReferenceObject(Cur);
         }
+        Cur = RedirectDirectory(Cur, Redirect);
 
         bool Restart = false;
         for (;;) {
@@ -446,7 +467,7 @@ static NTSTATUS Lookup(void *Start, const UNICODE_STRING *Path, uint32_t Attribu
             ObDereferenceObject(Cur);
             if (!Child)
                 return Last ? STATUS_OBJECT_NAME_NOT_FOUND : STATUS_OBJECT_PATH_NOT_FOUND;
-            Cur = Child;
+            Cur = RedirectDirectory(Child, Redirect);
             Pos = End;
 
             if (ObpHeader(Cur)->Type == ObpSymbolicLinkObjectType && (!Last || !(Attributes & OBJ_OPENLINK))) {
@@ -479,7 +500,8 @@ NTSTATUS ObReferenceObjectByName(const UNICODE_STRING *Name, uint32_t Attributes
         return STATUS_OBJECT_NAME_INVALID;
     OB_PATH Path = { 0 };
     void *Found = NULL;
-    NTSTATUS Status = Lookup(NULL, Name, Attributes, Type, DesiredAccess, Mode, ParseContext, false, NULL, &Path, &Found);
+    NTSTATUS Status = Lookup(NULL, Name, Attributes, Type, DesiredAccess, Mode, ParseContext, false, NULL, &Path,
+                             AccessMode(Mode, Attributes) == UserMode ? SbNamedObjectsRedirect() : NULL, &Found);
     if (Path.Buffer)
         ExFreePoolWithTag(Path.Buffer, OB_NAME_TAG);
     if (!NT_SUCCESS(Status))
@@ -513,7 +535,9 @@ NTSTATUS ObOpenObjectByName(const OBJECT_ATTRIBUTES *Attributes, OBJECT_TYPE *Ty
     OB_PATH Path = { 0 };
     void *Found = NULL;
     NTSTATUS Status = Lookup(Root, Name, Attributes->Attributes, Type, DesiredAccess, Mode, ParseContext, false,
-                             NULL, &Path, &Found);
+                             NULL, &Path,
+                             AccessMode(Mode, Attributes->Attributes) == UserMode ? SbNamedObjectsRedirect() : NULL,
+                             &Found);
     if (Path.Buffer)
         ExFreePoolWithTag(Path.Buffer, OB_NAME_TAG);
     if (!NT_SUCCESS(Status))
@@ -547,7 +571,9 @@ static NTSTATUS InsertName(void *Object, KPROCESSOR_MODE Mode, void **Existing)
     OB_PATH Path = { 0 };
     UNICODE_STRING Leaf;
     void *Parent = NULL;
-    NTSTATUS Status = Lookup(Root, &H->Name, H->Attributes, NULL, 0, KernelMode, NULL, true, &Leaf, &Path, &Parent);
+    bool Locked = false;
+    NTSTATUS Status = Lookup(Root, &H->Name, H->Attributes, NULL, 0, KernelMode, NULL, true, &Leaf, &Path,
+                             Mode == UserMode ? SbNamedObjectsRedirect() : NULL, &Parent);
     if (!NT_SUCCESS(Status))
         goto Out;
     if (!IsDirectory(Parent)) {
@@ -563,11 +589,20 @@ static NTSTATUS InsertName(void *Object, KPROCESSOR_MODE Mode, void **Existing)
         Status = ObCheckObjectAccess(Parent, IsDirectory(Object) ? DIRECTORY_CREATE_SUBDIRECTORY
                                                                  : DIRECTORY_CREATE_OBJECT,
                                      UserMode, NULL, &Granted);
+        // App Sandbox: \RPC Control holds the brokers' and services' ports.
+        // A sandboxed app may connect to them (their DACLs decide) but never
+        // put a name there, so it cannot squat a service's port name.
+        if (NT_SUCCESS(Status) && Parent == ObpRpcControlDirectory && SbCurrentSandbox())
+            Status = STATUS_ACCESS_DENIED;
         if (!NT_SUCCESS(Status)) {
             ObDereferenceObject(Parent);
             goto Out;
         }
     }
+    // Held until the object is in the directory, so a change of the
+    // directory's security that propagates meanwhile cannot miss it.
+    ObpLockSecurityChanges();
+    Locked = true;
     Status = ObpAssignSecurity(Object, Parent, NULL, NULL, Mode);
     if (!NT_SUCCESS(Status)) {
         ObDereferenceObject(Parent);
@@ -613,6 +648,8 @@ static NTSTATUS InsertName(void *Object, KPROCESSOR_MODE Mode, void **Existing)
     KeReleaseSpinLock(&ObpNamespaceLock, Old);
     Status = STATUS_SUCCESS;
 Out:
+    if (Locked)
+        ObpUnlockSecurityChanges();
     if (Path.Buffer)
         ExFreePoolWithTag(Path.Buffer, OB_NAME_TAG);
     return Status;
@@ -737,6 +774,7 @@ NTSTATUS ObCreateSymbolicLink(const WCHAR *Path, const WCHAR *Target)
 void ObInitSystem(void)
 {
     ExInitializeWorkItem(&ObpDeferredItem, DeferredDeleteWorker, NULL);
+    ObpInitializeSecurityChanges();
 
     OBJECT_TYPE_INITIALIZER Init = { 0 };
     Init.WaitObjectOffset = -1;
@@ -798,10 +836,12 @@ void ObInitSystem(void)
 
     static const WCHAR *const Dirs[] = {
         u"\\BaseNamedObjects", u"\\Device", u"\\Driver", u"\\FileSystem", u"\\KernelObjects",
-        u"\\GLOBAL??", u"\\Sessions", u"\\Callback",
+        u"\\GLOBAL??", u"\\Sessions", u"\\Callback", u"\\RPC Control",
     };
     for (unsigned i = 0; i < ARRAY_SIZE(Dirs); i++)
-        if (!NT_SUCCESS(ObCreateDirectory(Dirs[i], NULL)))
+        if (!NT_SUCCESS(ObCreateDirectory(Dirs[i], i == 0   ? &ObpBaseNamedObjectsDirectory
+                                                   : i == 8 ? &ObpRpcControlDirectory
+                                                            : NULL)))
             KeBugCheck(KE_STOP_OBJECT_MANAGER, 0, 12, i, 0);
     // \?? is the DOS device directory; \DosDevices is the classic alias.
     ObCreateSymbolicLink(u"\\??", u"\\GLOBAL??");

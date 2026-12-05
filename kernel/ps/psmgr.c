@@ -7,6 +7,8 @@
 #include <onoos/ps.h>
 #include <onoos/mm.h>
 #include <onoos/se.h>
+#include <onoos/sb.h>
+#include <onoos/alpc.h>
 
 #define PS_INITIAL_PROCESS "ONOINIT.EXE"
 
@@ -43,6 +45,7 @@ static void PspDeleteProcess(void *Object)
         MmDeleteProcessAddressSpace(&Process->Pcb);
     if (Process->Token)
         ObDereferenceObject(Process->Token);
+    SbDereferenceSandbox(Process->Sandbox);
 }
 
 static void PspDeleteThread(void *Object)
@@ -100,6 +103,8 @@ NORETURN void PspExitThread(NTSTATUS ExitStatus)
     }
     // A dead thread keeps no client identity (handles to it may outlive it).
     SeRevertThreadImpersonation(PsGetCurrentThread());
+    // Nor a request it was waiting on (lpc/alpc.c).
+    AlpcRundownThread(PsGetCurrentThread());
     // The last thread closes the process's handles, in the process's context.
     if (Process->Pcb.ThreadCount <= 1)
         ObKillProcess(&Process->Pcb);
@@ -115,9 +120,15 @@ NTSTATUS PsRunInitialProcess(void)
 // returns its exit status, or the reason it could not start.
 NTSTATUS PsRunSystemProgram(const char *ImageName)
 {
+    return PsRunSandboxedProgram(ImageName, NULL);
+}
+
+// The same in an app sandbox (NULL: none).
+NTSTATUS PsRunSandboxedProgram(const char *ImageName, struct SB_SANDBOX *Sandbox)
+{
     EPROCESS *Process;
     ETHREAD *Thread;
-    NTSTATUS Status = PsCreateUserProcess(ImageName, &Process, &Thread);
+    NTSTATUS Status = PsCreateSandboxedProcess(ImageName, Sandbox, &Process, &Thread);
     if (!NT_SUCCESS(Status))
         return Status;
 
@@ -158,6 +169,28 @@ NTSTATUS PsRunSystemPrograms(const char *ImageName, uint32_t Count, NTSTATUS *St
         PsDeleteProcess(Processes[i], Threads[i]);
     }
     return First;
+}
+
+NTSTATUS PsStartSystemProgram(const char *ImageName, EPROCESS **Process, ETHREAD **Thread)
+{
+    return PsCreateUserProcess(ImageName, Process, Thread);
+}
+
+NTSTATUS PsStopSystemProgram(EPROCESS *Process, ETHREAD *Thread)
+{
+    if (Thread->Tcb.State != Terminated) {
+        if (!Process->Exiting) {
+            Process->ExitStatus = STATUS_SUCCESS;
+            Process->Exiting = true;
+        }
+        PspTerminateThreadByApc(Thread, STATUS_SUCCESS);
+    }
+    KeWaitForSingleObject(&Thread->Tcb, Executive, KernelMode, false, NULL);
+    NTSTATUS Status = Process->ExitStatus;
+    KdPrint("ps: process %s (pid %llu) stopped with status 0x%08x\n", Process->ImageFileName,
+            Process->UniqueProcessId, (unsigned)Status);
+    PsDeleteProcess(Process, Thread);
+    return Status;
 }
 
 // --- System services ----------------------------------------------------------

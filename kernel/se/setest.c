@@ -11,6 +11,7 @@
 #include <onoos/se.h>
 #include <onoos/ex.h>
 #include <onoos/ps.h>
+#include "sep.h"
 
 void KiSelfTestCheck(bool Ok, const char *What);
 #define Check KiSelfTestCheck
@@ -639,6 +640,95 @@ static void TestImpersonationScope(TOKEN *User)
     ObDereferenceObject(Client);
 }
 
+// --- Client security contexts (static and dynamic tracking) ---------------------------
+
+NTSTATUS SepBeginClientImpersonationOn(SE_IMPERSONATION_SCOPE *Scope, ETHREAD *Thread, SE_CLIENT_CONTEXT *Context,
+                                       KPROCESSOR_MODE Mode);
+static ETHREAD TestClient;                      // security fields and Process only
+static EPROCESS TestClientProcess;              // Token only
+
+static void TestClientContexts(TOKEN *User)
+{
+    TOKEN *Primary = NULL, *Ident = NULL;
+    if (!NT_SUCCESS(SeDuplicateToken(User, TokenPrimary, SecurityAnonymous, false, &Primary)) ||
+        !NT_SUCCESS(SeDuplicateToken(SeSystemToken, TokenImpersonation, SecurityIdentification, false, &Ident))) {
+        Check(false, "se: tokens for the client context tests");
+        return;
+    }
+    KeInitializeSpinLock(&TestClient.SecurityLock);
+    KeInitializeSpinLock(&TestThread.SecurityLock);
+    TestClientProcess.Token = Primary;
+    TestClient.Process = &TestClientProcess;
+
+    SECURITY_QUALITY_OF_SERVICE Qos = { .Length = sizeof(Qos), .ImpersonationLevel = SecurityImpersonation };
+    SE_CLIENT_CONTEXT Static;
+    NTSTATUS S = SeCreateClientSecurity(&TestClient, &Qos, &Static);
+    Check(NT_SUCCESS(S) && !Static.Dynamic && Static.Token && Static.Token != Primary &&
+              Static.Token->TokenType == TokenImpersonation && Static.Token->ImpersonationLevel == SecurityImpersonation,
+          "se: static tracking captures a copy of the client's token");
+    if (!NT_SUCCESS(S))
+        goto Out;
+
+    // Dynamic tracking (filled in by hand: the fake client thread is not an
+    // object SeCreateClientSecurity could reference).
+    SE_CLIENT_CONTEXT Dynamic = { SecurityImpersonation, true, false, &TestClient, NULL };
+    {
+        SE_SCOPED_IMPERSONATION(Scope);
+        S = SepBeginClientImpersonationOn(&Scope, &TestThread, &Dynamic, KernelMode);
+        Check(NT_SUCCESS(S) && TestThread.ImpersonationToken == Primary && TestThread.ImpersonationDynamic &&
+                  TestThread.ImpersonationLevel == SecurityImpersonation,
+              "se: dynamic tracking acts with the client's live token");
+    }
+    Check(!TestThread.ImpersonationToken && !TestThread.ImpersonationDynamic,
+          "se: the end of a client scope reverts the server thread");
+
+    // The client now impersonates someone else, at identification level.
+    SeImpersonateClient(&TestClient, Ident, false, KernelMode);
+    {
+        SE_SCOPED_IMPERSONATION(Scope);
+        S = SepBeginClientImpersonationOn(&Scope, &TestThread, &Dynamic, KernelMode);
+        Check(NT_SUCCESS(S) && TestThread.ImpersonationToken == Ident &&
+                  TestThread.ImpersonationLevel == SecurityIdentification,
+              "se: dynamic tracking follows the client, never above the client's own level");
+    }
+    {
+        SE_SCOPED_IMPERSONATION(Scope);
+        S = SepBeginClientImpersonationOn(&Scope, &TestThread, &Static, KernelMode);
+        Check(NT_SUCCESS(S) && TestThread.ImpersonationToken == Static.Token && !TestThread.ImpersonationDynamic,
+              "se: static tracking does not see the client's later changes");
+    }
+    SE_CLIENT_CONTEXT Later;
+    S = SeCreateClientSecurity(&TestClient, &Qos, &Later);
+    Check(NT_SUCCESS(S) && Later.Token && Later.Token->ImpersonationLevel == SecurityIdentification,
+          "se: a static capture is never above the client's own level");
+    if (NT_SUCCESS(S))
+        SeDeleteClientSecurity(&Later);
+    SeRevertThreadImpersonation(&TestClient);
+
+    // EffectiveOnly needs a copy; anonymous passes on no identity.
+    Qos.ContextTrackingMode = SECURITY_DYNAMIC_TRACKING;
+    Qos.EffectiveOnly = true;
+    S = SeCreateClientSecurity(&TestClient, &Qos, &Later);
+    Check(NT_SUCCESS(S) && !Later.Dynamic && Later.Token, "se: EffectiveOnly always tracks statically");
+    if (NT_SUCCESS(S))
+        SeDeleteClientSecurity(&Later);
+    Qos.ImpersonationLevel = SecurityAnonymous;
+    S = SeCreateClientSecurity(&TestClient, &Qos, &Later);
+    TOKEN *Anonymous = SeReferenceAnonymousToken();
+    Check(NT_SUCCESS(S) && Later.Token == Anonymous, "se: an anonymous client context holds the anonymous token");
+    ObDereferenceObject(Anonymous);
+    if (NT_SUCCESS(S))
+        SeDeleteClientSecurity(&Later);
+    Qos.ContextTrackingMode = 7;
+    Check(SeCreateClientSecurity(&TestClient, &Qos, &Later) == STATUS_BAD_IMPERSONATION_LEVEL,
+          "se: an unknown tracking mode is refused");
+    SeDeleteClientSecurity(&Static);
+Out:
+    TestClientProcess.Token = NULL;
+    ObDereferenceObject(Ident);
+    ObDereferenceObject(Primary);
+}
+
 // --- Restricted tokens never climb ----------------------------------------------------
 
 static void TestNoClimb(TOKEN *User)
@@ -664,6 +754,533 @@ static void TestNoClimb(TOKEN *User)
     ObDereferenceObject(R);
 }
 
+// --- AppContainers -------------------------------------------------------------------
+
+static struct { uint8_t R, C; SID_IDENTIFIER_AUTHORITY A; uint32_t S[8]; } TestPackage = {
+    SID_REVISION, 8, SECURITY_APP_PACKAGE_AUTHORITY, { 2, 11, 22, 33, 44, 55, 66, 77 }
+}, OtherPackage = {
+    SID_REVISION, 8, SECURITY_APP_PACKAGE_AUTHORITY, { 2, 99, 22, 33, 44, 55, 66, 77 }
+};
+static struct { uint8_t R, C; SID_IDENTIFIER_AUTHORITY A; uint32_t S[2]; } TestCapability = {
+    SID_REVISION, 2, SECURITY_APP_PACKAGE_AUTHORITY, { 3, SECURITY_CAPABILITY_INTERNET_CLIENT }
+}, OtherCapability = {
+    SID_REVISION, 2, SECURITY_APP_PACKAGE_AUTHORITY, { 3, SECURITY_CAPABILITY_DOCUMENTS_LIBRARY }
+};
+
+static void TestAppContainer(TOKEN *User)
+{
+    SID_AND_ATTRIBUTES Cap = { &TestCapability, SE_GROUP_ENABLED };
+    SID_AND_ATTRIBUTES Other = { &OtherCapability, SE_GROUP_ENABLED };
+    TOKEN *Box = NULL, *Box2 = NULL, *Wider = NULL, *Copy = NULL;
+    Check(!SeIsAppContainerSid(SeAllAppPackagesSid) && SeIsAppContainerSid(&TestPackage) &&
+              SeIsCapabilitySid(&TestCapability) && !SeIsCapabilitySid(&TestPackage),
+          "se: package and capability SIDs are recognised");
+    Check(SeCreateLowBoxToken(User, SeAllAppPackagesSid, 0, NULL, &Box) == STATUS_INVALID_PARAMETER,
+          "se: ALL APPLICATION PACKAGES is not a package");
+    if (!NT_SUCCESS(SeCreateLowBoxToken(User, &TestPackage, 1, &Cap, &Box)))
+        return Check(false, "se: create an AppContainer token");
+    uint8_t Sid[SECURITY_MAX_SID_SIZE];
+    Check(SeTokenIsAppContainer(Box) && SeQueryAppContainerSid(Box, Sid) && RtlEqualSid(Sid, &TestPackage) &&
+              SeQueryAppContainerNumber(Box) != 0 && !SeTokenIsAppContainer(User),
+          "se: AppContainer token carries its package");
+    Check(SeTokenIntegrityLevel(Box) == SECURITY_MANDATORY_LOW_RID &&
+              !SePrivilegeEnabled(Box, SeLuid(SE_SHUTDOWN_PRIVILEGE), UserMode) && Box->PrivilegeCount <= 2,
+          "se: AppContainer token: low integrity, sandbox privileges only");
+    Check(NT_SUCCESS(SeCreateLowBoxToken(User, &TestPackage, 0, NULL, &Box2)) &&
+              SeQueryAppContainerNumber(Box2) == SeQueryAppContainerNumber(Box),
+          "se: one number per package");
+    Check(SeCreateLowBoxToken(Box, &OtherPackage, 0, NULL, &Wider) == STATUS_ACCESS_DENIED &&
+              SeCreateLowBoxToken(Box, &TestPackage, 1, &Other, &Wider) == STATUS_ACCESS_DENIED,
+          "se: an AppContainer cannot widen its container");
+    Check(NT_SUCCESS(SeDuplicateToken(Box, TokenImpersonation, SecurityImpersonation, false, &Copy)) &&
+              SeTokenIsAppContainer(Copy) && Copy->CapabilityCount == 1 && SeTokenIsSubset(Copy, Box) &&
+              !SeTokenIsSubset(User, Box) && SeTokenIsSubset(Box2, Box) && !SeTokenIsSubset(Box, Box2),
+          "se: copies stay in the container; subset rule covers capabilities");
+
+    // Low-labelled objects (a container cannot write above low).
+    uint8_t SaclBuffer[64];
+    ACL *Sacl = NewAcl(SaclBuffer, sizeof(SaclBuffer));
+    RtlAddMandatoryAce(Sacl, ACL_REVISION, 0, SeLowMandatorySid, SYSTEM_MANDATORY_LABEL_ACE_TYPE,
+                       SYSTEM_MANDATORY_LABEL_NO_WRITE_UP);
+    uint8_t B[256];
+    // The user only: the container gets nothing.
+    ACL *Dacl = NewAcl(B, sizeof(B));
+    RtlAddAccessAllowedAce(Dacl, ACL_REVISION, EVENT_ALL_ACCESS, &TestUser);
+    PSECURITY_DESCRIPTOR Sd = MakeSd(SeAliasAdminsSid, Dacl, Sacl);
+    Check(Allowed(Sd, User, EVENT_MODIFY_STATE) && !Allowed(Sd, Box, EVENT_QUERY_STATE),
+          "se: a user ACE alone does not open an object to an AppContainer");
+    SeReleaseSecurityDescriptor(Sd);
+    // User + package: allowed; user + ALL APPLICATION PACKAGES: allowed.
+    Dacl = NewAcl(B, sizeof(B));
+    RtlAddAccessAllowedAce(Dacl, ACL_REVISION, EVENT_ALL_ACCESS, &TestUser);
+    RtlAddAccessAllowedAce(Dacl, ACL_REVISION, EVENT_QUERY_STATE, &TestPackage);
+    RtlAddAccessAllowedAce(Dacl, ACL_REVISION, SYNCHRONIZE, SeAllAppPackagesSid);
+    RtlAddAccessAllowedAce(Dacl, ACL_REVISION, EVENT_MODIFY_STATE, &OtherCapability);
+    Sd = MakeSd(SeAliasAdminsSid, Dacl, Sacl);
+    Check(Allowed(Sd, Box, EVENT_QUERY_STATE | SYNCHRONIZE) && !Allowed(Sd, Box, EVENT_MODIFY_STATE),
+          "se: the AppContainer pass needs the package, all packages or a held capability");
+    Check(Allowed(Sd, Box, MAXIMUM_ALLOWED) && Granted == (EVENT_QUERY_STATE | SYNCHRONIZE),
+          "se: MAXIMUM_ALLOWED for an AppContainer is the intersection of both passes");
+    SeReleaseSecurityDescriptor(Sd);
+    // A capability ACE, but not the user: still denied (both passes needed).
+    Dacl = NewAcl(B, sizeof(B));
+    RtlAddAccessAllowedAce(Dacl, ACL_REVISION, EVENT_ALL_ACCESS, &TestCapability);
+    Sd = MakeSd(SeAliasAdminsSid, Dacl, Sacl);
+    Check(!Allowed(Sd, Box, EVENT_QUERY_STATE), "se: a capability alone does not stand for the user");
+    SeReleaseSecurityDescriptor(Sd);
+    // A deny ACE on the package wins over the user's allow.
+    Dacl = NewAcl(B, sizeof(B));
+    RtlAddAccessDeniedAce(Dacl, ACL_REVISION, EVENT_QUERY_STATE, &TestPackage);
+    RtlAddAccessAllowedAce(Dacl, ACL_REVISION, EVENT_ALL_ACCESS, SeWorldSid);
+    RtlAddAccessAllowedAce(Dacl, ACL_REVISION, EVENT_ALL_ACCESS, SeAllAppPackagesSid);
+    Sd = MakeSd(SeAliasAdminsSid, Dacl, Sacl);
+    Check(!Allowed(Sd, Box, EVENT_QUERY_STATE) && Allowed(Sd, Box2, SYNCHRONIZE),
+          "se: a deny ACE for the package applies");
+    SeReleaseSecurityDescriptor(Sd);
+    // NULL DACL: open to the user, closed to the container.
+    Sd = MakeSd(SeAliasAdminsSid, NULL, Sacl);
+    Check(Allowed(Sd, User, EVENT_QUERY_STATE) && !Allowed(Sd, Box, EVENT_QUERY_STATE),
+          "se: a NULL DACL grants nothing to an AppContainer");
+    SeReleaseSecurityDescriptor(Sd);
+    // The default DACL lets the container reach what it creates.
+    PSECURITY_DESCRIPTOR Mine = NULL;
+    Check(NT_SUCCESS(SeAssignSecurity(NULL, NULL, &Mine, false, Box, &EventMapping, UserMode)) &&
+              Allowed(Mine, Box, EVENT_ALL_ACCESS),
+          "se: an AppContainer reaches the objects it creates");
+    SeReleaseSecurityDescriptor(Mine);
+
+    ObDereferenceObject(Copy);
+    ObDereferenceObject(Box2);
+    ObDereferenceObject(Box);
+}
+
+// --- Conditional ACEs ------------------------------------------------------------------
+
+typedef struct {
+    uint8_t Data[256];
+    uint32_t Length;
+} EXPR;
+
+static void Put(EXPR *E, const void *P, uint32_t N)
+{
+    if (E->Length + N <= sizeof(E->Data)) {
+        memcpy(E->Data + E->Length, P, N);
+        E->Length += N;
+    }
+}
+
+static void PutU32(EXPR *E, uint32_t V)
+{
+    Put(E, &V, 4);
+}
+
+static void Begin(EXPR *E)
+{
+    E->Length = 0;
+    PutU32(E, CONDITIONAL_ACE_SIGNATURE);
+}
+
+static void Op(EXPR *E, uint8_t T)
+{
+    Put(E, &T, 1);
+}
+
+static void Text(EXPR *E, uint8_t Token, const char *S)
+{
+    uint32_t N = (uint32_t)strlen(S);
+    Op(E, Token);
+    PutU32(E, 2 * N);
+    for (uint32_t i = 0; i < N; i++) {
+        uint8_t W[2] = { (uint8_t)S[i], 0 };
+        Put(E, W, 2);
+    }
+}
+
+static void Int(EXPR *E, int64_t V)
+{
+    Op(E, CONDITIONAL_TOKEN_INT64);
+    Put(E, &V, 8);
+    uint8_t SignBase[2] = { V < 0 ? 2 : 3, 2 };
+    if (V < 0) {
+        int64_t M = -V;
+        E->Length -= 8;
+        Put(E, &M, 8);
+    }
+    Put(E, SignBase, 2);
+}
+
+static void SidLiteral(EXPR *E, PSID Sid)
+{
+    Op(E, CONDITIONAL_TOKEN_SID);
+    PutU32(E, RtlLengthSid(Sid));
+    Put(E, Sid, RtlLengthSid(Sid));
+}
+
+// Appends a callback ACE (Type) with Data after the SID.
+static void AddCallbackAce(ACL *Acl, uint8_t Type, uint8_t Flags, ACCESS_MASK Mask, PSID Sid, const void *Data,
+                           uint32_t Length)
+{
+    uint32_t End = sizeof(ACL);
+    for (uint16_t i = 0; i < Acl->AceCount; i++)
+        End += ((ACE_HEADER *)((uint8_t *)Acl + End))->AceSize;
+    uint32_t Size = (8 + RtlLengthSid(Sid) + Length + 3) & ~3u;
+    if (End + Size > Acl->AclSize)
+        return Check(false, "se: test ACL too small");
+    ACCESS_ALLOWED_ACE *Ace = (ACCESS_ALLOWED_ACE *)((uint8_t *)Acl + End);
+    memset(Ace, 0, Size);
+    Ace->Header.AceType = Type;
+    Ace->Header.AceFlags = Flags;
+    Ace->Header.AceSize = (uint16_t)Size;
+    Ace->Mask = Mask;
+    memcpy(&Ace->SidStart, Sid, RtlLengthSid(Sid));
+    memcpy((uint8_t *)&Ace->SidStart + RtlLengthSid(Sid), Data, Length);
+    Acl->AceCount++;
+}
+
+static bool CondAllowed(const EXPR *E, bool Deny, TOKEN *Token, ACL *Sacl)
+{
+    uint8_t B[512];
+    ACL *Dacl = NewAcl(B, sizeof(B));
+    if (Deny) {
+        AddCallbackAce(Dacl, ACCESS_DENIED_CALLBACK_ACE_TYPE, 0, EVENT_QUERY_STATE, SeWorldSid, E->Data, E->Length);
+        RtlAddAccessAllowedAce(Dacl, ACL_REVISION, EVENT_ALL_ACCESS, SeWorldSid);
+    } else {
+        AddCallbackAce(Dacl, ACCESS_ALLOWED_CALLBACK_ACE_TYPE, 0, EVENT_QUERY_STATE, SeWorldSid, E->Data, E->Length);
+    }
+    PSECURITY_DESCRIPTOR Sd = MakeSd(SeAliasAdminsSid, Dacl, Sacl);
+    bool Ok = Allowed(Sd, Token, EVENT_QUERY_STATE);
+    SeReleaseSecurityDescriptor(Sd);
+    return Ok;
+}
+
+static const WCHAR NameProject[] = u"Project", NameClearance[] = u"Clearance", NameHidden[] = u"Hidden",
+                   NameDenyFlag[] = u"DenyFlag", ValueAlpha[] = u"Alpha", ValueBeta[] = u"Beta";
+
+static void TestConditionalAces(TOKEN *User)
+{
+    // Claims: Project = {Alpha, Beta}, Clearance = 3, Hidden (disabled),
+    // DenyFlag (deny only).
+    WCHAR *Strings[2] = { (WCHAR *)ValueAlpha, (WCHAR *)ValueBeta };
+    int64_t Three = 3, One = 1;
+    CLAIM_SECURITY_ATTRIBUTE_V1 A[4] = { 0 };
+    A[0].Name = (WCHAR *)NameProject;
+    A[0].ValueType = CLAIM_SECURITY_ATTRIBUTE_TYPE_STRING;
+    A[0].ValueCount = 2;
+    A[0].Values.ppString = Strings;
+    A[1].Name = (WCHAR *)NameClearance;
+    A[1].ValueType = CLAIM_SECURITY_ATTRIBUTE_TYPE_INT64;
+    A[1].ValueCount = 1;
+    A[1].Values.pInt64 = &Three;
+    A[2] = A[1];
+    A[2].Name = (WCHAR *)NameHidden;
+    A[2].Flags = CLAIM_SECURITY_ATTRIBUTE_DISABLED;
+    A[2].Values.pInt64 = &One;
+    A[3] = A[2];
+    A[3].Name = (WCHAR *)NameDenyFlag;
+    A[3].Flags = CLAIM_SECURITY_ATTRIBUTE_USE_FOR_DENY_ONLY;
+    CLAIM_SECURITY_ATTRIBUTES_INFORMATION Info = { CLAIM_SECURITY_ATTRIBUTES_INFORMATION_VERSION_V1, 0, 4, A };
+    TOKEN *Claimed = NULL;
+    SEP_CLAIMS *Claims = NULL;
+    if (!NT_SUCCESS(SeDuplicateToken(User, TokenPrimary, SecurityAnonymous, false, &Claimed)) ||
+        !NT_SUCCESS(SepCaptureClaims(&Info, KernelMode, &Claims)) || !Claims)
+        return Check(false, "se: token with security attributes");
+    SepSetTokenClaims(Claimed, Claims);
+    CLAIM_SECURITY_ATTRIBUTE_V1 Dup[2] = { A[1], A[1] };
+    CLAIM_SECURITY_ATTRIBUTES_INFORMATION Bad = { CLAIM_SECURITY_ATTRIBUTES_INFORMATION_VERSION_V1, 0, 2, Dup };
+    SEP_CLAIMS *Refused = NULL;
+    Check(SepCaptureClaims(&Bad, KernelMode, &Refused) == STATUS_INVALID_PARAMETER && !Refused,
+          "se: security attribute names are unique");
+
+    EXPR E;
+    // @User.Clearance >= 2
+    Begin(&E);
+    Text(&E, CONDITIONAL_TOKEN_USER_ATTRIBUTE, "clearance");
+    Int(&E, 2);
+    Op(&E, CONDITIONAL_TOKEN_GREATER_EQUAL);
+    Check(CondAllowed(&E, false, Claimed, NULL) && !CondAllowed(&E, false, User, NULL),
+          "se: conditional allow ACE: TRUE applies, a missing attribute (UNKNOWN) does not");
+    // @User.Project Contains "alpha"; Any_of {"Gamma", "Beta"}; == {"Alpha"}
+    Begin(&E);
+    Text(&E, CONDITIONAL_TOKEN_USER_ATTRIBUTE, "Project");
+    Text(&E, CONDITIONAL_TOKEN_UNICODE_STRING, "alpha");
+    Op(&E, CONDITIONAL_TOKEN_CONTAINS);
+    Check(CondAllowed(&E, false, Claimed, NULL), "se: Contains, strings compared without case");
+    EXPR Set;
+    Set.Length = 0;
+    Text(&Set, CONDITIONAL_TOKEN_UNICODE_STRING, "Gamma");
+    Text(&Set, CONDITIONAL_TOKEN_UNICODE_STRING, "Beta");
+    Begin(&E);
+    Text(&E, CONDITIONAL_TOKEN_USER_ATTRIBUTE, "Project");
+    Op(&E, CONDITIONAL_TOKEN_COMPOSITE);
+    PutU32(&E, Set.Length);
+    Put(&E, Set.Data, Set.Length);
+    Op(&E, CONDITIONAL_TOKEN_ANY_OF);
+    Check(CondAllowed(&E, false, Claimed, NULL), "se: Any_of a composite");
+    Begin(&E);
+    Text(&E, CONDITIONAL_TOKEN_USER_ATTRIBUTE, "Project");
+    Text(&E, CONDITIONAL_TOKEN_UNICODE_STRING, "Alpha");
+    Op(&E, CONDITIONAL_TOKEN_EQUALS);
+    Check(!CondAllowed(&E, false, Claimed, NULL), "se: a two-value set is not equal to one value");
+    // Deny if (@User.Missing == 1): UNKNOWN, so the deny applies.
+    Begin(&E);
+    Text(&E, CONDITIONAL_TOKEN_USER_ATTRIBUTE, "Missing");
+    Int(&E, 1);
+    Op(&E, CONDITIONAL_TOKEN_EQUALS);
+    Check(!CondAllowed(&E, true, Claimed, NULL), "se: conditional deny ACE: UNKNOWN denies");
+    // Deny if Not_Exists @User.Clearance: FALSE, the deny does not apply.
+    Begin(&E);
+    Text(&E, CONDITIONAL_TOKEN_USER_ATTRIBUTE, "Clearance");
+    Op(&E, CONDITIONAL_TOKEN_NOT_EXISTS);
+    Check(CondAllowed(&E, true, Claimed, NULL) && !CondAllowed(&E, true, User, NULL),
+          "se: conditional deny ACE: FALSE does not deny");
+    // Member_of {Users} && !(Member_of_Any {Guests}) (Guests is deny-only).
+    Begin(&E);
+    SidLiteral(&E, SeAliasUsersSid);
+    Op(&E, CONDITIONAL_TOKEN_MEMBER_OF);
+    SidLiteral(&E, SeAliasGuestsSid);
+    Op(&E, CONDITIONAL_TOKEN_MEMBER_OF_ANY);
+    Op(&E, CONDITIONAL_TOKEN_NOT);
+    Op(&E, CONDITIONAL_TOKEN_AND);
+    Check(CondAllowed(&E, false, User, NULL), "se: Member_of and logical operators");
+    // Disabled and deny-only attributes.
+    Begin(&E);
+    Text(&E, CONDITIONAL_TOKEN_LOCAL_ATTRIBUTE, "Hidden");
+    Op(&E, CONDITIONAL_TOKEN_EXISTS);
+    Check(!CondAllowed(&E, false, Claimed, NULL), "se: a disabled attribute does not exist");
+    Begin(&E);
+    Text(&E, CONDITIONAL_TOKEN_LOCAL_ATTRIBUTE, "DenyFlag");
+    Op(&E, CONDITIONAL_TOKEN_EXISTS);
+    Check(!CondAllowed(&E, false, Claimed, NULL) && !CondAllowed(&E, true, Claimed, NULL),
+          "se: a deny-only attribute is seen by deny ACEs only");
+    // Device attributes do not exist: never TRUE.
+    Begin(&E);
+    Text(&E, CONDITIONAL_TOKEN_DEVICE_ATTRIBUTE, "Managed");
+    Op(&E, CONDITIONAL_TOKEN_EXISTS);
+    Check(!CondAllowed(&E, false, Claimed, NULL), "se: no device attributes");
+
+    // Resource attributes: SACL "Secrecy" = 5 (relative form).
+    uint8_t Rel[64] = { 0 };
+    // Name at 24, value at 48: Name, Type, Reserved, Flags, Count, Values[1].
+    uint32_t Header[5] = { 24, CLAIM_SECURITY_ATTRIBUTE_TYPE_INT64, 0, 1, 48 };
+    memcpy(Rel, &Header[0], 4);
+    uint16_t Type = CLAIM_SECURITY_ATTRIBUTE_TYPE_INT64;
+    memcpy(Rel + 4, &Type, 2);
+    memcpy(Rel + 12, &Header[3], 4);
+    memcpy(Rel + 16, &Header[4], 4);
+    const char *Secrecy = "Secrecy";
+    for (int i = 0; Secrecy[i]; i++)
+        Rel[24 + 2 * i] = (uint8_t)Secrecy[i];
+    int64_t Five = 5;
+    memcpy(Rel + 48, &Five, 8);
+    uint8_t SaclBuffer[160];
+    ACL *Sacl = NewAcl(SaclBuffer, sizeof(SaclBuffer));
+    AddCallbackAce(Sacl, SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE, 0, 0, SeWorldSid, Rel, 56);
+    Check(RtlValidAcl(Sacl), "se: resource attribute ACE is valid");
+    Begin(&E);
+    Text(&E, CONDITIONAL_TOKEN_RESOURCE_ATTRIBUTE, "Secrecy");
+    Text(&E, CONDITIONAL_TOKEN_USER_ATTRIBUTE, "Clearance");
+    Op(&E, CONDITIONAL_TOKEN_LESS_EQUAL);
+    Check(!CondAllowed(&E, false, Claimed, Sacl), "se: resource attribute above the user's clearance");
+    Begin(&E);
+    Text(&E, CONDITIONAL_TOKEN_RESOURCE_ATTRIBUTE, "Secrecy");
+    Int(&E, 5);
+    Op(&E, CONDITIONAL_TOKEN_EQUALS);
+    Check(CondAllowed(&E, false, Claimed, Sacl), "se: resource attribute compared to a literal");
+
+    // Opaque callback data and malformed expressions fail closed.
+    static const uint8_t Opaque[4] = { 'o', 'n', 'o', '!' };
+    EXPR O;
+    O.Length = 4;
+    memcpy(O.Data, Opaque, 4);
+    Check(!CondAllowed(&O, false, Claimed, NULL) && !CondAllowed(&O, true, Claimed, NULL),
+          "se: opaque callback ACEs: allow never applies, deny always does");
+    Begin(&E);
+    Int(&E, 1);
+    Int(&E, 2);
+    Check(!CondAllowed(&E, false, Claimed, NULL) && !CondAllowed(&E, true, Claimed, NULL),
+          "se: a malformed expression is UNKNOWN");
+
+    // Copies keep the attributes; inheritance keeps the expression.
+    TOKEN *Copy = NULL;
+    Begin(&E);
+    Text(&E, CONDITIONAL_TOKEN_USER_ATTRIBUTE, "Clearance");
+    Int(&E, 3);
+    Op(&E, CONDITIONAL_TOKEN_EQUALS);
+    Check(NT_SUCCESS(SeDuplicateToken(Claimed, TokenImpersonation, SecurityImpersonation, false, &Copy)) &&
+              Copy->Claims == Claimed->Claims && CondAllowed(&E, false, Copy, NULL),
+          "se: duplicated tokens share their security attributes");
+    uint8_t B[512];
+    ACL *Parent = NewAcl(B, sizeof(B));
+    AddCallbackAce(Parent, ACCESS_ALLOWED_CALLBACK_ACE_TYPE, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                   GENERIC_READ, SeWorldSid, E.Data, E.Length);
+    PSECURITY_DESCRIPTOR ParentSd = MakeSd(SeAliasAdminsSid, Parent, NULL), Child = NULL;
+    Check(NT_SUCCESS(SeAssignSecurity(ParentSd, NULL, &Child, false, Claimed, &EventMapping, UserMode)) &&
+              Allowed(Child, Claimed, EVENT_QUERY_STATE) && !Allowed(Child, User, EVENT_QUERY_STATE),
+          "se: an inherited conditional ACE keeps its expression");
+    SeReleaseSecurityDescriptor(Child);
+    SeReleaseSecurityDescriptor(ParentSd);
+    if (Copy)
+        ObDereferenceObject(Copy);
+    ObDereferenceObject(Claimed);
+}
+
+// --- Auto-inheritance -------------------------------------------------------------
+
+// A named object under Parent (a directory body or NULL), referenced; its
+// handle is closed by the caller. Explicit may be NULL.
+static void *NamedObject(const WCHAR *Path, OBJECT_TYPE *Type, uint32_t Size, SECURITY_DESCRIPTOR *Explicit,
+                         HANDLE *Handle)
+{
+    UNICODE_STRING Name;
+    RtlInitUnicodeString(&Name, Path);
+    OBJECT_ATTRIBUTES Oa;
+    InitializeObjectAttributes(&Oa, &Name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, Explicit);
+    void *Object;
+    *Handle = NULL;
+    if (!NT_SUCCESS(ObCreateObject(KernelMode, Type, &Oa, Size, &Object)))
+        return NULL;
+    if (Type == ExEventObjectType)
+        KeInitializeEvent(Object, NotificationEvent, false);
+    if (!NT_SUCCESS(ObInsertObject(Object, 0, KernelMode, Handle)))
+        return NULL;
+    ObReferenceObjectByHandle(*Handle, 0, NULL, KernelMode, &Object, NULL);
+    return Object;
+}
+
+// True if the object's DACL has an ACE for Sid (with INHERITED_ACE when
+// Inherited, without it otherwise).
+static bool HasAce(void *Object, PSID Sid, bool Inherited)
+{
+    PSECURITY_DESCRIPTOR Sd = ObGetObjectSecurity(Object);
+    BOOLEAN Present = false, Defaulted;
+    ACL *Dacl = NULL;
+    bool Found = false;
+    if (Sd)
+        RtlGetDaclSecurityDescriptor(Sd, &Present, &Dacl, &Defaulted);
+    for (uint32_t i = 0; Present && Dacl && i < Dacl->AceCount; i++) {
+        ACE_HEADER *H;
+        RtlGetAce(Dacl, i, (void **)&H);
+        if (H->AceType == ACCESS_ALLOWED_ACE_TYPE && RtlEqualSid(RtlAceSid(H), Sid) &&
+            !!(H->AceFlags & INHERITED_ACE) == Inherited)
+            Found = true;
+    }
+    SeReleaseSecurityDescriptor(Sd);
+    return Found;
+}
+
+static bool CanModify(void *Event, TOKEN *User)
+{
+    ACCESS_MASK G;
+    return ObCheckObjectAccess(Event, EVENT_MODIFY_STATE, UserMode, User, &G) == STATUS_SUCCESS;
+}
+
+static void TestAutoInheritance(TOKEN *User)
+{
+    PSID UserSid = &TestUser;
+    // \BaseNamedObjects\OnoInheritTest: everyone may read, and passes that
+    // on to objects and subdirectories.
+    uint8_t B1[96];
+    ACL *Dacl = NewAcl(B1, sizeof(B1));
+    RtlAddAccessAllowedAceEx(Dacl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, GENERIC_READ,
+                             SeWorldSid);
+    RtlAddAccessAllowedAceEx(Dacl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, GENERIC_ALL,
+                             SeLocalSystemSid);
+    SECURITY_DESCRIPTOR DirSd;
+    RtlCreateSecurityDescriptor(&DirSd, SECURITY_DESCRIPTOR_REVISION);
+    RtlSetDaclSecurityDescriptor(&DirSd, true, Dacl, false);
+    HANDLE Hd, Hs, H1, H2, H3, H4, H5 = NULL;
+    void *Dir = NamedObject(u"\\BaseNamedObjects\\OnoInheritTest", ObpDirectoryObjectType, sizeof(OBJECT_DIRECTORY),
+                            &DirSd, &Hd);
+    Check(Dir != NULL, "se: create a directory for the auto-inheritance test");
+    if (!Dir)
+        return;
+    void *Sub = NamedObject(u"\\BaseNamedObjects\\OnoInheritTest\\Sub", ObpDirectoryObjectType,
+                            sizeof(OBJECT_DIRECTORY), NULL, &Hs);
+    void *E1 = NamedObject(u"\\BaseNamedObjects\\OnoInheritTest\\E1", ExEventObjectType, sizeof(KEVENT), NULL, &H1);
+    void *E2 = NamedObject(u"\\BaseNamedObjects\\OnoInheritTest\\Sub\\E2", ExEventObjectType, sizeof(KEVENT), NULL,
+                           &H2);
+    // E3: protected DACL. E4: its own ACE plus inheritance (AUTO_INHERIT_REQ).
+    uint8_t B2[64], B3[64];
+    ACL *Own3 = NewAcl(B2, sizeof(B2)), *Own4 = NewAcl(B3, sizeof(B3));
+    RtlAddAccessAllowedAce(Own3, ACL_REVISION, SYNCHRONIZE, SeWorldSid);
+    RtlAddAccessAllowedAce(Own4, ACL_REVISION, SYNCHRONIZE, SeAliasAdminsSid);
+    SECURITY_DESCRIPTOR Sd3, Sd4;
+    RtlCreateSecurityDescriptor(&Sd3, SECURITY_DESCRIPTOR_REVISION);
+    RtlSetDaclSecurityDescriptor(&Sd3, true, Own3, false);
+    Sd3.Control |= SE_DACL_PROTECTED;
+    RtlCreateSecurityDescriptor(&Sd4, SECURITY_DESCRIPTOR_REVISION);
+    RtlSetDaclSecurityDescriptor(&Sd4, true, Own4, false);
+    Sd4.Control |= SE_DACL_AUTO_INHERIT_REQ;
+    void *E3 = NamedObject(u"\\BaseNamedObjects\\OnoInheritTest\\E3", ExEventObjectType, sizeof(KEVENT), &Sd3, &H3);
+    void *E4 = NamedObject(u"\\BaseNamedObjects\\OnoInheritTest\\E4", ExEventObjectType, sizeof(KEVENT), &Sd4, &H4);
+    bool Made = Sub && E1 && E2 && E3 && E4;
+    Check(Made, "se: create the auto-inheritance test tree");
+    if (!Made)
+        goto Close;
+    Check(HasAce(E1, SeWorldSid, true) && HasAce(E2, SeWorldSid, true) && HasAce(E4, SeWorldSid, true) &&
+              HasAce(E4, SeAliasAdminsSid, false) && !HasAce(E3, SeWorldSid, true) && !CanModify(E1, User),
+          "se: children inherit, AUTO_INHERIT_REQ merges own and inherited ACEs");
+
+    // The directory now gives the test user everything instead.
+    uint8_t B4[96];
+    ACL *NewDacl = NewAcl(B4, sizeof(B4));
+    RtlAddAccessAllowedAceEx(NewDacl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, GENERIC_ALL, UserSid);
+    RtlAddAccessAllowedAceEx(NewDacl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, GENERIC_ALL,
+                             SeLocalSystemSid);
+    PSECURITY_DESCRIPTOR Mod = MakeSd(SeAliasAdminsSid, NewDacl, NULL);
+    NTSTATUS S = ObSetSecurityObjectEx(Dir, DACL_SECURITY_INFORMATION, Mod, SeSystemToken, KernelMode);
+    SeReleaseSecurityDescriptor(Mod);
+    Check(NT_SUCCESS(S), "se: change the directory's DACL");
+    Check(CanModify(E1, User) && !HasAce(E1, SeWorldSid, true), "se: a parent's DACL change reaches its children");
+    Check(CanModify(E2, User) && HasAce(Sub, UserSid, true) && !HasAce(E2, SeWorldSid, true),
+          "se: ... and the children of its subdirectories");
+    Check(!CanModify(E3, User) && HasAce(E3, SeWorldSid, false), "se: a protected DACL is left alone");
+    Check(CanModify(E4, User) && HasAce(E4, SeAliasAdminsSid, false) && !HasAce(E4, SeWorldSid, true),
+          "se: own ACEs are kept, inherited ones replaced");
+    void *E5 = NamedObject(u"\\BaseNamedObjects\\OnoInheritTest\\Sub\\E5", ExEventObjectType, sizeof(KEVENT), NULL,
+                           &H5);
+    Check(E5 && CanModify(E5, User), "se: a new child inherits the new DACL");
+    if (E5)
+        ObDereferenceObject(E5);
+
+    // Setting a child's DACL re-merges it with the parent: an ACE passed
+    // back marked inherited cannot outlive the parent's DACL.
+    uint8_t B5[96];
+    ACL *Stale = NewAcl(B5, sizeof(B5));
+    RtlAddAccessAllowedAce(Stale, ACL_REVISION, SYNCHRONIZE, SeAliasAdminsSid);
+    RtlAddAccessAllowedAceEx(Stale, ACL_REVISION, INHERITED_ACE, EVENT_ALL_ACCESS, SeWorldSid);
+    Mod = MakeSd(SeAliasAdminsSid, Stale, NULL);
+    S = ObSetSecurityObjectEx(E1, DACL_SECURITY_INFORMATION, Mod, SeSystemToken, KernelMode);
+    SeReleaseSecurityDescriptor(Mod);
+    Check(NT_SUCCESS(S) && !HasAce(E1, SeWorldSid, true) && HasAce(E1, SeAliasAdminsSid, false) &&
+              HasAce(E1, UserSid, true),
+          "se: setting an auto-inherited DACL re-merges it with the parent");
+
+    // Protecting a subdirectory stops what comes from above.
+    uint8_t B6[64];
+    ACL *Own = NewAcl(B6, sizeof(B6));
+    RtlAddAccessAllowedAceEx(Own, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, GENERIC_ALL,
+                             SeLocalSystemSid);
+    Mod = MakeSd(SeAliasAdminsSid, Own, NULL);
+    S = ObSetSecurityObjectEx(Sub, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, Mod,
+                              SeSystemToken, KernelMode);
+    SeReleaseSecurityDescriptor(Mod);
+    Check(NT_SUCCESS(S) && !CanModify(E2, User) && !HasAce(Sub, UserSid, true),
+          "se: a protected subdirectory passes on only its own ACEs");
+
+Close:
+    if (H5)
+        ObCloseHandle(H5, KernelMode);
+    void *Objects[] = { E4, E3, E2, E1, Sub, Dir };
+    HANDLE Handles[] = { H4, H3, H2, H1, Hs, Hd };
+    for (unsigned i = 0; i < 6; i++) {
+        if (Objects[i])
+            ObDereferenceObject(Objects[i]);
+        if (Handles[i])
+            ObCloseHandle(Handles[i], KernelMode);
+    }
+}
+
 void SeRunSelfTests(void)
 {
     if (!NT_SUCCESS(SeCreateLogonSession(&TestLogon))) {
@@ -682,7 +1299,11 @@ void SeRunSelfTests(void)
     TestRestricted(User);
     TestObjectAces(User);
     TestImpersonationScope(User);
+    TestClientContexts(User);
     TestNoClimb(User);
+    TestAppContainer(User);
+    TestConditionalAces(User);
+    TestAutoInheritance(User);
     ObDereferenceObject(Low);
     ObDereferenceObject(User);
     SeDeleteLogonSession(TestLogon);

@@ -332,6 +332,18 @@ static void KiSwitchTo(KTHREAD *Old, KTHREAD *New)
 
     __asm__ volatile("fxsave64 %0" : "=m"(Old->FxState));
     __asm__ volatile("fxrstor64 %0" : : "m"(New->FxState));
+    // CET user shadow stacks: the user SSP lives in IA32_PL3_SSP while a
+    // thread runs (the processor saves it there on every entry to the
+    // kernel and reloads it on the return). Two MSR accesses per switch
+    // only when a thread with a shadow stack is involved.
+    if (Old->UserShadowStack | New->UserShadowStack) {
+        if (Old->UserShadowStack)
+            Old->UserSsp = KeReadMsr(MSR_PL3_SSP);
+        if (New->UserShadowStack)
+            KeWriteMsr(MSR_PL3_SSP, New->UserSsp);
+        if (Old->UserShadowStack != New->UserShadowStack)
+            KeWriteMsr(MSR_U_CET, New->UserShadowStack ? CET_SH_STK_EN : 0);
+    }
 
     Pcr->CurrentThread = New;
     KiSetKernelStack(New->InitialStack);

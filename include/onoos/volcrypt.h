@@ -109,7 +109,14 @@ typedef struct {
     uint64_t CreationTime;          // seconds since 1970 (informational)
     uint64_t Generation;            // bumped at every header change
     char     Label[32];             // UTF-8, informational
-    uint8_t  Reserved[136];
+    // Anti-rollback minimums (docs/MEASURED-BOOT.md), authenticated by the
+    // header MAC: only someone holding the master key can change them. The
+    // loader refuses to boot images older than these from this volume and
+    // raises them after booting newer ones. Zero: no minimum.
+    uint32_t MinLoaderSvn;
+    uint32_t MinKernelSvn;
+    uint32_t MinDriverSvn;
+    uint8_t  Reserved[124];
 } ONOVOL_HEADER;                    // 256 bytes; slots follow at SlotAreaOffset,
                                     // the MAC is the last 64 bytes of the copy
 

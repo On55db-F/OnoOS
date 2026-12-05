@@ -18,6 +18,8 @@ set(ONOOS_SIGNING_KEY "" CACHE FILEPATH
 set(ONOOS_EXTRA_TRUSTED_KEYS "" CACHE STRING
     "Extra onosign public keys (.pub) the kernel and loader trust, ;-separated (e.g. a vendor driver key)")
 
+set(ONOOS_SECURITY_VERSION 1 CACHE STRING
+    "Security version number (SVN) written into every signature (anti-rollback, docs/MEASURED-BOOT.md). Raise it in a release that fixes a security bug: machines that booted it refuse older images.")
 set(ONOSIGN ${CMAKE_BINARY_DIR}/host/onosign)
 set(_onosign_sources
     ${CMAKE_SOURCE_DIR}/tools/onosign/onosign.c
@@ -81,7 +83,8 @@ add_custom_target(onoos_signing DEPENDS ${ONOOS_TRUST_HEADER} ${_signing_public}
 function(onoos_sign_image target usage)
     add_dependencies(${target} onoos_signing)
     add_custom_command(TARGET ${target} POST_BUILD
-        COMMAND ${ONOSIGN} sign --key ${ONOOS_SIGNING_SECRET} --usage ${usage} $<TARGET_FILE:${target}>
+        COMMAND ${ONOSIGN} sign --key ${ONOOS_SIGNING_SECRET} --usage ${usage} --svn ${ONOOS_SECURITY_VERSION}
+                $<TARGET_FILE:${target}>
         COMMENT "Signing $<TARGET_FILE_NAME:${target}> (${usage})"
         VERBATIM)
 endfunction()

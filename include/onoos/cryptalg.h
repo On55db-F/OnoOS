@@ -28,7 +28,7 @@ typedef uint16_t ONO_CRYPT_ALG;
 
 // Hashes
 #define ONO_ALG_SHA2_256            0x0001u
-#define ONO_ALG_SHA2_384            0x0002u   // reserved
+#define ONO_ALG_SHA2_384            0x0002u
 #define ONO_ALG_SHA2_512            0x0003u
 #define ONO_ALG_SHA3_256            0x0004u   // reserved
 #define ONO_ALG_SHA3_512            0x0005u   // reserved
@@ -40,8 +40,12 @@ typedef uint16_t ONO_CRYPT_ALG;
 #define ONO_ALG_ML_DSA_44           0x0102u   // reserved (FIPS 204, category 2)
 #define ONO_ALG_ML_DSA_65           0x0103u   // FIPS 204, category 3
 #define ONO_ALG_ML_DSA_87           0x0104u   // FIPS 204, category 5
-#define ONO_ALG_LMS_SHA256_M32_H20  0x0110u   // reserved: RFC 8554 / SP 800-208, firmware
-#define ONO_ALG_XMSS_SHA2_20_256    0x0111u   // reserved: RFC 8391 / SP 800-208, firmware
+#define ONO_ALG_HSS_LMS_SHA256      0x0110u   // HSS/LMS SHA-256 M32 (RFC 8554 / SP 800-208): firmware;
+                                              // tree heights and W are encoded in the key
+#define ONO_ALG_XMSS_SHA2_256       0x0111u   // XMSS-SHA2_{10,16,20}_256 (RFC 8391 / SP 800-208): firmware;
+                                              // the parameter set is the OID in the key
+#define ONO_ALG_LMS_SHA256_M32_H20  ONO_ALG_HSS_LMS_SHA256   // earlier names of the same identifiers
+#define ONO_ALG_XMSS_SHA2_20_256    ONO_ALG_XMSS_SHA2_256
 #define ONO_ALG_SLH_DSA_SHA2_128S   0x0120u   // reserved: FIPS 205
 
 // Key encapsulation / agreement
@@ -56,7 +60,7 @@ typedef uint16_t ONO_CRYPT_ALG;
 #define ONO_ALG_AES_256_XTS         0x0301u   // IEEE 1619 / SP 800-38E, storage
 #define ONO_ALG_AES_256_GCM         0x0302u   // SP 800-38D, AEAD
 #define ONO_ALG_AES_256_KW          0x0303u   // reserved: SP 800-38F key wrap
-#define ONO_ALG_CHACHA20_POLY1305   0x0304u   // reserved: RFC 8439
+#define ONO_ALG_CHACHA20_POLY1305   0x0304u   // RFC 8439
 
 // Key derivation / password hashing
 #define ONO_ALG_ARGON2ID            0x0401u   // RFC 9106

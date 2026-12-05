@@ -9,9 +9,10 @@
 // first sessions.
 
 #include <onoos/ntapi.h>
-#include "lsa.h"
+#include "lsaclient.h"
+#include "onoinit.h"
 
-static void Print(const char *Format, ...)
+void Print(const char *Format, ...)
 {
     char Text[256];
     WCHAR Wide[256];
@@ -596,6 +597,22 @@ static bool CheckImpersonation(void)
         Level != SecurityImpersonation)
         SECURITY_FAIL("NtImpersonateThread");
     NtSetInformationThread(NtCurrentThread(), ThreadImpersonationToken, &None, sizeof(None));
+
+    // Dynamic tracking: the thread acts with its process's live primary
+    // token; opening the thread token gives an impersonation copy instead.
+    Qos.ContextTrackingMode = SECURITY_DYNAMIC_TRACKING;
+    TOKEN_TYPE Type = TokenPrimary;
+    ULONG Got;
+    if (!NT_SUCCESS(NtImpersonateThread(NtCurrentThread(), NtCurrentThread(), &Qos)) ||
+        !NT_SUCCESS(NtOpenThreadToken(NtCurrentThread(), TOKEN_QUERY, true, &T)))
+        SECURITY_FAIL("NtImpersonateThread with dynamic tracking");
+    Status = NtQueryInformationToken(T, TokenType, &Type, sizeof(Type), &Got);
+    NtClose(T);
+    if (!NT_SUCCESS(Status) || Type != TokenImpersonation || !ThreadTokenLevel(&Level) ||
+        Level != SecurityImpersonation || !NT_SUCCESS(NtOpenEvent(&Opened, SYNCHRONIZE, &Oa)))
+        SECURITY_FAIL("a dynamically tracked token is handed out as a copy");
+    NtClose(Opened);
+    NtSetInformationThread(NtCurrentThread(), ThreadImpersonationToken, &None, sizeof(None));
     NtClose(Event);
     return true;
 }
@@ -746,18 +763,6 @@ static bool CheckTokenServices(void)
 // real one comes with the credential store.
 static const char TestSecret[] = "onoinit-test-only";
 
-static NTSTATUS VerifyTestSecret(const char *Account, uint32_t Rid, const void *Secret, size_t SecretLength)
-{
-    (void)Account;
-    (void)Rid;
-    if (SecretLength != sizeof(TestSecret) - 1)
-        return STATUS_LOGON_FAILURE;
-    uint8_t Difference = 0;
-    for (size_t i = 0; i < SecretLength; i++)
-        Difference |= ((const uint8_t *)Secret)[i] ^ (uint8_t)TestSecret[i];
-    return Difference ? STATUS_LOGON_FAILURE : STATUS_SUCCESS;
-}
-
 static bool TokenAuthenticationId(HANDLE Token, LUID *Id)
 {
     TOKEN_STATISTICS S;
@@ -815,40 +820,196 @@ static bool HasLogonSid(HANDLE Token)
            (G->Groups[0].Attributes & SE_GROUP_LOGON_ID) == SE_GROUP_LOGON_ID;
 }
 
+// Port rules that need no second thread: lengths, message ids, timeouts,
+// disconnection. Lsa is a connection to the LSA.
+static NTSTATUS CheckPorts(HANDLE Lsa)
+{
+    static struct { PORT_MESSAGE Header; uint8_t Data[1200]; } Big;
+    Big.Header.DataLength = sizeof(Big.Data);
+    Big.Header.TotalLength = sizeof(Big);
+    SIZE_T Size = sizeof(Big);
+    if (NtAlpcSendWaitReceivePort(Lsa, ALPC_MSGFLG_SYNC_REQUEST, &Big.Header, NULL, &Big.Header, &Size, NULL, NULL) !=
+        STATUS_PORT_MESSAGE_TOO_LONG)
+        return STATUS_UNSUCCESSFUL;
+    Big.Header.TotalLength = 100;                       // does not match DataLength
+    if (NtAlpcSendWaitReceivePort(Lsa, ALPC_MSGFLG_SYNC_REQUEST, &Big.Header, NULL, &Big.Header, &Size, NULL, NULL) !=
+        STATUS_INVALID_PARAMETER)
+        return STATUS_UNSUCCESSFUL;
+    if (NtAlpcSendWaitReceivePort(Lsa, 0, NULL, NULL, &Big.Header, &Size, NULL, NULL) != STATUS_INVALID_PARAMETER)
+        return STATUS_UNSUCCESSFUL;                     // clients do not receive on their port
+
+    // A port of our own: nobody accepts, so a connection times out and
+    // leaves nothing queued; unknown message ids are refused.
+    UNICODE_STRING Name;
+    RtlInitUnicodeString(&Name, u"\\RPC Control\\OnoInitTest");
+    OBJECT_ATTRIBUTES Oa;
+    InitializeObjectAttributes(&Oa, &Name, 0, NULL, NULL);
+    HANDLE Server, Client;
+    if (!NT_SUCCESS(NtAlpcCreatePort(&Server, &Oa, NULL)))
+        return STATUS_UNSUCCESSFUL;
+    NTSTATUS Status = STATUS_SUCCESS;
+    LARGE_INTEGER Short = { .QuadPart = -50 * 10000LL }, Zero = { .QuadPart = 0 };
+    PORT_MESSAGE Message = { 0 };
+    Message.TotalLength = sizeof(Message);
+    Size = sizeof(Big);
+    if (NtAlpcConnectPort(&Client, &Name, NULL, NULL, 0, NULL, NULL, NULL, NULL, NULL, &Short) != STATUS_TIMEOUT ||
+        NtAlpcSendWaitReceivePort(Server, 0, NULL, NULL, &Big.Header, &Size, NULL, &Zero) != STATUS_TIMEOUT)
+        Status = STATUS_UNSUCCESSFUL;
+    Message.MessageId = 12345;
+    if (NtAlpcImpersonateClientOfPort(Server, &Message, NULL) != STATUS_REPLY_MESSAGE_MISMATCH ||
+        NtAlpcSendWaitReceivePort(Server, 0, &Message, NULL, NULL, NULL, NULL, NULL) != STATUS_REPLY_MESSAGE_MISMATCH ||
+        NtAlpcCreatePort(&Client, &Oa, NULL) != STATUS_OBJECT_NAME_COLLISION)
+        Status = STATUS_UNSUCCESSFUL;
+    NtClose(Server);
+
+    // A disconnected client can send nothing more.
+    if (NT_SUCCESS(Status) && NT_SUCCESS(LsaConnect(&Client))) {
+        NtAlpcDisconnectPort(Client, 0);
+        LSA_API_MESSAGE M = { .Call = LsaCallLogoff };
+        M.Header.DataLength = LSA_API_DATA_LENGTH;
+        M.Header.TotalLength = sizeof(M);
+        Size = sizeof(M);
+        if (NtAlpcSendWaitReceivePort(Client, ALPC_MSGFLG_SYNC_REQUEST, &M.Header, NULL, &M.Header, &Size, NULL,
+                                      NULL) != STATUS_PORT_DISCONNECTED)
+            Status = STATUS_UNSUCCESSFUL;
+        NtClose(Client);
+    }
+    return Status;
+}
+
+// --- User Account Control -------------------------------------------------------
+
+// A connection to the LSA made as Token (an impersonation copy of it): the
+// port keeps that identity (static tracking).
+static NTSTATUS ConnectAs(HANDLE Token, bool LowIntegrity, HANDLE *Port)
+{
+    HANDLE Imp;
+    OBJECT_ATTRIBUTES Oa;
+    InitializeObjectAttributes(&Oa, NULL, 0, NULL, NULL);
+    SECURITY_QUALITY_OF_SERVICE Qos = { sizeof(Qos), SecurityImpersonation, SECURITY_STATIC_TRACKING, false, 0 };
+    Oa.SecurityQualityOfService = &Qos;
+    NTSTATUS Status = NtDuplicateToken(Token, TOKEN_IMPERSONATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT, &Oa, false,
+                                       TokenImpersonation, &Imp);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    static SID Low = { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY, { SECURITY_MANDATORY_LOW_RID } };
+    if (LowIntegrity) {
+        TOKEN_MANDATORY_LABEL Label = { { &Low, SE_GROUP_INTEGRITY } };
+        Status = NtSetInformationToken(Imp, TokenIntegrityLevel, &Label, sizeof(Label));
+    }
+    if (NT_SUCCESS(Status))
+        Status = NtSetInformationThread(NtCurrentThread(), ThreadImpersonationToken, &Imp, sizeof(Imp));
+    if (NT_SUCCESS(Status))
+        Status = LsaConnect(Port);
+    HANDLE None = NULL;
+    NtSetInformationThread(NtCurrentThread(), ThreadImpersonationToken, &None, sizeof(None));
+    NtClose(Imp);
+    return Status;
+}
+
+static const char *AnswerText(uint32_t Answer)
+{
+    return Answer == ONO_PROMPT_TIMED_OUT ? "no answer in time" : Answer == ONO_PROMPT_DENIED ? "refused" : "?";
+}
+
+// One elevation as Token. The person at the console (or tools/uac-test.sh)
+// answers; nobody answering is a refusal. A token given must be the full
+// administrator token of Expected's session (or of a new one).
+static bool ElevateOnce(const char *What, HANDLE Token, uint32_t TimeoutMs, uint32_t ExpectedHow,
+                        const LUID *SameSession, uint32_t ExpectedRid)
+{
+    HANDLE Port, Full = NULL;
+    uint32_t How = 0, Answer = 0, Rid = 0;
+    LUID Id;
+    if (!NT_SUCCESS(ConnectAs(Token, false, &Port)))
+        SECURITY_FAIL("UAC: connect to the LSA");
+    NTSTATUS Status = LsaElevate(Port, TimeoutMs, &How, &Answer, &Full);
+    NtClose(Port);
+    if (How != ExpectedHow)
+        SECURITY_FAIL("UAC: kind of prompt");
+    if (Status == STATUS_CANCELLED && !Full && (Answer == ONO_PROMPT_TIMED_OUT || Answer == ONO_PROMPT_DENIED)) {
+        Print("onoinit: uac: %s: %s, denied\n", What, AnswerText(Answer));
+        return true;
+    }
+    if (Status == STATUS_DEVICE_NOT_READY && !Full) {
+        Print("onoinit: uac: %s: no keyboard to ask with, denied\n", What);
+        return true;
+    }
+    if (Status == STATUS_LOGON_FAILURE && How == LSA_ELEVATE_CREDENTIALS && !Full) {
+        Print("onoinit: uac: %s: wrong administrator name or password, denied\n", What);
+        return true;
+    }
+    if (!NT_SUCCESS(Status) || !Full || Answer != ONO_PROMPT_ALLOWED || ElevationType(Full) != TokenElevationTypeFull ||
+        IntegrityRid(Full) != SECURITY_MANDATORY_HIGH_RID || !TokenAuthenticationId(Full, &Id) ||
+        SameLuid(Id, *SameSession) != (How == LSA_ELEVATE_CONSENT) || !UserRid(Full, &Rid) || Rid != ExpectedRid)
+        SECURITY_FAIL("UAC: the token given after an approval");
+    NtClose(Full);
+    Print("onoinit: uac: %s: allowed, full administrator token of RID %u issued\n", What, Rid);
+    return true;
+}
+
+static bool CheckElevation(HANDLE Lsa, HANDLE UserToken, HANDLE AdminToken, LUID AdminSession)
+{
+    // No prompt at all: callers that already are administrators, and
+    // sandboxed (here: low-integrity) callers, which never may be.
+    HANDLE Port, Full = NULL;
+    uint32_t How = 9, Answer = 9;
+    LUID None = { 0, 0 };
+    if (LsaElevate(Lsa, 0, &How, &Answer, &Full) != STATUS_INVALID_PARAMETER || Full || How || Answer)
+        SECURITY_FAIL("UAC: SYSTEM is not asked");
+    if (!NT_SUCCESS(ConnectAs(AdminToken, true, &Port)))
+        SECURITY_FAIL("UAC: connect as a low-integrity caller");
+    NTSTATUS Status = LsaElevate(Port, 0, &How, &Answer, &Full);
+    NtClose(Port);
+    if (Status != STATUS_ACCESS_DENIED || Full || How || Answer)
+        SECURITY_FAIL("UAC: a low-integrity caller is refused without a prompt");
+
+    // Three prompts; tools/uac-test.sh answers Y, N, then an administrator's
+    // name and password. Without a keyboard answer each one times out.
+    return ElevateOnce("consent prompt 1", AdminToken, 5000, LSA_ELEVATE_CONSENT, &AdminSession, 1002) &&
+           ElevateOnce("consent prompt 2", AdminToken, 5000, LSA_ELEVATE_CONSENT, &AdminSession, 1002) &&
+           ElevateOnce("credential prompt", UserToken, 8000, LSA_ELEVATE_CREDENTIALS, &None, 1002);
+}
+
 static bool CheckLsa(void)
 {
-    HANDLE Self;
-    if (!NT_SUCCESS(NtOpenProcessToken(NtCurrentProcess(), TOKEN_QUERY, &Self)))
-        SECURITY_FAIL("LSA: open own token");
-    bool CreateTokenBefore = PrivilegeEnabled(Self, SE_CREATE_TOKEN_PRIVILEGE);
-    bool TcbBefore = PrivilegeEnabled(Self, SE_TCB_PRIVILEGE);
+    HANDLE Lsa, Other;
+    if (!NT_SUCCESS(LsaConnect(&Lsa)))
+        SECURITY_FAIL("LSA: connect to \\RPC Control\\OnoLsa");
+    // Only the LSA's own account may serve it.
+    static SID LocalService = { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_LOCAL_SERVICE_RID } };
+    UNICODE_STRING Name;
+    RtlInitUnicodeString(&Name, LSA_PORT_NAME);
+    if (NtAlpcConnectPort(&Other, &Name, NULL, NULL, 0, &LocalService, NULL, NULL, NULL, NULL, NULL) !=
+        STATUS_SERVER_SID_MISMATCH)
+        SECURITY_FAIL("LSA: a client's required server SID is checked");
 
-    if (!NT_SUCCESS(LsaAddAccount("OnoUser", 1001, LsaAccountUser)) ||
-        !NT_SUCCESS(LsaAddAccount("OnoAdmin", 1002, LsaAccountAdministrator)) ||
-        LsaAddAccount("onouser", 1003, LsaAccountUser) != STATUS_USER_EXISTS ||
-        LsaAddAccount("Other", 1001, LsaAccountUser) != STATUS_USER_EXISTS ||
-        LsaAddAccount("Low", 500, LsaAccountUser) != STATUS_INVALID_PARAMETER ||
-        LsaAddAccount("Bad Name", 1004, LsaAccountUser) != STATUS_INVALID_PARAMETER)
+    if (!NT_SUCCESS(LsaAddAccount(Lsa, "OnoUser", 1001, LsaAccountUser, TestSecret)) ||
+        !NT_SUCCESS(LsaAddAccount(Lsa, "OnoAdmin", 1002, LsaAccountAdministrator, TestSecret)) ||
+        !NT_SUCCESS(LsaAddAccount(Lsa, "NoPassword", 1005, LsaAccountUser, NULL)) ||
+        LsaAddAccount(Lsa, "onouser", 1003, LsaAccountUser, TestSecret) != STATUS_USER_EXISTS ||
+        LsaAddAccount(Lsa, "Other", 1001, LsaAccountUser, TestSecret) != STATUS_USER_EXISTS ||
+        LsaAddAccount(Lsa, "Low", 500, LsaAccountUser, TestSecret) != STATUS_INVALID_PARAMETER ||
+        LsaAddAccount(Lsa, "Bad Name", 1004, LsaAccountUser, TestSecret) != STATUS_INVALID_PARAMETER)
         SECURITY_FAIL("LSA: account table");
 
-    // No verifier installed: nobody logs on interactively.
+    // Passwords are checked against the credential store.
     LSA_LOGON_RESULT User, Admin, Service, Bad;
     const SIZE_T SecretLength = sizeof(TestSecret) - 1;
-    if (LsaLogonUser("OnoUser", LsaLogonInteractive, TestSecret, SecretLength, &User) != STATUS_LOGON_FAILURE)
-        SECURITY_FAIL("LSA: logon without a credential verifier");
-    LsaSetCredentialVerifier(VerifyTestSecret);
-    if (LsaLogonUser("OnoUser", LsaLogonInteractive, "wrong", 5, &Bad) != STATUS_LOGON_FAILURE || Bad.Token ||
-        LsaLogonUser("Nobody", LsaLogonInteractive, TestSecret, SecretLength, &Bad) != STATUS_LOGON_FAILURE ||
-        LsaLogonUser("OnoUser", LsaLogonService, TestSecret, SecretLength, &Bad) != STATUS_LOGON_TYPE_NOT_GRANTED ||
-        LsaLogonUser("LocalService", LsaLogonInteractive, NULL, 0, &Bad) != STATUS_LOGON_TYPE_NOT_GRANTED ||
-        LsaLogonUser("LocalService", LsaLogonService, "x", 1, &Bad) != STATUS_LOGON_FAILURE)
+    if (LsaLogonUser(Lsa, "OnoUser", LsaLogonInteractive, "wrong", 5, &Bad) != STATUS_LOGON_FAILURE || Bad.Token ||
+        LsaLogonUser(Lsa, "OnoUser", LsaLogonInteractive, TestSecret, SecretLength - 1, &Bad) != STATUS_LOGON_FAILURE ||
+        LsaLogonUser(Lsa, "NoPassword", LsaLogonInteractive, NULL, 0, &Bad) != STATUS_LOGON_FAILURE ||
+        LsaLogonUser(Lsa, "Nobody", LsaLogonInteractive, TestSecret, SecretLength, &Bad) != STATUS_LOGON_FAILURE ||
+        LsaLogonUser(Lsa, "OnoUser", LsaLogonService, TestSecret, SecretLength, &Bad) != STATUS_LOGON_TYPE_NOT_GRANTED ||
+        LsaLogonUser(Lsa, "LocalService", LsaLogonInteractive, NULL, 0, &Bad) != STATUS_LOGON_TYPE_NOT_GRANTED ||
+        LsaLogonUser(Lsa, "LocalService", LsaLogonService, "x", 1, &Bad) != STATUS_LOGON_FAILURE)
         SECURITY_FAIL("LSA: refused logons");
 
     // A standard user: a new session, its own user and logon SIDs, medium.
     LUID Id;
     uint32_t Rid;
     static const LUID System = SYSTEM_LUID, LocalServiceSession = LOCALSERVICE_LUID;
-    if (!NT_SUCCESS(LsaLogonUser("onouser", LsaLogonInteractive, TestSecret, SecretLength, &User)) ||
+    if (!NT_SUCCESS(LsaLogonUser(Lsa, "onouser", LsaLogonInteractive, TestSecret, SecretLength, &User)) ||
         !User.OwnsSession || !TokenAuthenticationId(User.Token, &Id) || !SameLuid(Id, User.LogonId) ||
         SameLuid(Id, System) || !UserRid(User.Token, &Rid) || Rid != 1001 || !HasLogonSid(User.Token) ||
         IntegrityRid(User.Token) != SECURITY_MANDATORY_MEDIUM_RID ||
@@ -860,7 +1021,7 @@ static bool CheckLsa(void)
     BOOLEAN Equal = true;
     TOKEN_LINKED_TOKEN Link = { NULL };
     ULONG Length;
-    if (!NT_SUCCESS(LsaLogonUser("OnoAdmin", LsaLogonInteractive, TestSecret, SecretLength, &Admin)) ||
+    if (!NT_SUCCESS(LsaLogonUser(Lsa, "OnoAdmin", LsaLogonInteractive, TestSecret, SecretLength, &Admin)) ||
         ElevationType(Admin.Token) != TokenElevationTypeLimited ||
         IntegrityRid(Admin.Token) != SECURITY_MANDATORY_MEDIUM_RID || PrivilegeEnabled(Admin.Token, SE_DEBUG_PRIVILEGE) ||
         !NT_SUCCESS(NtQueryInformationToken(Admin.Token, TokenLinkedToken, &Link, sizeof(Link), &Length)) ||
@@ -870,21 +1031,54 @@ static bool CheckLsa(void)
         !NT_SUCCESS(NtCompareTokens(Admin.Token, Link.LinkedToken, &Equal)) || Equal)
         SECURITY_FAIL("LSA: administrator logon (linked tokens)");
     NtClose(Link.LinkedToken);
-    // Two logons, two sessions.
     if (SameLuid(Admin.LogonId, User.LogonId))
         SECURITY_FAIL("LSA: one session per logon");
 
     // A service: the account's well-known session, never ended by logoff.
-    if (!NT_SUCCESS(LsaLogonUser("LocalService", LsaLogonService, NULL, 0, &Service)) || Service.OwnsSession ||
+    if (!NT_SUCCESS(LsaLogonUser(Lsa, "LocalService", LsaLogonService, NULL, 0, &Service)) || Service.OwnsSession ||
         !TokenAuthenticationId(Service.Token, &Id) || !SameLuid(Id, LocalServiceSession) ||
         !UserRid(Service.Token, &Rid) || Rid != SECURITY_LOCAL_SERVICE_RID || !HasLogonSid(Service.Token) ||
         !PrivilegeEnabled(Service.Token, SE_IMPERSONATE_PRIVILEGE))
         SECURITY_FAIL("LSA: service logon");
 
+    // The LSA knows who calls: a standard user (impersonated here) may not
+    // add accounts, but may change its own password if it knows it.
+    HANDLE Imp;
+    OBJECT_ATTRIBUTES Oa;
+    InitializeObjectAttributes(&Oa, NULL, 0, NULL, NULL);
+    SECURITY_QUALITY_OF_SERVICE Qos = { sizeof(Qos), SecurityImpersonation, SECURITY_STATIC_TRACKING, false, 0 };
+    Oa.SecurityQualityOfService = &Qos;
+    if (!NT_SUCCESS(NtDuplicateToken(User.Token, TOKEN_IMPERSONATE | TOKEN_QUERY, &Oa, false, TokenImpersonation, &Imp)) ||
+        !NT_SUCCESS(NtSetInformationThread(NtCurrentThread(), ThreadImpersonationToken, &Imp, sizeof(Imp))))
+        SECURITY_FAIL("LSA: impersonate the user");
+    NTSTATUS AsUser = LsaConnect(&Other), Add = STATUS_UNSUCCESSFUL, Change = STATUS_UNSUCCESSFUL,
+             Reset = STATUS_UNSUCCESSFUL;
+    if (NT_SUCCESS(AsUser)) {
+        Add = LsaAddAccount(Other, "Intruder", 1010, LsaAccountAdministrator, TestSecret);
+        Reset = LsaSetPassword(Other, "OnoUser", NULL, "taken over");
+        Change = LsaSetPassword(Other, "OnoUser", TestSecret, "new password");
+        NtClose(Other);
+    }
+    HANDLE None = NULL;
+    NtSetInformationThread(NtCurrentThread(), ThreadImpersonationToken, &None, sizeof(None));
+    NtClose(Imp);
+    if (!NT_SUCCESS(AsUser) || Add != STATUS_PRIVILEGE_NOT_HELD || Reset != STATUS_PRIVILEGE_NOT_HELD ||
+        !NT_SUCCESS(Change) ||
+        LsaLogonUser(Lsa, "OnoUser", LsaLogonInteractive, TestSecret, SecretLength, &Bad) != STATUS_LOGON_FAILURE ||
+        !NT_SUCCESS(LsaLogonUser(Lsa, "OnoUser", LsaLogonInteractive, "new password", 12, &Bad)) ||
+        !NT_SUCCESS(LsaLogoff(Lsa, &Bad)) ||
+        LsaSetPassword(Lsa, "OnoUser", "wrong", "x") != STATUS_LOGON_FAILURE ||
+        !NT_SUCCESS(LsaSetPassword(Lsa, "OnoUser", NULL, TestSecret)))
+        SECURITY_FAIL("LSA: callers identified through the port (rights, password change and reset)");
+
+    if (!CheckElevation(Lsa, User.Token, Admin.Token, Admin.LogonId))
+        return false;
+
     // Logoff ends the sessions it made: they cannot be ended twice.
     BOOLEAN Was;
     LUID UserSession = User.LogonId, AdminSession = Admin.LogonId;
-    if (!NT_SUCCESS(LsaLogoff(&User)) || !NT_SUCCESS(LsaLogoff(&Admin)) || !NT_SUCCESS(LsaLogoff(&Service)) ||
+    if (!NT_SUCCESS(LsaLogoff(Lsa, &User)) || !NT_SUCCESS(LsaLogoff(Lsa, &Admin)) ||
+        !NT_SUCCESS(LsaLogoff(Lsa, &Service)) ||
         !NT_SUCCESS(RtlAdjustPrivilege(SE_TCB_PRIVILEGE, true, false, &Was)) ||
         NtDeleteLogonSession(&UserSession) != STATUS_NO_SUCH_LOGON_SESSION ||
         NtDeleteLogonSession(&AdminSession) != STATUS_NO_SUCH_LOGON_SESSION ||
@@ -897,9 +1091,9 @@ static bool CheckLsa(void)
     LUID Earlier = AdminSession;
     for (int Step = 1; Step <= 2; Step++) {
         LUID Abandoned;
-        LsapInjectFault(Step, NULL);
-        NTSTATUS Status = LsaLogonUser("OnoAdmin", LsaLogonInteractive, TestSecret, SecretLength, &Bad);
-        LsapInjectFault(0, &Abandoned);
+        LsaInjectFault(Lsa, Step, NULL);
+        NTSTATUS Status = LsaLogonUser(Lsa, "OnoAdmin", LsaLogonInteractive, TestSecret, SecretLength, &Bad);
+        LsaInjectFault(Lsa, 0, &Abandoned);
         if (NT_SUCCESS(Status) || Bad.Token || SameLuid(Abandoned, Earlier) || !(Abandoned.LowPart | Abandoned.HighPart) ||
             !NT_SUCCESS(RtlAdjustPrivilege(SE_TCB_PRIVILEGE, true, false, &Was)) ||
             NtDeleteLogonSession(&Abandoned) != STATUS_NO_SUCH_LOGON_SESSION)
@@ -908,13 +1102,9 @@ static bool CheckLsa(void)
         if (!Was)
             RtlAdjustPrivilege(SE_TCB_PRIVILEGE, false, false, &Was);
     }
-
-    // The privileges the LSA turned on are back to what they were.
-    if (PrivilegeEnabled(Self, SE_CREATE_TOKEN_PRIVILEGE) != CreateTokenBefore ||
-        PrivilegeEnabled(Self, SE_TCB_PRIVILEGE) != TcbBefore)
-        SECURITY_FAIL("LSA: privileges restored");
-    LsaSetCredentialVerifier(NULL);
-    NtClose(Self);
+    if (!NT_SUCCESS(CheckPorts(Lsa)))
+        SECURITY_FAIL("LSA: port rules");
+    NtClose(Lsa);
     return true;
 }
 
@@ -1020,7 +1210,14 @@ NTSTATUS NtProcessStartup(ONOOS_PEB *Peb)
           "object type access checks work\n");
     if (!CheckLsa())
         return STATUS_UNSUCCESSFUL;
-    Print("onoinit: lsa: logon sessions, user/administrator/service tokens, logoff and failed logons work\n");
+    Print("onoinit: lsa: LSA process over a port, credential store, logon sessions, user/administrator/service "
+          "tokens, password changes, logoff and failed logons work\n");
+    if (!CheckAppContainers())
+        return STATUS_UNSUCCESSFUL;
+    Print("onoinit: security: AppContainer tokens, capabilities and derived SIDs work\n");
+    if (!CheckConditionalAces())
+        return STATUS_UNSUCCESSFUL;
+    Print("onoinit: security: token security attributes and conditional ACEs work\n");
 
     if (!CheckMitigations())
         return STATUS_UNSUCCESSFUL;

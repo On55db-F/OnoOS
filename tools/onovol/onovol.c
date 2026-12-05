@@ -291,7 +291,7 @@ static int CryptData(FILE *Image, const ONOVOL_HEADER *H, const uint8_t Master[6
 {
     CR_XTS_KEY *K = aligned_alloc(16, sizeof(CR_XTS_KEY));
     if (CrVolSetKey(K, Master) != CR_OK)
-        Die("this processor has no AES-NI (needed for XTS-AES-256)");
+        Die("cannot set the XTS-AES-256 key");
     const uint32_t Chunk = 256;   // sectors per I/O
     uint8_t *Buf = malloc((size_t)Chunk * H->SectorSize);
     uint64_t Sectors = H->DataSize / H->SectorSize;
@@ -451,6 +451,8 @@ static int CmdInfo(int Argc, char **Argv)
                "  flags        %s\n  generation   %llu\n",
                H.SectorSize, (unsigned long long)H.DataSize, (unsigned long long)H.DataOffset,
                H.Flags & ONOVOL_FLAG_BOOT_VOLUME ? "boot volume" : "-", (unsigned long long)H.Generation);
+        printf("  minimum SVN  loader %u, kernel %u, driver %u (anti-rollback)\n", H.MinLoaderSvn, H.MinKernelSvn,
+               H.MinDriverSvn);
         for (int i = 0; i < ONOVOL_MAX_SLOTS; i++) {
             ONOVOL_SLOT S;
             memcpy(&S, Copy + ONOVOL_SLOT_AREA_OFFSET + (size_t)i * ONOVOL_SLOT_SIZE, sizeof(S));

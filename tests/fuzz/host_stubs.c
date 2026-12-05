@@ -64,6 +64,14 @@ void ExFreePoolWithTag(void *Block, uint32_t Tag)
 }
 
 // The fuzzers are single-threaded; the lock only has to be balanced.
+LUID SeAllocateLuid(void)
+{
+    static uint64_t Next = 0x1000;
+    Next++;
+    LUID L = { (uint32_t)Next, (int32_t)(Next >> 32) };
+    return L;
+}
+
 void KeAcquireSpinLock(KSPIN_LOCK *Lock, KIRQL *OldIrql)
 {
     if (*(volatile uint64_t *)Lock) {
@@ -116,6 +124,8 @@ static SID WellKnown[8];
 PSID SeCreatorOwnerSid = &WellKnown[0], SeCreatorGroupSid = &WellKnown[1], SeOwnerRightsSid = &WellKnown[2];
 PSID SeWorldSid = &WellKnown[3], SeLocalSystemSid = &WellKnown[4], SeAliasAdminsSid = &WellKnown[5];
 PSID SePrincipalSelfSid = &WellKnown[6], SeRestrictedCodeSid = &WellKnown[7];
+static uint8_t Packages[2][16];
+PSID SeAllAppPackagesSid = Packages[0], SeAllRestrictedAppPackagesSid = Packages[1];
 
 void FuzzInitWellKnownSids(void)
 {
@@ -138,5 +148,11 @@ void FuzzInitWellKnownSids(void)
     *RtlSubAuthoritySid(SePrincipalSelfSid, 0) = 10;
     RtlInitializeSid(SeRestrictedCodeSid, &Nt, 1);
     *RtlSubAuthoritySid(SeRestrictedCodeSid, 0) = 12;
+    static const SID_IDENTIFIER_AUTHORITY Package = SECURITY_APP_PACKAGE_AUTHORITY;
+    for (int i = 0; i < 2; i++) {
+        RtlInitializeSid(Packages[i], &Package, 2);
+        *RtlSubAuthoritySid(Packages[i], 0) = SECURITY_APP_PACKAGE_BASE_RID;
+        *RtlSubAuthoritySid(Packages[i], 1) = 1 + i;
+    }
 }
 

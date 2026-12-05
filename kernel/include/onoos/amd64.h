@@ -34,6 +34,30 @@
 #define CR4_SMEP        (1ULL << 20)
 #define CR4_SMAP        (1ULL << 21)
 #define CR4_UMIP        (1ULL << 11)
+#define CR4_CET         (1ULL << 23)   // control-flow enforcement (needs CR0.WP)
+
+// Control-flow enforcement technology (CET): Intel SDM vol. 1, chapter 17,
+// and vol. 3A, "Control-flow Enforcement Technology". U_CET / S_CET hold the
+// user / supervisor controls; PLn_SSP the shadow stack pointer that a
+// transition to privilege level n loads (PL3_SSP: the user SSP while the
+// processor is in the kernel).
+#define MSR_U_CET           0x000006A0u
+#define MSR_S_CET           0x000006A2u
+#define MSR_PL0_SSP         0x000006A4u
+#define MSR_PL3_SSP         0x000006A7u
+#define CET_SH_STK_EN       (1ULL << 0)    // shadow stack
+#define CET_WR_SHSTK_EN     (1ULL << 1)    // WRSS allowed (never set by OnoOS)
+#define CET_ENDBR_EN        (1ULL << 2)    // indirect branch tracking
+#define CET_NO_TRACK_EN     (1ULL << 4)    // honour the NOTRACK prefix (never set by OnoOS)
+// CPUID.(EAX=7,ECX=0)
+#define CPUID7_ECX_CET_SS   (1u << 7)
+#define CPUID7_EDX_CET_IBT  (1u << 20)
+// #CP error codes
+#define CP_NEAR_RET         1
+#define CP_FAR_RET_IRET     2
+#define CP_ENDBRANCH        3
+#define CP_RSTORSSP         4
+#define CP_SETSSBSY         5
 
 #define RFLAGS_IF       (1ULL << 9)
 #define RFLAGS_AC       (1ULL << 18)

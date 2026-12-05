@@ -115,6 +115,27 @@ static void *Directory(uint8_t *Image, unsigned Index, uint32_t *Size)
     return Image + Dir->VirtualAddress;
 }
 
+// True if the image is marked compatible with CET shadow stacks
+// (PE_DLLCHAR_EX_CET_COMPAT in its debug directory, set by /CETCOMPAT).
+bool MiImageIsCetCompatible(uint8_t *Image, uint64_t SizeOfImage)
+{
+    uint32_t Size = 0;
+    const uint8_t *Dir = Directory(Image, PE_DIR_DEBUG, &Size);
+    if (!Dir || (uint64_t)(Dir - Image) > SizeOfImage || Size > SizeOfImage - (uint64_t)(Dir - Image))
+        return false;
+    for (uint32_t Offset = 0; Offset + PE_DEBUG_DIRECTORY_SIZE <= Size; Offset += PE_DEBUG_DIRECTORY_SIZE) {
+        uint32_t Type, DataSize, Rva, Flags;
+        memcpy(&Type, Dir + Offset + 12, 4);
+        memcpy(&DataSize, Dir + Offset + 16, 4);
+        memcpy(&Rva, Dir + Offset + 20, 4);
+        if (Type != PE_DEBUG_TYPE_EX_DLLCHARACTERISTICS || DataSize < 4 || !Rva || Rva > SizeOfImage - 4)
+            continue;
+        memcpy(&Flags, Image + Rva, 4);
+        return Flags & PE_DLLCHAR_EX_CET_COMPAT;
+    }
+    return false;
+}
+
 NTSTATUS MiRelocateImage(uint8_t *Image, uint64_t SizeOfImage, uint64_t NewBase)
 {
     PE_NT_HEADERS64 *Nt = (PE_NT_HEADERS64 *)(Image + ((PE_DOS_HEADER *)Image)->PeHeaderOffset);

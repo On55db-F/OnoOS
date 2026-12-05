@@ -11,9 +11,11 @@
     .text
     .p2align 4
 DrvGuardDispatchNop:
+    endbr64
     jmp     *%rax
     .p2align 4
 DrvGuardCheckNop:
+    endbr64
     ret
 
     .data

@@ -24,6 +24,7 @@ option(ONOOS_REQUIRE_SECURE_BOOT
 
 add_executable(onoshim
     uefi/shim.c
+    uefi/bootpolicy.c
     uefi/crenv.c
     ${CMAKE_SOURCE_DIR}/kernel/rtl/string.c
     ${CMAKE_SOURCE_DIR}/kernel/rtl/imgverify.c
@@ -53,6 +54,7 @@ endif()
 add_executable(osloader
     uefi/osloader.c
     uefi/volunlock.c
+    uefi/bootpolicy.c
     uefi/crenv.c
     ${CMAKE_SOURCE_DIR}/kernel/rtl/string.c
     ${CMAKE_SOURCE_DIR}/kernel/rtl/imgverify.c

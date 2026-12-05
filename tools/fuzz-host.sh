@@ -50,10 +50,11 @@ build() {   # target sources...
     "$CC" $SAN -fsanitize=fuzzer "${objs[@]}" -o "$OUT/$target"
 }
 
-build fuzz_security tests/fuzz/fuzz_security.c tests/fuzz/host_stubs.c \
-    kernel/se/access.c kernel/se/sd.c dll/ntdll/rtlsec.c
-build fuzz_rtlsec tests/fuzz/fuzz_rtlsec.c tests/fuzz/host_stubs.c \
-    kernel/se/access.c kernel/se/sd.c dll/ntdll/rtlsec.c
+SE_SOURCES="kernel/se/access.c kernel/se/sd.c kernel/se/condexpr.c kernel/se/claims.c dll/ntdll/rtlsec.c"
+build fuzz_security tests/fuzz/fuzz_security.c tests/fuzz/host_stubs.c $SE_SOURCES
+build fuzz_rtlsec tests/fuzz/fuzz_rtlsec.c tests/fuzz/host_stubs.c $SE_SOURCES
+# Conditional expressions, token security attributes, resource attributes.
+build fuzz_condexpr tests/fuzz/fuzz_condexpr.c tests/fuzz/host_stubs.c $SE_SOURCES
 
 # Image signature verifier, with the real crypto provider.
 "$CC" $COMMON -fsanitize=fuzzer-no-link -Wno-unused-parameter -c tools/common/crenv_host.c -o "$OUT/crenv_host.o"
@@ -63,23 +64,31 @@ build_crypto() {   # target sources...
     for src in "$@"; do
         local obj="$OUT/$(echo "$src" | tr '/' '_').o"
         "$CC" $KFLAGS -DONOOS_CRYPTO_SIGNING -DMLD_CONFIG_FILE='"onoos_mldsa_config.h"' \
-            -DMLK_CONFIG_FILE='"onoos_mlkem_config.h"' -Ikernel/crypto -Ithird_party/mldsa-native/mldsa \
+            -DMLK_CONFIG_FILE='"onoos_mlkem_config.h"' -Ilib/crypto -Ithird_party/mldsa-native/mldsa \
             -Ithird_party/mlkem-native/mlkem -Ithird_party/monocypher/src -c "$src" -o "$obj"
         objs+=("$obj")
     done
     "$CC" $SAN -fsanitize=fuzzer "${objs[@]}" -o "$OUT/$target"
 }
-build_crypto fuzz_imgsig tests/fuzz/fuzz_imgsig.c kernel/rtl/imgverify.c kernel/crypto/crcore.c \
-    kernel/crypto/crpk.c kernel/crypto/craes.c kernel/crypto/mldsa.c kernel/crypto/mlkem.c \
-    kernel/rtl/sha2.c kernel/rtl/ed25519.c third_party/monocypher/src/monocypher.c
+build_crypto fuzz_imgsig tests/fuzz/fuzz_imgsig.c kernel/rtl/imgverify.c lib/crypto/crcore.c \
+    lib/crypto/crpk.c lib/crypto/craes.c lib/crypto/crhbs.c lib/crypto/crmeasure.c lib/crypto/crhash.c lib/crypto/craead.c lib/crypto/mldsa.c lib/crypto/mlkem.c \
+    lib/crypto/sha2.c lib/crypto/ed25519.c third_party/monocypher/src/monocypher.c
 # Encrypted volume header parser and unlock (key file and recovery slots).
-build_crypto fuzz_volhdr tests/fuzz/fuzz_volhdr.c kernel/crypto/crvol.c kernel/crypto/crcore.c \
-    kernel/crypto/crpk.c kernel/crypto/craes.c kernel/crypto/mldsa.c kernel/crypto/mlkem.c \
-    kernel/rtl/sha2.c kernel/rtl/ed25519.c third_party/monocypher/src/monocypher.c
+build_crypto fuzz_volhdr tests/fuzz/fuzz_volhdr.c kernel/crypto/crvol.c lib/crypto/crcore.c \
+    lib/crypto/crpk.c lib/crypto/craes.c lib/crypto/crhbs.c lib/crypto/crmeasure.c lib/crypto/crhash.c lib/crypto/craead.c lib/crypto/mldsa.c lib/crypto/mlkem.c \
+    lib/crypto/sha2.c lib/crypto/ed25519.c third_party/monocypher/src/monocypher.c
+# Hash-based signature verifiers (HSS/LMS, XMSS).
+build_crypto fuzz_hbs tests/fuzz/fuzz_hbs.c lib/crypto/crcore.c lib/crypto/crpk.c lib/crypto/craes.c \
+    lib/crypto/crhbs.c lib/crypto/crmeasure.c lib/crypto/crhash.c lib/crypto/craead.c lib/crypto/mldsa.c lib/crypto/mlkem.c lib/crypto/sha2.c lib/crypto/ed25519.c \
+    third_party/monocypher/src/monocypher.c
+# TLS 1.3 (OnoTLS): ClientHello/ServerHello, record layer, DER parsers.
+build_crypto fuzz_tls tests/fuzz/fuzz_tls.c lib/tls/tls13.c lib/tls/tlsder.c lib/crypto/crcore.c lib/crypto/crpk.c \
+    lib/crypto/craes.c lib/crypto/crhbs.c lib/crypto/crhash.c lib/crypto/craead.c lib/crypto/mldsa.c lib/crypto/mlkem.c \
+    lib/crypto/sha2.c lib/crypto/ed25519.c third_party/monocypher/src/monocypher.c
 
 if [ "$SECONDS_PER_TARGET" = 0 ]; then echo "fuzz-host: built in $OUT"; exit 0; fi
 
-TARGETS="fuzz_security fuzz_rtlsec fuzz_imgsig fuzz_volhdr"
+TARGETS="fuzz_security fuzz_rtlsec fuzz_condexpr fuzz_imgsig fuzz_volhdr fuzz_hbs fuzz_tls"
 CORPUS="$PWD/tests/fuzz/corpus"
 export ASAN_OPTIONS=detect_leaks=1:abort_on_error=0
 

@@ -31,6 +31,13 @@
 //      restricting SIDs in place of the user and groups; only what both
 //      checks grant is granted. A write-restricted token makes the second
 //      check for the write rights only.
+//   8. AppContainer tokens: one more pass with only the package SID, ALL
+//      APPLICATION PACKAGES (S-1-15-2-1, and S-1-15-2-2) and the enabled
+//      capabilities (se/appcontainer.c); a NULL DACL grants nothing there.
+//   9. Callback ACEs ([MS-DTYP] 2.4.4.17): a conditional ACE whose SID
+//      matches applies when its expression (se/condexpr.c) is TRUE for an
+//      allow ACE, not FALSE for a deny ACE. Expressions see the token's
+//      security attributes and the object's resource attributes.
 //
 // Object types (NtAccessCheckByType): the caller describes the object as a
 // tree of GUIDs (the object, its property sets, their properties). An
@@ -50,15 +57,30 @@
 // no-write-up's.
 
 #include <onoos/se.h>
+#include "sep.h"
 
 #define ACE_AT(Acl, Off) ((ACE_HEADER *)((uint8_t *)(Acl) + (Off)))
 #define ACCESS_TAG POOL_TAG('S', 'e', 'A', 'c')
 
+// The passes of the check: the user and groups, then (restricted tokens)
+// the restricting SIDs, then (AppContainer tokens) the container.
+typedef enum { PASS_NORMAL, PASS_RESTRICTED, PASS_APPCONTAINER } SEP_PASS;
+
 // Token lock held. Deny: the SID may also match a deny-only group.
-// Restricted: match the restricting SIDs instead of the user and groups.
-static bool SidInToken(TOKEN *Token, PSID Sid, bool Deny, bool Restricted)
+static bool SidInToken(TOKEN *Token, PSID Sid, bool Deny, SEP_PASS Pass)
 {
-    if (Restricted) {
+    if (Pass == PASS_APPCONTAINER) {
+        // The package SID, every package (S-1-15-2-1, S-1-15-2-2) and the
+        // enabled capabilities; never the user or its groups.
+        if (RtlEqualSid(Token->AppContainerSid, Sid) || RtlEqualSid(Sid, SeAllAppPackagesSid) ||
+            RtlEqualSid(Sid, SeAllRestrictedAppPackagesSid))
+            return true;
+        for (uint32_t i = 0; i < Token->CapabilityCount; i++)
+            if ((Token->Capabilities[i].Attributes & SE_GROUP_ENABLED) && RtlEqualSid(Token->Capabilities[i].Sid, Sid))
+                return true;
+        return false;
+    }
+    if (Pass == PASS_RESTRICTED) {
         for (uint32_t i = 0; i < Token->RestrictedSidCount; i++)
             if (RtlEqualSid(Token->RestrictedSids[i].Sid, Sid))
                 return true;
@@ -76,6 +98,11 @@ static bool SidInToken(TOKEN *Token, PSID Sid, bool Deny, bool Restricted)
             return true;
     }
     return false;
+}
+
+bool SepSidInTokenPass(TOKEN *Token, PSID Sid, bool Deny, int Pass)
+{
+    return SidInToken(Token, Sid, Deny, (SEP_PASS)Pass);
 }
 
 // Token lock held.
@@ -180,12 +207,14 @@ static ACCESS_MASK IntegrityDenied(PSECURITY_DESCRIPTOR Sd, TOKEN *Token, const 
 
 static bool IsAllowType(uint8_t Type)
 {
-    return Type == ACCESS_ALLOWED_ACE_TYPE || Type == ACCESS_ALLOWED_OBJECT_ACE_TYPE;
+    return Type == ACCESS_ALLOWED_ACE_TYPE || Type == ACCESS_ALLOWED_OBJECT_ACE_TYPE ||
+           Type == ACCESS_ALLOWED_CALLBACK_ACE_TYPE || Type == ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE;
 }
 
 static bool IsDenyType(uint8_t Type)
 {
-    return Type == ACCESS_DENIED_ACE_TYPE || Type == ACCESS_DENIED_OBJECT_ACE_TYPE;
+    return Type == ACCESS_DENIED_ACE_TYPE || Type == ACCESS_DENIED_OBJECT_ACE_TYPE ||
+           Type == ACCESS_DENIED_CALLBACK_ACE_TYPE || Type == ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE;
 }
 
 static bool DaclHasOwnerRights(ACL *Dacl)
@@ -208,6 +237,7 @@ typedef struct {
     PSID Owner;
     PSID PrincipalSelf;                 // may be NULL
     ACL *Dacl;                          // NULL: no DACL or NULL DACL
+    ACL *Sacl;                          // resource attributes for conditional ACEs, or NULL
     const SE_OBJECT_TYPE_NODE *Nodes;   // NULL: a single node without a GUID
     uint32_t Count;
     const GENERIC_MAPPING *Mapping;
@@ -315,18 +345,19 @@ static bool AllDecided(const SEP_CHECK *C)
     return true;
 }
 
-// One pass over the DACL with the user and groups (Restricted false) or the
-// restricting SIDs (true). Wanted: mapped rights still to be decided, without
+// One pass over the DACL with the user and groups, the restricting SIDs or
+// the AppContainer (Pass). Wanted: mapped rights still to be decided, without
 // MAXIMUM_ALLOWED and ACCESS_SYSTEM_SECURITY. Leaves in C->Have what the pass
 // grants and in C->Failed whether it denies the request, per node.
-static void EvaluatePass(SEP_CHECK *C, ACCESS_MASK Wanted, bool Restricted, uint32_t *PrivilegesUsed)
+static void EvaluatePass(SEP_CHECK *C, ACCESS_MASK Wanted, SEP_PASS Pass, uint32_t *PrivilegesUsed)
 {
     TOKEN *Token = C->Token;
     ACCESS_MASK Implicit = 0;
-    bool IsOwner = C->Owner && SidInToken(Token, C->Owner, false, Restricted);
+    bool IsOwner = C->Owner && SidInToken(Token, C->Owner, false, Pass);
     if (IsOwner && !(C->Dacl && DaclHasOwnerRights(C->Dacl)))
         Implicit |= READ_CONTROL | WRITE_DAC;
-    if (((Wanted & WRITE_OWNER) || C->Maximum) && PrivilegeEnabledLocked(Token, SE_TAKE_OWNERSHIP_PRIVILEGE)) {
+    if (Pass == PASS_NORMAL && ((Wanted & WRITE_OWNER) || C->Maximum) &&
+        PrivilegeEnabledLocked(Token, SE_TAKE_OWNERSHIP_PRIVILEGE)) {
         Implicit |= WRITE_OWNER;
         if (PrivilegesUsed && (Wanted & WRITE_OWNER))
             *PrivilegesUsed |= SE_USED_TAKE_OWNERSHIP_PRIVILEGE;
@@ -340,6 +371,8 @@ static void EvaluatePass(SEP_CHECK *C, ACCESS_MASK Wanted, bool Restricted, uint
         C->Failed[i] = false;
     }
 
+    if (!C->Dacl && Pass == PASS_APPCONTAINER)
+        goto Finish;                            // OnoOS: a NULL DACL opens nothing to a container
     if (!C->Dacl) {
         for (uint32_t i = 0; i < C->Count; i++) {
             C->Have[i] = (C->Maximum ? C->Mapping->GenericAll | Wanted : Wanted) & ~C->Forbidden;
@@ -350,7 +383,7 @@ static void EvaluatePass(SEP_CHECK *C, ACCESS_MASK Wanted, bool Restricted, uint
 
     ACL *Dacl = C->Dacl;
     uint32_t Off = sizeof(ACL);
-    for (uint16_t a = 0; a < Dacl->AceCount; a++, Off += ACE_AT(Dacl, Off)->AceSize) {
+    for (uint16_t a = 0; Dacl && a < Dacl->AceCount; a++, Off += ACE_AT(Dacl, Off)->AceSize) {
         if (!C->Maximum && AllDecided(C))
             break;
         ACE_HEADER *H = ACE_AT(Dacl, Off);
@@ -358,7 +391,7 @@ static void EvaluatePass(SEP_CHECK *C, ACCESS_MASK Wanted, bool Restricted, uint
             continue;
         bool Deny = IsDenyType(H->AceType);
         if (!Deny && !IsAllowType(H->AceType))
-            continue;                               // callback ACEs and others: not supported
+            continue;                               // audit, label and other ACEs
 
         // Which nodes the ACE is about.
         int32_t Node = -1;
@@ -371,11 +404,22 @@ static void EvaluatePass(SEP_CHECK *C, ACCESS_MASK Wanted, bool Restricted, uint
         if (RtlEqualSid(Sid, SeOwnerRightsSid))
             Match = IsOwner;
         else if (RtlEqualSid(Sid, SePrincipalSelfSid))
-            Match = C->PrincipalSelf && SidInToken(Token, C->PrincipalSelf, Deny, Restricted);
+            Match = C->PrincipalSelf && SidInToken(Token, C->PrincipalSelf, Deny, Pass);
         else
-            Match = SidInToken(Token, Sid, Deny, Restricted);
+            Match = SidInToken(Token, Sid, Deny, Pass);
         if (!Match)
             continue;
+        if (RtlIsCallbackAceType(H->AceType)) {
+            // A conditional ACE applies when its expression is TRUE (allow)
+            // or not FALSE (deny). Opaque callback data is UNKNOWN: such an
+            // allow ACE never applies, such a deny ACE always does.
+            uint32_t Length;
+            const uint8_t *Data = RtlAceApplicationData(H, &Length);
+            SEP_COND_ENV Env = { Token, Token->Claims, C->Sacl, (int)Pass, Deny };
+            SEP_COND R = SepEvaluateCondition(Data, Length, &Env);
+            if (Deny ? R == SEP_COND_FALSE : R != SEP_COND_TRUE)
+                continue;
+        }
         // MAXIMUM_ALLOWED and ACCESS_SYSTEM_SECURITY are never granted by
         // an ACE (the latter needs SeSecurityPrivilege, checked earlier).
         // Found by tests/fuzz/fuzz_security: a DACL ACE listing them gave
@@ -402,6 +446,7 @@ static void EvaluatePass(SEP_CHECK *C, ACCESS_MASK Wanted, bool Restricted, uint
         }
     }
 
+Finish:
     if (C->Maximum)
         for (uint32_t i = 0; i < C->Count; i++)
             C->Have[i] = C->Allowed[i] & ~C->Forbidden;
@@ -496,6 +541,9 @@ NTSTATUS SeAccessCheckByType(PSECURITY_DESCRIPTOR Sd, PSID PrincipalSelf, TOKEN 
     if (!Present)
         C.Dacl = NULL;
     RtlGetOwnerSecurityDescriptor(Sd, &C.Owner, &Defaulted);
+    RtlGetSaclSecurityDescriptor(Sd, &Present, &C.Sacl, &Defaulted);
+    if (!Present)
+        C.Sacl = NULL;
 
     KIRQL Old;
     KeAcquireSpinLock(&Token->Lock, &Old);
@@ -520,21 +568,30 @@ NTSTATUS SeAccessCheckByType(PSECURITY_DESCRIPTOR Sd, PSID PrincipalSelf, TOKEN 
         AllDenied = true;
 
     if (!AllDenied) {
-        EvaluatePass(&C, Wanted, false, PrivilegesUsed);
-        if (Token->RestrictedSidCount) {
-            // Second pass with the restricting SIDs; a write-restricted
-            // token only checks its write rights there.
-            bool WriteOnly = Token->TokenFlags & SEP_TOKEN_WRITE_RESTRICTED;
-            ACCESS_MASK Checked = WriteOnly ? WriteRights(Mapping) : ~(ACCESS_MASK)0;
+        EvaluatePass(&C, Wanted, PASS_NORMAL, PrivilegesUsed);
+        // Further passes (restricting SIDs, then the AppContainer): each
+        // may only take rights away. A write-restricted token only checks
+        // its write rights against its restricting SIDs.
+        bool Restricted = Token->RestrictedSidCount != 0, Container = Token->AppContainerSid != NULL;
+        if (Restricted || Container) {
             memcpy(FirstHave, C.Have, Count * sizeof(ACCESS_MASK));
             memcpy(FirstFailed, C.Failed, Count * sizeof(bool));
-            if (Maximum || (Wanted & Checked)) {
-                EvaluatePass(&C, Wanted & Checked, true, NULL);
+            for (int p = 0; p < 2; p++) {
+                SEP_PASS Pass = p == 0 ? PASS_RESTRICTED : PASS_APPCONTAINER;
+                if ((Pass == PASS_RESTRICTED && !Restricted) || (Pass == PASS_APPCONTAINER && !Container))
+                    continue;
+                bool WriteOnly = Pass == PASS_RESTRICTED && (Token->TokenFlags & SEP_TOKEN_WRITE_RESTRICTED);
+                ACCESS_MASK Checked = WriteOnly ? WriteRights(Mapping) : ~(ACCESS_MASK)0;
+                if (!Maximum && !(Wanted & Checked))
+                    continue;
+                EvaluatePass(&C, Wanted & Checked, Pass, NULL);
                 for (uint32_t i = 0; i < Count; i++) {
-                    C.Have[i] = FirstHave[i] & (C.Have[i] | ~Checked);
-                    C.Failed[i] = FirstFailed[i] || C.Failed[i];
+                    FirstHave[i] &= C.Have[i] | ~Checked;
+                    FirstFailed[i] = FirstFailed[i] || C.Failed[i];
                 }
             }
+            memcpy(C.Have, FirstHave, Count * sizeof(ACCESS_MASK));
+            memcpy(C.Failed, FirstFailed, Count * sizeof(bool));
         }
     }
     KeReleaseSpinLock(&Token->Lock, Old);

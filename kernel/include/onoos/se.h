@@ -64,12 +64,22 @@ typedef struct TOKEN {
     // points back without one.
     struct TOKEN *LinkedToken;
     bool LinkHeld;                      // LinkedToken is referenced by this token
+    // AppContainer (lowbox) tokens: the package SID and the capabilities,
+    // in Storage; never change after creation.
+    PSID AppContainerSid;               // S-1-15-2-*, or NULL
+    uint32_t AppContainerNumber;        // per-boot number of the package, 0 if none
+    uint32_t CapabilityCount;
+    SID_AND_ATTRIBUTES *Capabilities;   // S-1-15-3-*
+    // Security attributes (claims) seen by conditional ACEs: a shared,
+    // immutable, counted block (se/claims.c), swapped under Lock, or NULL.
+    struct SEP_CLAIMS *Claims;
 } TOKEN;
 
 #define SEP_TOKEN_WRITE_RESTRICTED  0x1u
 #define SEP_TOKEN_SANDBOX_INERT     0x2u
 #define SEP_TOKEN_LUA               0x4u
 #define SEP_TOKEN_FILTERED          0x8u    // made by NtFilterToken
+#define SEP_TOKEN_LOWBOX            0x10u   // AppContainer token (NtCreateLowBoxToken)
 
 // Describes a token to build (SepCreateToken). SIDs are copied.
 typedef struct {
@@ -93,6 +103,10 @@ typedef struct {
     LUID OriginatingLogonSession;
     bool HaveSource;                    // Source below replaces SourceName
     TOKEN_SOURCE Source;
+    PSID AppContainerSid;               // NULL: not an AppContainer token
+    uint32_t AppContainerNumber;
+    uint32_t CapabilityCount;
+    const SID_AND_ATTRIBUTES *Capabilities;
 } SE_TOKEN_TEMPLATE;
 
 extern OBJECT_TYPE *SeTokenObjectType;
@@ -105,6 +119,7 @@ extern PSID SeAliasAdminsSid, SeAliasUsersSid, SeAliasGuestsSid;
 extern PSID SeUntrustedMandatorySid, SeLowMandatorySid, SeMediumMandatorySid, SeHighMandatorySid;
 extern PSID SeSystemMandatorySid;
 extern PSID SePrincipalSelfSid, SeAnonymousLogonSid, SeRestrictedCodeSid;
+extern PSID SeAllAppPackagesSid, SeAllRestrictedAppPackagesSid;   // S-1-15-2-1, S-1-15-2-2
 
 // Creates the token type, the system token and the namespace security.
 // Called once, after ObInitSystem.
@@ -150,6 +165,30 @@ NTSTATUS SeLinkTokens(TOKEN *Full, TOKEN *Limited);
 bool SeTokenIsSubset(TOKEN *Small, TOKEN *Large);
 // The token linked to Token, referenced, or NULL.
 TOKEN *SeReferenceLinkedToken(TOKEN *Token);
+
+// --- AppContainers -------------------------------------------------------------
+
+// A package SID (S-1-15-2-X..., not one of the two "all packages" SIDs) and
+// a capability SID (S-1-15-3-X...).
+bool SeIsAppContainerSid(PSID Sid);
+bool SeIsCapabilitySid(PSID Sid);
+// NtCreateLowBoxToken: a copy of Existing that runs inside the AppContainer
+// Package with the given capabilities: low integrity (never above
+// Existing's), only the privileges of a standard user's lowbox
+// (SeChangeNotify, SeIncreaseWorkingSet, SeShutdown, SeUndock, SeTimeZone),
+// and a second access check pass with the package SID, ALL APPLICATION
+// PACKAGES and the capabilities. An AppContainer token can only make a
+// token for the same package with a subset of its capabilities. Same type
+// and level as Existing. At most SE_MAX_CAPABILITIES capabilities.
+#define SE_MAX_CAPABILITIES 64u
+NTSTATUS SeCreateLowBoxToken(TOKEN *Existing, PSID Package, uint32_t CapabilityCount,
+                             const SID_AND_ATTRIBUTES *Capabilities, TOKEN **NewToken);
+bool SeTokenIsAppContainer(TOKEN *Token);
+// Copies the package SID of an AppContainer token; false if Token is not one.
+bool SeQueryAppContainerSid(TOKEN *Token, uint8_t Sid[SECURITY_MAX_SID_SIZE]);
+// The per-boot number of the token's package (the same for every token of
+// one package), 0 if Token is not an AppContainer token.
+uint32_t SeQueryAppContainerNumber(TOKEN *Token);
 
 // --- Logon sessions ----------------------------------------------------------
 
@@ -197,12 +236,48 @@ typedef struct {
     PETHREAD_OPAQUE Thread;
     TOKEN *Previous;                    // referenced while the scope is active
     bool PreviousEffectiveOnly;
+    bool PreviousDynamic;
+    SECURITY_IMPERSONATION_LEVEL PreviousLevel;
     bool Active;
 } SE_IMPERSONATION_SCOPE;
 NTSTATUS SeBeginImpersonation(SE_IMPERSONATION_SCOPE *Scope, TOKEN *Client, KPROCESSOR_MODE Mode);
 void SeEndImpersonation(SE_IMPERSONATION_SCOPE *Scope);
 #define SE_SCOPED_IMPERSONATION(Name) \
     SE_IMPERSONATION_SCOPE Name __attribute__((cleanup(SeEndImpersonation))) = { 0 }
+
+// --- Client security contexts (servers: ports, NtImpersonateThread) -------------
+//
+// What a server may later impersonate of a client, from the client's
+// SECURITY_QUALITY_OF_SERVICE (Microsoft Learn "SECURITY_QUALITY_OF_SERVICE",
+// "Client Impersonation", SeCreateClientSecurity):
+//   - static tracking: a copy of the client's effective token at the
+//     requested level is taken now; later changes on the client side are
+//     not seen;
+//   - dynamic tracking: the context follows the client thread; every
+//     impersonation uses the token the client acts with at that moment
+//     (its own live token object, so privileges it enables or disables
+//     later are seen), never above the requested level nor above the
+//     client's own impersonation level. EffectiveOnly needs a copy without
+//     what is disabled, so it always tracks statically.
+// The rules on what the server may impersonate (SeImpersonateClient) apply
+// at each impersonation.
+typedef struct {
+    SECURITY_IMPERSONATION_LEVEL Level; // requested
+    bool Dynamic;
+    bool EffectiveOnly;
+    PETHREAD_OPAQUE ClientThread;       // dynamic: referenced
+    TOKEN *Token;                       // static: referenced copy
+} SE_CLIENT_CONTEXT;
+NTSTATUS SeCreateClientSecurity(PETHREAD_OPAQUE ClientThread, const SECURITY_QUALITY_OF_SERVICE *Qos,
+                                SE_CLIENT_CONTEXT *Context);
+void SeDeleteClientSecurity(SE_CLIENT_CONTEXT *Context);
+// Server starts impersonating the client.
+NTSTATUS SeImpersonateClientEx(SE_CLIENT_CONTEXT *Context, PETHREAD_OPAQUE Server, KPROCESSOR_MODE Mode);
+// The same as a scope on the current thread (see SE_SCOPED_IMPERSONATION).
+NTSTATUS SeBeginClientImpersonation(SE_IMPERSONATION_SCOPE *Scope, SE_CLIENT_CONTEXT *Context, KPROCESSOR_MODE Mode);
+// The thread's impersonation token (referenced, or NULL), the level it acts
+// at and whether it is a client's live token (dynamic tracking).
+TOKEN *SeReferenceThreadTokenEx(PETHREAD_OPAQUE Thread, SECURITY_IMPERSONATION_LEVEL *Level, bool *Dynamic);
 // The anonymous logon token (S-1-5-7), referenced.
 TOKEN *SeReferenceAnonymousToken(void);
 // Integrity RID of the token (SECURITY_MANDATORY_*_RID).
@@ -259,6 +334,19 @@ NTSTATUS SeSetSecurityDescriptorInfo(PSECURITY_DESCRIPTOR ObjectDescriptor, SECU
                                      PSECURITY_DESCRIPTOR ModificationDescriptor, TOKEN *Token,
                                      const GENERIC_MAPPING *GenericMapping, KPROCESSOR_MODE Mode,
                                      PSECURITY_DESCRIPTOR *Result);
+// Auto-inheritance: a new descriptor for a child whose parent's descriptor
+// is (now) ParentDescriptor. The child's own ACEs (not INHERITED_ACE) are
+// kept, first; its inherited ones are replaced by what the parent passes on
+// now. Only DACLs / SACLs that take part in auto-inheritance
+// (SE_DACL_AUTO_INHERITED / SE_SACL_AUTO_INHERITED) are recomputed, or with
+// Force every unprotected DACL; protected ones never change. A child with
+// nothing to recompute gets its own descriptor back, referenced.
+NTSTATUS SeComputeInheritedSecurity(PSECURITY_DESCRIPTOR ParentDescriptor, PSECURITY_DESCRIPTOR ChildDescriptor,
+                                    bool IsContainer, bool Force, const GENERIC_MAPPING *GenericMapping,
+                                    PSECURITY_DESCRIPTOR *NewDescriptor);
+// Same bytes (two counted descriptors, or NULL).
+bool SeSameSecurityDescriptor(PSECURITY_DESCRIPTOR A, PSECURITY_DESCRIPTOR B);
+
 // Rights needed to query or change the given parts of a descriptor.
 ACCESS_MASK SeQuerySecurityAccessMask(SECURITY_INFORMATION Information);
 ACCESS_MASK SeSetSecurityAccessMask(SECURITY_INFORMATION Information);
@@ -307,6 +395,11 @@ NTSTATUS SeAccessCheckByType(PSECURITY_DESCRIPTOR SecurityDescriptor, PSID Princ
 PSECURITY_DESCRIPTOR ObGetObjectSecurity(void *Object);
 // Replaces the object's descriptor; takes over the caller's reference.
 void ObSetObjectSecurity(void *Object, PSECURITY_DESCRIPTOR NewDescriptor);
+// NtSetSecurityObject's work: applies Modification (SeSetSecurityDescriptorInfo),
+// re-merges the object's inherited ACEs with its directory's descriptor and,
+// for a directory, pushes the change down to every auto-inherited child.
+NTSTATUS ObSetSecurityObjectEx(void *Object, SECURITY_INFORMATION Information, PSECURITY_DESCRIPTOR Modification,
+                               TOKEN *Subject, KPROCESSOR_MODE Mode);
 // Gives Object its final descriptor (explicit one from creation, else
 // inherited/default) as created by Token's owner. Done by ObInsertObject;
 // call it for objects that are never inserted (processes, threads, tokens).

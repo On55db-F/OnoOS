@@ -20,6 +20,7 @@ NTSTATUS MiRelocateImage(uint8_t *Image, uint64_t SizeOfImage, uint64_t NewBase)
 NTSTATUS MiEnumerateImports(uint8_t *Image, uint64_t SizeOfImage,
                             NTSTATUS (*Callback)(void *Context, const char *DllName), void *Context);
 uint32_t MiFindExportRva(uint8_t *Image, uint64_t SizeOfImage, const char *Name);
+bool MiImageIsCetCompatible(uint8_t *Image, uint64_t SizeOfImage);
 uint32_t MiSectionProtection(uint32_t Characteristics, const char *ImageName);
 
 #endif

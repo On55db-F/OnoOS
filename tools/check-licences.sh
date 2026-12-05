@@ -15,7 +15,7 @@ fail() { echo "check-licences: $*" >&2; status=1; }
 
 expected_licence() {
     case "$1" in
-        dll/*|include/*) echo "LGPL-2.1-or-later" ;;
+        dll/*|include/*|lib/*) echo "LGPL-2.1-or-later" ;;
         third_party/*)   echo "" ;;               # own licence, see LICENSING.md
         docs/*|*.md)     echo "CC-BY-SA-4.0" ;;
         *)               echo "GPL-2.0-or-later" ;;
@@ -37,8 +37,14 @@ while IFS= read -r -d '' file; do
     elif [ "$got" != "$want" ]; then
         fail "$file: licence $got, but files in this directory must be $want"
     fi
-    if [[ "$file" == dll/* ]] && grep -Eq '#\s*include\s*[<"](\.\./)*kernel/' "$file"; then
-        fail "$file: DLL code must not include kernel-internal headers"
+    if [[ "$file" == dll/* || "$file" == lib/* ]]; then
+        if grep -Eq '#\s*include\s*[<"](\.\./)*kernel/' "$file"; then
+            fail "$file: DLL and lib/ code must not include kernel-internal headers"
+        fi
+        # <onoos/x.h> resolves to kernel/include/onoos/x.h when x.h is kernel-internal.
+        while IFS= read -r hdr; do
+            [ -f "kernel/include/onoos/$hdr" ] && fail "$file: includes kernel-internal header <onoos/$hdr>"
+        done < <(grep -Eo '#\s*include\s*[<"]onoos/[A-Za-z0-9_.]+' "$file" | sed 's|.*onoos/||' || true)
     fi
 done < <(git ls-files -z --cached --others --exclude-standard)
 

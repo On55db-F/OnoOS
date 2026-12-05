@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 OnoOS contributors
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# Host test of the crypto provider (kernel/crypto + third_party): the same
+# Host test of the crypto provider (lib/crypto + third_party): the same
 # known-answer tests the kernel runs at boot, plus sign/verify and KEM round
 # trips with fresh keys, built with ASan and UBSan.
 #   tools/crypto-test.sh [build-dir]
@@ -18,10 +18,10 @@ mkdir -p "$OUT"
     -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
     -DONOOS_CRYPTO_SIGNING \
     -DMLD_CONFIG_FILE='"onoos_mldsa_config.h"' -DMLK_CONFIG_FILE='"onoos_mlkem_config.h"' \
-    -Iinclude -Ikernel/include -Ikernel/crypto \
+    -Iinclude -Ikernel/include -Ilib/crypto \
     -Ithird_party/mldsa-native/mldsa -Ithird_party/mlkem-native/mlkem -Ithird_party/monocypher/src \
     -o "$OUT/crypto_test" \
-    tests/crypto/crypto_test.c kernel/crypto/crcore.c kernel/crypto/crpk.c kernel/crypto/craes.c kernel/crypto/crvol.c \
-    kernel/crypto/crtest.c kernel/crypto/mldsa.c kernel/crypto/mlkem.c kernel/rtl/sha2.c kernel/rtl/ed25519.c \
+    tests/crypto/crypto_test.c lib/crypto/crcore.c lib/crypto/crpk.c lib/crypto/craes.c lib/crypto/crhbs.c lib/crypto/crmeasure.c lib/crypto/crhash.c lib/crypto/craead.c kernel/crypto/crvol.c \
+    lib/crypto/crtest.c lib/crypto/mldsa.c lib/crypto/mlkem.c lib/crypto/sha2.c lib/crypto/ed25519.c \
     third_party/monocypher/src/monocypher.c tools/common/crenv_host.c
 "$OUT/crypto_test"
