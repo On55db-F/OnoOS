@@ -155,6 +155,54 @@ static NTSTATUS IdeReadSectors(ATA_PORT *Ata, uint64_t Lba, uint32_t Count, void
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS IdeWriteSectors(ATA_PORT *Ata, uint64_t Lba, uint32_t Count, const void *Buffer)
+{
+    IDE_PORT *P = (IDE_PORT *)Ata;
+    IDE_CHANNEL *C = P->Channel;
+    bool Ext = Ata->Lba48 && (Lba + Count > 0x0FFFFFFF || Count > 256);
+    if (!Ext && (Lba + Count > 0x10000000 || Count > 256))
+        return STATUS_INVALID_PARAMETER;
+
+    if (!Select(P, Ext ? 0x40 : (uint8_t)(0x40 | ((Lba >> 24) & 0x0F))))
+        return STATUS_DEVICE_NOT_READY;
+    if (Ext) {
+        Out(C, REG_COUNT, (uint8_t)(Count >> 8));
+        Out(C, REG_LBA0, (uint8_t)(Lba >> 24));
+        Out(C, REG_LBA1, (uint8_t)(Lba >> 32));
+        Out(C, REG_LBA2, (uint8_t)(Lba >> 40));
+    }
+    Out(C, REG_COUNT, (uint8_t)Count);
+    Out(C, REG_LBA0, (uint8_t)Lba);
+    Out(C, REG_LBA1, (uint8_t)(Lba >> 8));
+    Out(C, REG_LBA2, (uint8_t)(Lba >> 16));
+    Out(C, REG_COMMAND, Ext ? ATA_CMD_WRITE_SECTORS_EXT : ATA_CMD_WRITE_SECTORS);
+    Delay400ns(C);
+
+    // PIO data-out: wait for DRQ before each sector (ACS-3 PIO data-out protocol).
+    const uint8_t *Src = Buffer;
+    uint32_t Words = Ata->SectorSize / 2;
+    for (uint32_t i = 0; i < Count; i++) {
+        NTSTATUS Status = WaitData(C);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        WriteWords(C->Cmd + REG_DATA, Src, Words);
+        Src += Ata->SectorSize;
+    }
+    uint8_t S = WaitNotBusy(C, 10000000);
+    if (S == 0xFF)
+        return STATUS_IO_TIMEOUT;
+    if (S & (ATA_SR_ERR | ATA_SR_DF))
+        return STATUS_DEVICE_DATA_ERROR;
+
+    // Flush the drive's write cache.
+    Out(C, REG_COMMAND, Ext ? ATA_CMD_FLUSH_CACHE_EXT : ATA_CMD_FLUSH_CACHE);
+    Delay400ns(C);
+    S = WaitNotBusy(C, 30000000);
+    if (S == 0xFF)
+        return STATUS_IO_TIMEOUT;
+    return (S & (ATA_SR_ERR | ATA_SR_DF)) ? STATUS_DEVICE_DATA_ERROR : STATUS_SUCCESS;
+}
+
 static NTSTATUS IdePacket(ATA_PORT *Ata, const uint8_t Cdb[12], void *Buffer, uint32_t Length)
 {
     IDE_PORT *P = (IDE_PORT *)Ata;
@@ -266,6 +314,7 @@ static void StartChannel(DRIVER_OBJECT *Driver, const PCI_DEVICE *Pci, unsigned 
                         Slave ? "slave" : "master");
         P->Ata.Identify = IdeIdentify;
         P->Ata.ReadSectors = IdeReadSectors;
+        P->Ata.WriteSectors = IdeWriteSectors;
         P->Ata.Packet = IdePacket;
         P->Ata.MaxTransferBytes = 64 * 1024;
         if (!NT_SUCCESS(AtaRegisterDevice(Driver, &P->Ata, Kind == 2)))
@@ -276,6 +325,7 @@ static void StartChannel(DRIVER_OBJECT *Driver, const PCI_DEVICE *Pci, unsigned 
 NTSTATUS PciIdeDriverEntry(DRIVER_OBJECT *Driver)
 {
     Driver->MajorFunction[IRP_MJ_READ] = AtaDispatchRead;
+    Driver->MajorFunction[IRP_MJ_WRITE] = AtaDispatchWrite;
     Driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = AtaDispatchDeviceControl;
 
     unsigned Found = 0;

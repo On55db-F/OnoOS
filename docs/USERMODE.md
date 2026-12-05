@@ -14,7 +14,8 @@ Services so far:
 
 - processes and threads: `NtTerminateProcess`, `NtTerminateThread` (the current process/thread only), `NtYieldExecution`, `NtDelayExecution`;
 - memory: `NtAllocateVirtualMemory`, `NtFreeVirtualMemory`, `NtProtectVirtualMemory`, `NtQueryVirtualMemory` (`MemoryBasicInformation`);
-- sections: `NtCreateSection` (memory-backed), `NtOpenSection`, `NtMapViewOfSection`, `NtUnmapViewOfSection`, `NtQuerySection` (`SectionBasicInformation`); `NtQueryInformationProcess` (`ProcessVmCounters`);
+- sections: `NtCreateSection` (memory-backed, or on a file handle: data or `SEC_IMAGE`), `NtOpenSection`, `NtMapViewOfSection`, `NtUnmapViewOfSection`, `NtQuerySection` (`SectionBasicInformation`), `NtFlushVirtualMemory`; `NtQueryInformationProcess` (`ProcessVmCounters`);
+- files: `NtCreateFile`, `NtOpenFile` (existing files), `NtReadFile`, `NtWriteFile` (inside the file's size), `NtQueryInformationFile` (`FileBasicInformation`, `FileStandardInformation`, `FilePositionInformation`), `NtSetInformationFile` (`FilePositionInformation`), see [KERNEL.md](KERNEL.md#files);
 - objects and waits: `NtClose`, `NtDuplicateObject`, `NtWaitForSingleObject`, `NtWaitForMultipleObjects`, `NtCreateEvent`, `NtOpenEvent`, `NtSetEvent`, `NtResetEvent`, `NtClearEvent`;
 - security: `NtOpenProcessToken(Ex)`, `NtOpenThreadToken(Ex)`, `NtQueryInformationToken`, `NtSetInformationToken`, `NtAdjustTokenPrivileges`, `NtDuplicateToken`, `NtAccessCheck`, `NtPrivilegeCheck`, `NtQuerySecurityObject`, `NtSetSecurityObject` (see [SECURITY.md](SECURITY.md));
 - other: `NtDisplayString`, `NtQuerySystemTime`.
@@ -43,10 +44,11 @@ System files come from `\ONOOS\SYSTEM\` on the boot volume (`\SystemRoot\SYSTEM\
 
 ## The first process: onoinit
 
-`programs/onoinit` is a native program (subsystem `NATIVE`), the first user-mode process, in the spirit of a session manager. Today it prints through `NtDisplayString`, checks its PEB/TEB, allocates, uses, protects and frees virtual memory, shares memory between views of a named section (`NtCreateSection`, `NtOpenSection`, `NtMapViewOfSection`, copy-on-write view, `NtQuerySection`, `NtUnmapViewOfSection`), reads its memory counters (`NtQueryInformationProcess`), recurses deep enough to make its stack grow, and exits with `STATUS_SUCCESS`. The kernel then prints `OnoOS: boot complete`. If it fails, the kernel stops with a bug check, as Windows does when its session manager fails.
+`programs/onoinit` is a native program (subsystem `NATIVE`), the first user-mode process, in the spirit of a session manager. Today it prints through `NtDisplayString`, checks its PEB/TEB, allocates, uses, protects and frees virtual memory, shares memory between views of a named section (`NtCreateSection`, `NtOpenSection`, `NtMapViewOfSection`, copy-on-write view, `NtQuerySection`, `NtUnmapViewOfSection`), reads its memory counters (`NtQueryInformationProcess`), opens `NTDLL.DLL` through a file handle, reads it and maps it as an image section, checks that a running image cannot be opened for writing, and, when the I/O test disks are attached, writes a file through `NtWriteFile` and through a writable mapped view, checks that both stay coherent and flushes the view (`NtFlushVirtualMemory`), checks that a read-only handle cannot create a writable section and that the page file cannot be opened; it also recurses deep enough to make its stack grow, and exits with `STATUS_SUCCESS`. The kernel then prints `OnoOS: boot complete`. If it fails, the kernel stops with a bug check, as Windows does when its session manager fails.
 
 ## Not done yet
 
-- Loading DLLs at run time (`LdrLoadDll`, which needs file handles in user mode to create image sections), `PEB_LDR_DATA` module lists, TLS callbacks, ASLR.
+- Loading DLLs at run time (`LdrLoadDll`: the file handles and image sections it needs now exist), `PEB_LDR_DATA` module lists, TLS callbacks, ASLR.
+- Creating, growing, renaming and deleting files; drive letters (`\??\C:\...`) and relative opens.
 - `NtCreateUserProcess`/`NtCreateThreadEx`, more than one thread per process, terminating another process.
 - User-mode exception dispatch (`KiUserExceptionDispatcher`), APCs.

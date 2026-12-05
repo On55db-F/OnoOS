@@ -1,5 +1,6 @@
 # Build output
 build/
+build-fuzz/
 out/
 output-*/
 *.o
@@ -32,3 +33,9 @@ compile_commands.json
 # OS files
 .DS_Store
 Thumbs.db
+
+# Signing keys: never commit a secret key (see docs/CODE-INTEGRITY.md)
+*.key
+*.pem
+*.pfx
+*.p12

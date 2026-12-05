@@ -12,18 +12,11 @@
 // Every user pointer is accessed with MmCopyFromUser / MmCopyToUser; data
 // is captured into kernel memory before it is checked.
 
-#include <onoos/se.h>
-#include <onoos/ex.h>
-#include <onoos/mm.h>
-#include <onoos/ps.h>
-
-#define SVC_TAG        POOL_TAG('S', 'e', 'S', 'v')
-#define MAX_INFO_BYTES (64u << 10)
-#define MAX_PRIVILEGES 64u
+#include "sep.h"
 
 NTSTATUS SepSetTokenDefaultDacl(TOKEN *Token, const ACL *Dacl);
 
-static NTSTATUS ReturnHandle(HANDLE *UserHandle, HANDLE Handle)
+NTSTATUS SepReturnHandle(HANDLE *UserHandle, HANDLE Handle)
 {
     NTSTATUS Status = MmCopyToUser(UserHandle, &Handle, sizeof(Handle));
     if (!NT_SUCCESS(Status))
@@ -31,13 +24,12 @@ static NTSTATUS ReturnHandle(HANDLE *UserHandle, HANDLE Handle)
     return Status;
 }
 
-static NTSTATUS ReferenceToken(HANDLE Handle, ACCESS_MASK Access, TOKEN **Token)
+NTSTATUS SepReferenceToken(HANDLE Handle, ACCESS_MASK Access, TOKEN **Token)
 {
     return ObReferenceObjectByHandle(Handle, Access, SeTokenObjectType, UserMode, (void **)Token, NULL);
 }
 
-// Copies a SID from user memory (at most SECURITY_MAX_SID_SIZE bytes).
-static NTSTATUS CaptureSid(const void *User, uint8_t Buffer[SECURITY_MAX_SID_SIZE])
+NTSTATUS SepCaptureSid(const void *User, uint8_t Buffer[SECURITY_MAX_SID_SIZE])
 {
     NTSTATUS Status = MmCopyFromUser(Buffer, User, 8);
     if (!NT_SUCCESS(Status))
@@ -50,8 +42,7 @@ static NTSTATUS CaptureSid(const void *User, uint8_t Buffer[SECURITY_MAX_SID_SIZ
     return RtlValidSid(Buffer) && RtlLengthSid(Buffer) == Length ? STATUS_SUCCESS : STATUS_INVALID_SID;
 }
 
-// Copies an ACL from user memory into pool (free with SVC_TAG).
-static NTSTATUS CaptureAcl(const void *User, ACL **Acl)
+NTSTATUS SepCaptureAcl(const void *User, ACL **Acl)
 {
     ACL Head;
     NTSTATUS Status = MmCopyFromUser(&Head, User, sizeof(Head));
@@ -69,6 +60,78 @@ static NTSTATUS CaptureAcl(const void *User, ACL **Acl)
         return Status;
     }
     *Acl = Copy;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS SepCaptureGroups(const TOKEN_GROUPS *User, bool Optional, SEP_CAPTURED_GROUPS *Groups)
+{
+    memset(Groups, 0, sizeof(*Groups));
+    if (!User)
+        return Optional ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+    uint32_t Count;
+    NTSTATUS Status = MmCopyFromUser(&Count, User, sizeof(Count));
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (Count > MAX_GROUPS)
+        return STATUS_INVALID_PARAMETER;
+    if (!Count)
+        return STATUS_SUCCESS;
+    size_t Size = Count * (sizeof(SID_AND_ATTRIBUTES) + SECURITY_MAX_SID_SIZE);
+    uint8_t *Block = ExAllocatePoolZero(Size, SVC_TAG);
+    if (!Block)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    SID_AND_ATTRIBUTES *Entries = (SID_AND_ATTRIBUTES *)Block;
+    uint8_t (*Sids)[SECURITY_MAX_SID_SIZE] = (void *)(Entries + Count);
+    // The entries first (as one copy), then each SID they point to.
+    Status = MmCopyFromUser(Entries, (const uint8_t *)User + offsetof(TOKEN_GROUPS, Groups),
+                            Count * sizeof(SID_AND_ATTRIBUTES));
+    for (uint32_t i = 0; NT_SUCCESS(Status) && i < Count; i++) {
+        Status = SepCaptureSid(Entries[i].Sid, Sids[i]);
+        Entries[i].Sid = Sids[i];
+    }
+    if (!NT_SUCCESS(Status)) {
+        ExFreePoolWithTag(Block, SVC_TAG);
+        return Status;
+    }
+    Groups->Count = Count;
+    Groups->Entries = Entries;
+    Groups->Block = Block;
+    return STATUS_SUCCESS;
+}
+
+void SepReleaseGroups(SEP_CAPTURED_GROUPS *Groups)
+{
+    if (Groups->Block)
+        ExFreePoolWithTag(Groups->Block, SVC_TAG);
+    memset(Groups, 0, sizeof(*Groups));
+}
+
+NTSTATUS SepCapturePrivileges(const TOKEN_PRIVILEGES *User, uint32_t Max, uint32_t *Count,
+                              LUID_AND_ATTRIBUTES **Privileges)
+{
+    *Count = 0;
+    *Privileges = NULL;
+    if (!User)
+        return STATUS_SUCCESS;
+    uint32_t N;
+    NTSTATUS Status = MmCopyFromUser(&N, User, sizeof(N));
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (N > Max)
+        return STATUS_INVALID_PARAMETER;
+    if (!N)
+        return STATUS_SUCCESS;
+    LUID_AND_ATTRIBUTES *P = ExAllocatePoolWithTag(N * sizeof(LUID_AND_ATTRIBUTES), SVC_TAG);
+    if (!P)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    Status = MmCopyFromUser(P, (const uint8_t *)User + offsetof(TOKEN_PRIVILEGES, Privileges),
+                            N * sizeof(LUID_AND_ATTRIBUTES));
+    if (!NT_SUCCESS(Status)) {
+        ExFreePoolWithTag(P, SVC_TAG);
+        return Status;
+    }
+    *Count = N;
+    *Privileges = P;
     return STATUS_SUCCESS;
 }
 
@@ -99,7 +162,7 @@ NTSTATUS NtOpenProcessTokenEx(HANDLE ProcessHandle, ACCESS_MASK DesiredAccess, U
     ObDereferenceObject(Token);
     if (!NT_SUCCESS(Status))
         return Status;
-    return ReturnHandle(TokenHandle, Handle);
+    return SepReturnHandle(TokenHandle, Handle);
 }
 
 NTSTATUS NtOpenProcessToken(HANDLE ProcessHandle, ACCESS_MASK DesiredAccess, HANDLE *TokenHandle)
@@ -113,14 +176,33 @@ NTSTATUS NtOpenThreadTokenEx(HANDLE ThreadHandle, ACCESS_MASK DesiredAccess, BOO
     NTSTATUS Status = MmProbeForWrite(TokenHandle, sizeof(HANDLE), sizeof(HANDLE));
     if (!NT_SUCCESS(Status))
         return Status;
-    void *Thread;
+    if (HandleAttributes & ~(OBJ_INHERIT | OBJ_FORCE_ACCESS_CHECK))
+        return STATUS_INVALID_PARAMETER;
+    ETHREAD *Thread;
     Status = ObReferenceObjectByHandle(ThreadHandle, THREAD_QUERY_LIMITED_INFORMATION, PsThreadType, UserMode,
-                                       &Thread, NULL);
+                                       (void **)&Thread, NULL);
     if (!NT_SUCCESS(Status))
         return Status;
+    TOKEN *Token = SeReferenceThreadToken(Thread, NULL);
     ObDereferenceObject(Thread);
-    // Threads never impersonate yet, so no thread has a token of its own.
-    return STATUS_NO_TOKEN;
+    if (!Token)
+        return STATUS_NO_TOKEN;
+    if (Token->ImpersonationLevel == SecurityAnonymous) {
+        ObDereferenceObject(Token);
+        return STATUS_CANT_OPEN_ANONYMOUS;
+    }
+    // OpenAsSelf: the check is made with the process's own token, not with
+    // the client's the thread may be impersonating.
+    TOKEN *Subject = OpenAsSelf ? SeReferencePrimaryToken() : NULL;
+    HANDLE Handle;
+    Status = ObOpenObjectByPointerAs(Token, HandleAttributes, DesiredAccess, SeTokenObjectType, UserMode, Subject,
+                                     &Handle);
+    if (Subject)
+        ObDereferenceObject(Subject);
+    ObDereferenceObject(Token);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    return SepReturnHandle(TokenHandle, Handle);
 }
 
 NTSTATUS NtOpenThreadToken(HANDLE ThreadHandle, ACCESS_MASK DesiredAccess, BOOLEAN OpenAsSelf, HANDLE *TokenHandle)
@@ -165,20 +247,39 @@ static void PutValue(INFO_OUT *O, const void *Value, uint32_t Size)
         memcpy(P, Value, Size);
 }
 
+static void *UserAddress(INFO_OUT *O, void *Kernel)
+{
+    return Kernel ? (void *)(O->UserBase + (uint64_t)((uint8_t *)Kernel - O->Base)) : NULL;
+}
+
+// An array of SID_AND_ATTRIBUTES and the SIDs after it. Returns the array
+// (kernel address, NULL if it does not fit).
+static SID_AND_ATTRIBUTES *PutSidArray(INFO_OUT *O, const SID_AND_ATTRIBUTES *List, uint32_t Count)
+{
+    SID_AND_ATTRIBUTES *Entries = Reserve(O, Count * sizeof(SID_AND_ATTRIBUTES), 8);
+    for (uint32_t i = 0; i < Count; i++) {
+        void *UserSid = PutSid(O, List[i].Sid);
+        if (Entries) {
+            Entries[i].Sid = UserSid;
+            Entries[i].Attributes = List[i].Attributes;
+        }
+    }
+    return Entries;
+}
+
+// A TOKEN_GROUPS.
+static void PutSidList(INFO_OUT *O, const SID_AND_ATTRIBUTES *List, uint32_t Count)
+{
+    uint32_t *Header = Reserve(O, 8, 8);
+    if (Header)
+        Header[0] = Count, Header[1] = 0;
+    PutSidArray(O, List, Count);
+}
+
 // Token lock held.
 static void PutGroups(INFO_OUT *O, TOKEN *T, uint32_t First, uint32_t Count)
 {
-    uint32_t *Header = Reserve(O, 8, 8);
-    SID_AND_ATTRIBUTES *Entries = Reserve(O, Count * sizeof(SID_AND_ATTRIBUTES), 8);
-    if (Header)
-        Header[0] = Count, Header[1] = 0;
-    for (uint32_t i = 0; i < Count; i++) {
-        void *UserSid = PutSid(O, T->UserAndGroups[First + i].Sid);
-        if (Entries) {
-            Entries[i].Sid = UserSid;
-            Entries[i].Attributes = T->UserAndGroups[First + i].Attributes;
-        }
-    }
+    PutSidList(O, T->UserAndGroups + First, Count);
 }
 
 // Token lock held.
@@ -197,7 +298,39 @@ static NTSTATUS BuildInformation(TOKEN *T, TOKEN_INFORMATION_CLASS Class, INFO_O
         PutGroups(O, T, 1, T->UserAndGroupCount - 1);
         return STATUS_SUCCESS;
     case TokenRestrictedSids:
-        PutGroups(O, T, 1, 0);                  // restricted tokens do not exist yet
+        PutSidList(O, T->RestrictedSids, T->RestrictedSidCount);
+        return STATUS_SUCCESS;
+    case TokenGroupsAndPrivileges: {
+        TOKEN_GROUPS_AND_PRIVILEGES *G = Reserve(O, sizeof(*G), 8);
+        uint32_t Start = O->Needed;
+        SID_AND_ATTRIBUTES *Sids = PutSidArray(O, T->UserAndGroups, T->UserAndGroupCount);
+        uint32_t SidLength = O->Needed - Start;
+        Start = O->Needed;
+        SID_AND_ATTRIBUTES *Restricted = PutSidArray(O, T->RestrictedSids, T->RestrictedSidCount);
+        uint32_t RestrictedLength = O->Needed - Start;
+        uint32_t N = 0;
+        for (uint32_t i = 0; i < T->PrivilegeCount; i++)
+            N += !(T->Privileges[i].Attributes & SE_PRIVILEGE_REMOVED);
+        LUID_AND_ATTRIBUTES *P = Reserve(O, N * sizeof(LUID_AND_ATTRIBUTES), 4);
+        for (uint32_t i = 0, j = 0; P && i < T->PrivilegeCount; i++)
+            if (!(T->Privileges[i].Attributes & SE_PRIVILEGE_REMOVED))
+                P[j++] = T->Privileges[i];
+        if (G) {
+            G->SidCount = T->UserAndGroupCount;
+            G->SidLength = SidLength;
+            G->Sids = UserAddress(O, Sids);
+            G->RestrictedSidCount = T->RestrictedSidCount;
+            G->RestrictedSidLength = RestrictedLength;
+            G->RestrictedSids = T->RestrictedSidCount ? UserAddress(O, Restricted) : NULL;
+            G->PrivilegeCount = N;
+            G->PrivilegeLength = N * (uint32_t)sizeof(LUID_AND_ATTRIBUTES);
+            G->Privileges = N ? UserAddress(O, P) : NULL;
+            G->AuthenticationId = T->AuthenticationId;
+        }
+        return STATUS_SUCCESS;
+    }
+    case TokenOrigin:
+        PutValue(O, &T->OriginatingLogonSession, sizeof(LUID));
         return STATUS_SUCCESS;
     case TokenPrivileges: {
         uint32_t N = 0;
@@ -290,17 +423,63 @@ static NTSTATUS BuildInformation(TOKEN *T, TOKEN_INFORMATION_CLASS Class, INFO_O
         PutValue(O, &T->MandatoryPolicy, 4);
         return STATUS_SUCCESS;
     case TokenHasRestrictions:
+        U32 = (T->TokenFlags & SEP_TOKEN_FILTERED) != 0;
+        PutValue(O, &U32, 4);
+        return STATUS_SUCCESS;
+    case TokenSandBoxInert:
+        U32 = (T->TokenFlags & SEP_TOKEN_SANDBOX_INERT) != 0;
+        PutValue(O, &U32, 4);
+        return STATUS_SUCCESS;
     case TokenIsAppContainer:
     case TokenVirtualizationAllowed:
     case TokenVirtualizationEnabled:
     case TokenUIAccess:
-    case TokenSandBoxInert:
         U32 = 0;
         PutValue(O, &U32, 4);
         return STATUS_SUCCESS;
     default:
         return STATUS_INVALID_INFO_CLASS;
     }
+}
+
+// TokenLinkedToken: a handle to the other token of an elevation pair. A
+// caller with SeTcbPrivilege gets the token itself; others get an
+// identification-level copy, enough to look at it but not to act as it
+// (Microsoft Learn, TOKEN_LINKED_TOKEN).
+static NTSTATUS QueryLinkedToken(TOKEN *Token, void *Information, ULONG Length, ULONG *ReturnLength)
+{
+    ULONG Needed = sizeof(TOKEN_LINKED_TOKEN);
+    NTSTATUS Status = MmCopyToUser(ReturnLength, &Needed, sizeof(Needed));
+    if (!NT_SUCCESS(Status))
+        return Status;
+    if (Length < Needed)
+        return STATUS_BUFFER_TOO_SMALL;
+    TOKEN *Linked = SeReferenceLinkedToken(Token);
+    if (!Linked)
+        return STATUS_NO_SUCH_LOGON_SESSION;
+    HANDLE Handle;
+    if (SeSinglePrivilegeCheck(SeLuid(SE_TCB_PRIVILEGE), UserMode)) {
+        Status = ObOpenObjectByPointer(Linked, 0, MAXIMUM_ALLOWED, SeTokenObjectType, UserMode, &Handle);
+    } else {
+        TOKEN *Copy;
+        Status = SeDuplicateToken(Linked, TokenImpersonation, SecurityIdentification, false, &Copy);
+        if (NT_SUCCESS(Status)) {
+            TOKEN *Caller = SeReferenceEffectiveToken();
+            Status = ObAssignObjectSecurity(Copy, NULL, Caller, KernelMode);
+            ObDereferenceObject(Caller);
+            if (NT_SUCCESS(Status))
+                Status = ObInsertObject(Copy, MAXIMUM_ALLOWED, UserMode, &Handle);   // consumes the reference
+            else
+                ObDereferenceObject(Copy);
+        }
+    }
+    ObDereferenceObject(Linked);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    TOKEN_LINKED_TOKEN Result = { Handle };
+    if (!NT_SUCCESS(Status = MmCopyToUser(Information, &Result, sizeof(Result))))
+        ObCloseHandle(Handle, UserMode);
+    return Status;
 }
 
 NTSTATUS NtQueryInformationToken(HANDLE TokenHandle, TOKEN_INFORMATION_CLASS Class, void *Information,
@@ -314,9 +493,14 @@ NTSTATUS NtQueryInformationToken(HANDLE TokenHandle, TOKEN_INFORMATION_CLASS Cla
     if (Length && !NT_SUCCESS(Status = MmProbeForWrite(Information, Length, 4)))
         return Status;
     TOKEN *Token;
-    Status = ReferenceToken(TokenHandle, Class == TokenSource ? TOKEN_QUERY_SOURCE : TOKEN_QUERY, &Token);
+    Status = SepReferenceToken(TokenHandle, Class == TokenSource ? TOKEN_QUERY_SOURCE : TOKEN_QUERY, &Token);
     if (!NT_SUCCESS(Status))
         return Status;
+    if (Class == TokenLinkedToken) {
+        Status = QueryLinkedToken(Token, Information, Length, ReturnLength);
+        ObDereferenceObject(Token);
+        return Status;
+    }
 
     INFO_OUT O = { 0 };
     O.UserBase = (uint64_t)Information;
@@ -366,7 +550,7 @@ NTSTATUS NtSetInformationToken(HANDLE TokenHandle, TOKEN_INFORMATION_CLASS Class
     if (Class == TokenSessionId)
         Access |= TOKEN_ADJUST_SESSIONID;
     TOKEN *Token;
-    NTSTATUS Status = ReferenceToken(TokenHandle, Access, &Token);
+    NTSTATUS Status = SepReferenceToken(TokenHandle, Access, &Token);
     if (!NT_SUCCESS(Status))
         return Status;
     uint8_t Sid[SECURITY_MAX_SID_SIZE];
@@ -382,7 +566,7 @@ NTSTATUS NtSetInformationToken(HANDLE TokenHandle, TOKEN_INFORMATION_CLASS Class
             break;
         }
         if (!NT_SUCCESS(Status = MmCopyFromUser(&Pointer, Information, sizeof(Pointer))) ||
-            !NT_SUCCESS(Status = CaptureSid(Pointer, Sid)))
+            !NT_SUCCESS(Status = SepCaptureSid(Pointer, Sid)))
             break;
         KeAcquireSpinLock(&Token->Lock, &Old);
         int32_t Index = FindTokenSid(Token, Sid, Class == TokenOwner);
@@ -406,7 +590,7 @@ NTSTATUS NtSetInformationToken(HANDLE TokenHandle, TOKEN_INFORMATION_CLASS Class
         if (!NT_SUCCESS(Status = MmCopyFromUser(&Pointer, Information, sizeof(Pointer))))
             break;
         ACL *Acl = NULL;
-        if (Pointer && !NT_SUCCESS(Status = CaptureAcl(Pointer, &Acl)))
+        if (Pointer && !NT_SUCCESS(Status = SepCaptureAcl(Pointer, &Acl)))
             break;
         Status = SepSetTokenDefaultDacl(Token, Acl);
         if (Acl)
@@ -420,7 +604,7 @@ NTSTATUS NtSetInformationToken(HANDLE TokenHandle, TOKEN_INFORMATION_CLASS Class
             break;
         }
         if (!NT_SUCCESS(Status = MmCopyFromUser(&Label, Information, sizeof(Label))) ||
-            !NT_SUCCESS(Status = CaptureSid(Label.Label.Sid, Sid)))
+            !NT_SUCCESS(Status = SepCaptureSid(Label.Label.Sid, Sid)))
             break;
         static const SID_IDENTIFIER_AUTHORITY Mandatory = SECURITY_MANDATORY_LABEL_AUTHORITY;
         SID *New = (SID *)Sid;
@@ -442,6 +626,49 @@ NTSTATUS NtSetInformationToken(HANDLE TokenHandle, TOKEN_INFORMATION_CLASS Class
                 Token->ModifiedId = SeAllocateLuid();
             }
         }
+        KeReleaseSpinLock(&Token->Lock, Old);
+        break;
+    }
+    case TokenLinkedToken: {
+        // Makes this token the full token of an elevation pair whose
+        // limited token is the one given (SeCreateTokenPrivilege, as the
+        // logon process that builds both).
+        TOKEN_LINKED_TOKEN Linked;
+        TOKEN *Limited;
+        if (Length < sizeof(Linked)) {
+            Status = STATUS_INFO_LENGTH_MISMATCH;
+            break;
+        }
+        if (!SeSinglePrivilegeCheck(SeLuid(SE_CREATE_TOKEN_PRIVILEGE), UserMode)) {
+            Status = STATUS_PRIVILEGE_NOT_HELD;
+            break;
+        }
+        if (!NT_SUCCESS(Status = MmCopyFromUser(&Linked, Information, sizeof(Linked))) ||
+            !NT_SUCCESS(Status = SepReferenceToken(Linked.LinkedToken, TOKEN_QUERY, &Limited)))
+            break;
+        if (Limited == Token)
+            Status = STATUS_INVALID_PARAMETER;
+        else
+            SeLinkTokens(Token, Limited);
+        ObDereferenceObject(Limited);
+        break;
+    }
+    case TokenOrigin: {
+        TOKEN_ORIGIN Origin;
+        if (Length < sizeof(Origin)) {
+            Status = STATUS_INFO_LENGTH_MISMATCH;
+            break;
+        }
+        if (!NT_SUCCESS(Status = MmCopyFromUser(&Origin, Information, sizeof(Origin))))
+            break;
+        if (!SeSinglePrivilegeCheck(SeLuid(SE_TCB_PRIVILEGE), UserMode)) {
+            Status = STATUS_PRIVILEGE_NOT_HELD;
+            break;
+        }
+        KeAcquireSpinLock(&Token->Lock, &Old);
+        // Set once: a token keeps the session of whoever first created it.
+        if (!Token->OriginatingLogonSession.LowPart && !Token->OriginatingLogonSession.HighPart)
+            Token->OriginatingLogonSession = Origin.OriginatingLogonSession;
         KeReleaseSpinLock(&Token->Lock, Old);
         break;
     }
@@ -497,7 +724,7 @@ NTSTATUS NtAdjustTokenPrivileges(HANDLE TokenHandle, BOOLEAN DisableAllPrivilege
         return STATUS_INVALID_PARAMETER;
 
     TOKEN *Token;
-    Status = ReferenceToken(TokenHandle, TOKEN_ADJUST_PRIVILEGES | (PreviousState ? TOKEN_QUERY : 0), &Token);
+    Status = SepReferenceToken(TokenHandle, TOKEN_ADJUST_PRIVILEGES | (PreviousState ? TOKEN_QUERY : 0), &Token);
     if (!NT_SUCCESS(Status))
         return Status;
     uint32_t Max = Token->PrivilegeCount;
@@ -598,6 +825,126 @@ Out:
     return Status;
 }
 
+// Microsoft Learn, AdjustTokenGroups: mandatory groups cannot be disabled,
+// deny-only groups cannot be enabled, the integrity label is not a group
+// that can be adjusted. The change is all or nothing.
+NTSTATUS NtAdjustGroupsToken(HANDLE TokenHandle, BOOLEAN ResetToDefault, TOKEN_GROUPS *NewState, ULONG BufferLength,
+                             TOKEN_GROUPS *PreviousState, ULONG *ReturnLength)
+{
+    if (PreviousState && !ReturnLength)
+        return STATUS_INVALID_PARAMETER;
+    SEP_CAPTURED_GROUPS Wanted = { 0 };
+    NTSTATUS Status;
+    if (!ResetToDefault && !NT_SUCCESS(Status = SepCaptureGroups(NewState, false, &Wanted)))
+        return Status;
+    if (PreviousState && BufferLength > MAX_INFO_BYTES)
+        BufferLength = MAX_INFO_BYTES;
+    if (PreviousState && BufferLength && !NT_SUCCESS(Status = MmProbeForWrite(PreviousState, BufferLength, 4))) {
+        SepReleaseGroups(&Wanted);
+        return Status;
+    }
+    TOKEN *Token;
+    if (!NT_SUCCESS(Status = SepReferenceToken(TokenHandle, TOKEN_ADJUST_GROUPS | (PreviousState ? TOKEN_QUERY : 0),
+                                               &Token))) {
+        SepReleaseGroups(&Wanted);
+        return Status;
+    }
+    uint32_t Count = Token->UserAndGroupCount;     // never changes
+    uint32_t *NewAttributes = ExAllocatePoolZero(Count * sizeof(uint32_t), SVC_TAG);
+    INFO_OUT O = { 0 };
+    O.UserBase = (uint64_t)PreviousState;
+    O.Length = PreviousState ? BufferLength : 0;
+    if (!NewAttributes || (O.Length && !(O.Base = ExAllocatePoolZero(O.Length, SVC_TAG)))) {
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        goto Out;
+    }
+
+    bool NotAll = false;
+    KIRQL Old;
+    KeAcquireSpinLock(&Token->Lock, &Old);
+    // Work out the new attributes of every group, and refuse the whole
+    // request on the first group that cannot change as asked.
+    Status = STATUS_SUCCESS;
+    for (uint32_t g = 1; g < Count; g++) {
+        uint32_t A = Token->UserAndGroups[g].Attributes;
+        NewAttributes[g] = A;
+        if (A & (SE_GROUP_INTEGRITY | SE_GROUP_USE_FOR_DENY_ONLY | SE_GROUP_MANDATORY))
+            continue;
+        if (ResetToDefault)
+            NewAttributes[g] = (A & SE_GROUP_ENABLED_BY_DEFAULT) ? A | SE_GROUP_ENABLED : A & ~SE_GROUP_ENABLED;
+    }
+    for (uint32_t i = 0; i < Wanted.Count && NT_SUCCESS(Status); i++) {
+        bool Found = false;
+        bool Enable = Wanted.Entries[i].Attributes & SE_GROUP_ENABLED;
+        for (uint32_t g = 1; g < Count; g++) {
+            uint32_t A = Token->UserAndGroups[g].Attributes;
+            if ((A & SE_GROUP_INTEGRITY) || !RtlEqualSid(Token->UserAndGroups[g].Sid, Wanted.Entries[i].Sid))
+                continue;
+            Found = true;
+            if (A & SE_GROUP_USE_FOR_DENY_ONLY) {
+                if (Enable)
+                    Status = STATUS_CANT_ENABLE_DENY_ONLY;
+            } else if (A & SE_GROUP_MANDATORY) {
+                if (!Enable)
+                    Status = STATUS_CANT_DISABLE_MANDATORY;
+            } else {
+                NewAttributes[g] = Enable ? A | SE_GROUP_ENABLED : A & ~SE_GROUP_ENABLED;
+            }
+        }
+        NotAll |= !Found;
+    }
+    // PreviousState: the groups that change, as they were.
+    uint32_t Changes = 0;
+    for (uint32_t g = 1; g < Count; g++)
+        Changes += NewAttributes[g] != Token->UserAndGroups[g].Attributes;
+    if (NT_SUCCESS(Status) && PreviousState) {
+        uint32_t *Header = Reserve(&O, 8, 8);
+        SID_AND_ATTRIBUTES *Entries = Reserve(&O, Changes * sizeof(SID_AND_ATTRIBUTES), 8);
+        if (Header)
+            Header[0] = Changes, Header[1] = 0;
+        for (uint32_t g = 1, j = 0; g < Count; g++) {
+            if (NewAttributes[g] == Token->UserAndGroups[g].Attributes)
+                continue;
+            void *Sid = PutSid(&O, Token->UserAndGroups[g].Sid);
+            if (Entries) {
+                Entries[j].Sid = Sid;
+                Entries[j].Attributes = Token->UserAndGroups[g].Attributes;
+            }
+            j++;
+        }
+        if (O.Needed > O.Length)
+            Status = STATUS_BUFFER_TOO_SMALL;
+    }
+    if (NT_SUCCESS(Status) && Changes) {
+        for (uint32_t g = 1; g < Count; g++)
+            Token->UserAndGroups[g].Attributes = NewAttributes[g];
+        Token->ModifiedId = SeAllocateLuid();
+    }
+    KeReleaseSpinLock(&Token->Lock, Old);
+
+    if (ReturnLength && (NT_SUCCESS(Status) || Status == STATUS_BUFFER_TOO_SMALL)) {
+        uint32_t Needed = PreviousState ? O.Needed : 0;
+        NTSTATUS CopyStatus = MmCopyToUser(ReturnLength, &Needed, sizeof(Needed));
+        if (!NT_SUCCESS(CopyStatus) && NT_SUCCESS(Status))
+            Status = CopyStatus;
+    }
+    if (NT_SUCCESS(Status) && PreviousState && O.Needed) {
+        NTSTATUS CopyStatus = MmCopyToUser(PreviousState, O.Base, O.Needed);
+        if (!NT_SUCCESS(CopyStatus))
+            Status = CopyStatus;
+    }
+    if (Status == STATUS_SUCCESS && NotAll)
+        Status = STATUS_NOT_ALL_ASSIGNED;
+Out:
+    if (O.Base)
+        ExFreePoolWithTag(O.Base, SVC_TAG);
+    if (NewAttributes)
+        ExFreePoolWithTag(NewAttributes, SVC_TAG);
+    ObDereferenceObject(Token);
+    SepReleaseGroups(&Wanted);
+    return Status;
+}
+
 NTSTATUS NtDuplicateToken(HANDLE ExistingTokenHandle, ACCESS_MASK DesiredAccess,
                           const OBJECT_ATTRIBUTES *UserAttributes, BOOLEAN EffectiveOnly, TOKEN_TYPE Type,
                           HANDLE *NewTokenHandle)
@@ -616,7 +963,7 @@ NTSTATUS NtDuplicateToken(HANDLE ExistingTokenHandle, ACCESS_MASK DesiredAccess,
         Status = STATUS_INVALID_PARAMETER;          // tokens have no names
         goto Out;
     }
-    if (!NT_SUCCESS(Status = ReferenceToken(ExistingTokenHandle, TOKEN_DUPLICATE, &Source)))
+    if (!NT_SUCCESS(Status = SepReferenceToken(ExistingTokenHandle, TOKEN_DUPLICATE, &Source)))
         goto Out;
 
     SECURITY_IMPERSONATION_LEVEL Level = Source->TokenType == TokenImpersonation ? Source->ImpersonationLevel
@@ -644,7 +991,7 @@ NTSTATUS NtDuplicateToken(HANDLE ExistingTokenHandle, ACCESS_MASK DesiredAccess,
     HANDLE Handle;
     Status = ObInsertObject(Token, DesiredAccess, UserMode, &Handle);   // consumes the reference
     if (NT_SUCCESS(Status))
-        Status = ReturnHandle(NewTokenHandle, Handle);
+        Status = SepReturnHandle(NewTokenHandle, Handle);
 Out:
     if (Source)
         ObDereferenceObject(Source);
@@ -658,7 +1005,7 @@ Out:
 // token at identification level or above.
 static NTSTATUS ReferenceClientToken(HANDLE Handle, TOKEN **Token)
 {
-    NTSTATUS Status = ReferenceToken(Handle, TOKEN_QUERY, Token);
+    NTSTATUS Status = SepReferenceToken(Handle, TOKEN_QUERY, Token);
     if (!NT_SUCCESS(Status))
         return Status;
     if ((*Token)->TokenType != TokenImpersonation) {
@@ -672,25 +1019,66 @@ static NTSTATUS ReferenceClientToken(HANDLE Handle, TOKEN **Token)
     return STATUS_SUCCESS;
 }
 
-NTSTATUS NtAccessCheck(PSECURITY_DESCRIPTOR UserDescriptor, HANDLE ClientToken, ACCESS_MASK DesiredAccess,
-                       const GENERIC_MAPPING *UserMapping, PRIVILEGE_SET *PrivilegeSet, ULONG *PrivilegeSetLength,
-                       ACCESS_MASK *GrantedAccess, NTSTATUS *AccessStatus)
+// NtAccessCheck and NtAccessCheckByType(ResultList): the access check a
+// server makes for a client, with the client's impersonation token.
+static NTSTATUS AccessCheckService(PSECURITY_DESCRIPTOR UserDescriptor, PSID UserPrincipalSelf, HANDLE ClientToken,
+                                   ACCESS_MASK DesiredAccess, const OBJECT_TYPE_LIST *UserTypes, ULONG TypeCount,
+                                   const GENERIC_MAPPING *UserMapping, PRIVILEGE_SET *PrivilegeSet,
+                                   ULONG *PrivilegeSetLength, ACCESS_MASK *UserGranted, NTSTATUS *UserStatus,
+                                   bool ResultList)
 {
     GENERIC_MAPPING Mapping;
     ULONG SetLength;
     NTSTATUS Status;
+    if (TypeCount > SE_MAX_OBJECT_TYPES || (UserTypes && !TypeCount) || (ResultList && !UserTypes))
+        return STATUS_INVALID_PARAMETER;
+    uint32_t Results = ResultList ? TypeCount : 1;
     if (!NT_SUCCESS(Status = MmCopyFromUser(&Mapping, UserMapping, sizeof(Mapping))) ||
         !NT_SUCCESS(Status = MmCopyFromUser(&SetLength, PrivilegeSetLength, sizeof(SetLength))) ||
-        !NT_SUCCESS(Status = MmProbeForWrite(GrantedAccess, sizeof(ACCESS_MASK), 4)) ||
-        !NT_SUCCESS(Status = MmProbeForWrite(AccessStatus, sizeof(NTSTATUS), 4)))
+        !NT_SUCCESS(Status = MmProbeForWrite(UserGranted, Results * sizeof(ACCESS_MASK), 4)) ||
+        !NT_SUCCESS(Status = MmProbeForWrite(UserStatus, Results * sizeof(NTSTATUS), 4)))
         return Status;
     if (DesiredAccess & (GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE | GENERIC_ALL))
         return STATUS_GENERIC_NOT_MAPPED;
 
-    TOKEN *Token;
-    if (!NT_SUCCESS(Status = ReferenceClientToken(ClientToken, &Token)))
+    uint8_t Self[SECURITY_MAX_SID_SIZE];
+    if (UserPrincipalSelf && !NT_SUCCESS(Status = SepCaptureSid(UserPrincipalSelf, Self)))
         return Status;
+
+    // The object type tree, with its GUIDs, and the result arrays.
+    SE_OBJECT_TYPE_NODE *Nodes = NULL;
+    ACCESS_MASK *Granted = NULL;
+    NTSTATUS *Statuses = NULL;
+    size_t WorkSize = (UserTypes ? TypeCount * sizeof(SE_OBJECT_TYPE_NODE) : 0) +
+                      Results * (sizeof(ACCESS_MASK) + sizeof(NTSTATUS));
+    uint8_t *Work = ExAllocatePoolZero(WorkSize, SVC_TAG);
+    if (!Work)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    Granted = (ACCESS_MASK *)Work;
+    Statuses = (NTSTATUS *)(Granted + Results);
+    if (UserTypes) {
+        Nodes = (SE_OBJECT_TYPE_NODE *)(Statuses + Results);
+        for (uint32_t i = 0; i < TypeCount; i++) {
+            OBJECT_TYPE_LIST Entry;
+            if (!NT_SUCCESS(Status = MmCopyFromUser(&Entry, &UserTypes[i], sizeof(Entry))) ||
+                !NT_SUCCESS(Status = MmCopyFromUser(&Nodes[i].Guid, Entry.ObjectType, sizeof(SE_GUID)))) {
+                ExFreePoolWithTag(Work, SVC_TAG);
+                return Status;
+            }
+            Nodes[i].Level = Entry.Level;
+        }
+        if (!SepValidObjectTypeList(Nodes, TypeCount)) {
+            ExFreePoolWithTag(Work, SVC_TAG);
+            return STATUS_INVALID_PARAMETER;
+        }
+    }
+
+    TOKEN *Token;
     PSECURITY_DESCRIPTOR Sd = NULL;
+    if (!NT_SUCCESS(Status = ReferenceClientToken(ClientToken, &Token))) {
+        ExFreePoolWithTag(Work, SVC_TAG);
+        return Status;
+    }
     if (!NT_SUCCESS(Status = SeCaptureSecurityDescriptor(UserDescriptor, UserMode, &Sd)))
         goto Out;
     PSID Owner, Group;
@@ -702,10 +1090,11 @@ NTSTATUS NtAccessCheck(PSECURITY_DESCRIPTOR UserDescriptor, HANDLE ClientToken, 
         goto Out;
     }
 
-    ACCESS_MASK Granted;
-    NTSTATUS Result;
     uint32_t Used;
-    SeAccessCheck(Sd, Token, DesiredAccess, 0, &Mapping, UserMode, &Granted, &Result, &Used);
+    if (!NT_SUCCESS(Status = SeAccessCheckByType(Sd, UserPrincipalSelf ? (PSID)Self : NULL, Token, DesiredAccess, 0,
+                                                 Nodes, TypeCount, &Mapping, UserMode, ResultList, Granted, Statuses,
+                                                 &Used)))
+        goto Out;
 
     // The privileges used to grant access.
     struct {
@@ -726,14 +1115,46 @@ NTSTATUS NtAccessCheck(PSECURITY_DESCRIPTOR UserDescriptor, HANDLE ClientToken, 
         goto Out;
     }
     if (!NT_SUCCESS(Status = MmCopyToUser(PrivilegeSet, &Privileges, Needed)) ||
-        !NT_SUCCESS(Status = MmCopyToUser(GrantedAccess, &Granted, sizeof(Granted))) ||
-        !NT_SUCCESS(Status = MmCopyToUser(AccessStatus, &Result, sizeof(Result))))
+        !NT_SUCCESS(Status = MmCopyToUser(UserGranted, Granted, Results * sizeof(ACCESS_MASK))) ||
+        !NT_SUCCESS(Status = MmCopyToUser(UserStatus, Statuses, Results * sizeof(NTSTATUS))))
         goto Out;
     Status = STATUS_SUCCESS;
 Out:
     SeReleaseSecurityDescriptor(Sd);
     ObDereferenceObject(Token);
+    ExFreePoolWithTag(Work, SVC_TAG);
     return Status;
+}
+
+NTSTATUS NtAccessCheck(PSECURITY_DESCRIPTOR UserDescriptor, HANDLE ClientToken, ACCESS_MASK DesiredAccess,
+                       const GENERIC_MAPPING *UserMapping, PRIVILEGE_SET *PrivilegeSet, ULONG *PrivilegeSetLength,
+                       ACCESS_MASK *GrantedAccess, NTSTATUS *AccessStatus)
+{
+    return AccessCheckService(UserDescriptor, NULL, ClientToken, DesiredAccess, NULL, 0, UserMapping, PrivilegeSet,
+                              PrivilegeSetLength, GrantedAccess, AccessStatus, false);
+}
+
+NTSTATUS NtAccessCheckByType(PSECURITY_DESCRIPTOR SecurityDescriptor, PSID PrincipalSelfSid, HANDLE ClientToken,
+                             ACCESS_MASK DesiredAccess, const OBJECT_TYPE_LIST *ObjectTypeList,
+                             ULONG ObjectTypeListLength, const GENERIC_MAPPING *GenericMapping,
+                             PRIVILEGE_SET *PrivilegeSet, ULONG *PrivilegeSetLength, ACCESS_MASK *GrantedAccess,
+                             NTSTATUS *AccessStatus)
+{
+    return AccessCheckService(SecurityDescriptor, PrincipalSelfSid, ClientToken, DesiredAccess, ObjectTypeList,
+                              ObjectTypeListLength, GenericMapping, PrivilegeSet, PrivilegeSetLength, GrantedAccess,
+                              AccessStatus, false);
+}
+
+NTSTATUS NtAccessCheckByTypeResultList(PSECURITY_DESCRIPTOR SecurityDescriptor, PSID PrincipalSelfSid,
+                                       HANDLE ClientToken, ACCESS_MASK DesiredAccess,
+                                       const OBJECT_TYPE_LIST *ObjectTypeList, ULONG ObjectTypeListLength,
+                                       const GENERIC_MAPPING *GenericMapping, PRIVILEGE_SET *PrivilegeSet,
+                                       ULONG *PrivilegeSetLength, ACCESS_MASK *GrantedAccessList,
+                                       NTSTATUS *AccessStatusList)
+{
+    return AccessCheckService(SecurityDescriptor, PrincipalSelfSid, ClientToken, DesiredAccess, ObjectTypeList,
+                              ObjectTypeListLength, GenericMapping, PrivilegeSet, PrivilegeSetLength,
+                              GrantedAccessList, AccessStatusList, true);
 }
 
 NTSTATUS NtPrivilegeCheck(HANDLE ClientToken, PRIVILEGE_SET *RequiredPrivileges, BOOLEAN *Result)
@@ -808,8 +1229,10 @@ NTSTATUS NtSetSecurityObject(HANDLE Handle, SECURITY_INFORMATION Information, PS
     Status = ObReferenceObjectByHandle(Handle, Access, NULL, UserMode, &Object, NULL);
     if (NT_SUCCESS(Status)) {
         PSECURITY_DESCRIPTOR Current = ObGetObjectSecurity(Object), New;
-        Status = SeSetSecurityDescriptorInfo(Current, Information, Modification, SeGetCurrentToken(),
+        TOKEN *Subject = SeReferenceEffectiveToken();
+        Status = SeSetSecurityDescriptorInfo(Current, Information, Modification, Subject,
                                              &ObGetObjectType(Object)->TypeInfo.GenericMapping, UserMode, &New);
+        ObDereferenceObject(Subject);
         SeReleaseSecurityDescriptor(Current);
         if (NT_SUCCESS(Status))
             ObSetObjectSecurity(Object, New);

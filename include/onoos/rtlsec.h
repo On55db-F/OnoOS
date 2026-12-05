@@ -80,6 +80,53 @@ NTSYSAPI BOOLEAN RtlAreAllAccessesGranted(ACCESS_MASK GrantedAccess, ACCESS_MASK
 NTSYSAPI BOOLEAN RtlAreAnyAccessesGranted(ACCESS_MASK GrantedAccess, ACCESS_MASK DesiredAccess);
 
 // The SID of an ACE of the common layout (allowed, denied, audit, label).
-#define RtlAceSid(Ace) ((PSID)&((ACCESS_ALLOWED_ACE *)(Ace))->SidStart)
+NTSYSAPI NTSTATUS RtlAddAccessAllowedObjectAce(ACL *Acl, ULONG AceRevision, ULONG AceFlags, ACCESS_MASK AccessMask,
+                                               const SE_GUID *ObjectTypeGuid, const SE_GUID *InheritedObjectTypeGuid,
+                                               PSID Sid);
+NTSYSAPI NTSTATUS RtlAddAccessDeniedObjectAce(ACL *Acl, ULONG AceRevision, ULONG AceFlags, ACCESS_MASK AccessMask,
+                                              const SE_GUID *ObjectTypeGuid, const SE_GUID *InheritedObjectTypeGuid,
+                                              PSID Sid);
+
+static inline bool RtlIsObjectAceType(uint8_t AceType)
+{
+    return AceType == ACCESS_ALLOWED_OBJECT_ACE_TYPE || AceType == ACCESS_DENIED_OBJECT_ACE_TYPE ||
+           AceType == SYSTEM_AUDIT_OBJECT_ACE_TYPE;
+}
+
+// Bytes before the SID in an ACE of this type and object flags.
+static inline uint32_t RtlAceSidOffset(uint8_t AceType, uint32_t ObjectFlags)
+{
+    if (!RtlIsObjectAceType(AceType))
+        return 8;
+    return 12 + ((ObjectFlags & ACE_OBJECT_TYPE_PRESENT) ? 16 : 0) +
+           ((ObjectFlags & ACE_INHERITED_OBJECT_TYPE_PRESENT) ? 16 : 0);
+}
+
+// The SID of an ACE of any supported type (plain or object ACE). The ACE
+// must have been validated (RtlValidAcl).
+static inline PSID RtlAceSid(const void *Ace)
+{
+    const ACE_HEADER *H = (const ACE_HEADER *)Ace;
+    uint32_t Flags = RtlIsObjectAceType(H->AceType) ? ((const ACCESS_ALLOWED_OBJECT_ACE *)Ace)->Flags : 0;
+    return (PSID)((uint8_t *)Ace + RtlAceSidOffset(H->AceType, Flags));
+}
+
+// The object type GUID of an object ACE, or NULL if it has none.
+static inline const SE_GUID *RtlAceObjectType(const void *Ace)
+{
+    const ACCESS_ALLOWED_OBJECT_ACE *A = (const ACCESS_ALLOWED_OBJECT_ACE *)Ace;
+    if (!RtlIsObjectAceType(A->Header.AceType) || !(A->Flags & ACE_OBJECT_TYPE_PRESENT))
+        return NULL;
+    return &A->ObjectType;
+}
+
+// The inherited object type GUID of an object ACE, or NULL.
+static inline const SE_GUID *RtlAceInheritedObjectType(const void *Ace)
+{
+    const ACCESS_ALLOWED_OBJECT_ACE *A = (const ACCESS_ALLOWED_OBJECT_ACE *)Ace;
+    if (!RtlIsObjectAceType(A->Header.AceType) || !(A->Flags & ACE_INHERITED_OBJECT_TYPE_PRESENT))
+        return NULL;
+    return (const SE_GUID *)((const uint8_t *)Ace + 12 + ((A->Flags & ACE_OBJECT_TYPE_PRESENT) ? 16 : 0));
+}
 
 #endif

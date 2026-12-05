@@ -4,9 +4,11 @@
 // Section system services: NtCreateSection, NtOpenSection,
 // NtMapViewOfSection, NtUnmapViewOfSection, NtQuerySection. Arguments and
 // results follow the Microsoft Learn documentation of the matching Zw*
-// routines. User mode has no file handles yet, so sections created from
-// user mode are memory-backed (FileHandle must be NULL); the kernel maps
-// files and images itself (MmCreateSection, MmCreateImageSection).
+// routines. With a FileHandle (from NtCreateFile/NtOpenFile), the section
+// maps the file: SEC_IMAGE for a program image (shared with every other
+// mapping of the same image), otherwise its data; PAGE_READWRITE needs a
+// handle with write access, and views then write to the file.
+// NtFlushVirtualMemory writes the modified pages of such a view back.
 
 #include "mi.h"
 #include <onoos/ex.h>
@@ -28,14 +30,12 @@ NTSTATUS NtCreateSection(HANDLE *UserHandle, ACCESS_MASK DesiredAccess, const OB
     NTSTATUS Status = MmProbeForWrite(UserHandle, sizeof(HANDLE), sizeof(HANDLE));
     if (!NT_SUCCESS(Status))
         return Status;
-    if (FileHandle)
-        return STATUS_NOT_IMPLEMENTED;      // no file objects in user mode yet
-    if (AllocationAttributes & SEC_IMAGE)
+    if ((AllocationAttributes & SEC_IMAGE) && !FileHandle)
         return STATUS_INVALID_FILE_FOR_SECTION;
     LARGE_INTEGER MaximumSize = { .QuadPart = 0 };
     if (UserMaximumSize && !NT_SUCCESS(Status = MmCopyFromUser(&MaximumSize, UserMaximumSize, sizeof(MaximumSize))))
         return Status;
-    if (MaximumSize.QuadPart <= 0)
+    if (MaximumSize.QuadPart < 0 || (!FileHandle && MaximumSize.QuadPart == 0))
         return STATUS_INVALID_PARAMETER;
 
     EX_CAPTURED_ATTRIBUTES Captured;
@@ -43,8 +43,34 @@ NTSTATUS NtCreateSection(HANDLE *UserHandle, ACCESS_MASK DesiredAccess, const OB
     if (!NT_SUCCESS(Status = ExCaptureObjectAttributes(UserAttributes, &Captured, &Attributes)))
         goto Out;
     SECTION *Section;
-    Status = MmCreateSection(UserMode, Attributes, (uint64_t)MaximumSize.QuadPart, PageProtection,
-                             AllocationAttributes, NULL, &Section);
+    if (FileHandle) {
+        IO_FILE *File;
+        bool Writable;
+        bool Image = AllocationAttributes & SEC_IMAGE;
+        bool Execute = Image || (PageProtection & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                                                   PAGE_EXECUTE_WRITECOPY));
+        bool WriteThrough = !Image && (PageProtection == PAGE_READWRITE || PageProtection == PAGE_EXECUTE_READWRITE);
+        if (!NT_SUCCESS(Status = IoReferenceFileForSection(FileHandle, Execute, WriteThrough, &File, &Writable)))
+            goto Out;
+        if (Image) {
+            // Images are shared by file: a cached one is reused.
+            char Key[96];
+            IoGetFileKey(File, Key, sizeof(Key));
+            Status = MmLookupImageSection(Key, &Section);
+            if (NT_SUCCESS(Status))
+                IoCloseFile(File);
+            else
+                Status = MmCreateImageSection(Key, File, NULL, 0, &Section);   // takes File on success
+        } else {
+            Status = MmCreateFileSection(UserMode, Attributes, (uint64_t)MaximumSize.QuadPart, PageProtection,
+                                         AllocationAttributes, File, Writable, &Section);
+        }
+        if (!NT_SUCCESS(Status))
+            IoCloseFile(File);             // still ours on failure
+    } else {
+        Status = MmCreateSection(UserMode, Attributes, (uint64_t)MaximumSize.QuadPart, PageProtection,
+                                 AllocationAttributes, NULL, &Section);
+    }
     if (!NT_SUCCESS(Status))
         goto Out;
     HANDLE Handle;
@@ -176,4 +202,31 @@ NTSTATUS NtQuerySection(HANDLE SectionHandle, ULONG InformationClass, void *User
         return MmCopyToUser(UserReturnLength, &Returned, sizeof(Returned));
     }
     return STATUS_SUCCESS;
+}
+
+NTSTATUS NtFlushVirtualMemory(HANDLE ProcessHandle, void **UserBase, SIZE_T *UserSize, IO_STATUS_BLOCK *UserIosb)
+{
+    void *Base;
+    SIZE_T Size;
+    NTSTATUS Status;
+    if (!NT_SUCCESS(Status = MmCopyFromUser(&Base, UserBase, sizeof(Base))) ||
+        !NT_SUCCESS(Status = MmCopyFromUser(&Size, UserSize, sizeof(Size))) ||
+        !NT_SUCCESS(Status = MmProbeForWrite(UserIosb, sizeof(IO_STATUS_BLOCK), sizeof(ULONG_PTR))))
+        return Status;
+    if ((uint64_t)Base > MM_HIGHEST_USER_ADDRESS)
+        return STATUS_INVALID_PARAMETER;
+    KPROCESS *Process;
+    if (!NT_SUCCESS(Status = ReferenceProcess(ProcessHandle, PROCESS_VM_OPERATION, &Process)))
+        return Status;
+    size_t Region = Size;
+    Status = MmFlushVirtualMemory(Process, &Base, &Region);
+    ObDereferenceObject(Process);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Size = Region;
+    IO_STATUS_BLOCK Iosb = { .Status = STATUS_SUCCESS, .Information = 0 };
+    if (!NT_SUCCESS(Status = MmCopyToUser(UserBase, &Base, sizeof(Base))) ||
+        !NT_SUCCESS(Status = MmCopyToUser(UserSize, &Size, sizeof(Size))))
+        return Status;
+    return MmCopyToUser(UserIosb, &Iosb, sizeof(Iosb));
 }

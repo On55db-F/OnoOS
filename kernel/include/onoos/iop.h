@@ -23,6 +23,8 @@ void IopSetBootDevice(DEVICE_OBJECT *Device);
 
 // Mounts the file system on a storage device if not already done.
 NTSTATUS IopMountVolume(DEVICE_OBJECT *RealDevice);
+void IopInitializeFileLock(void);
+void IopInitializeFileObjects(void);
 
 // Console (console.c).
 void IopConsoleInitialize(const char *CommandLine);

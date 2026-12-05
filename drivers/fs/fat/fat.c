@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: 2026 OnoOS contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// Read-only FAT12 / FAT16 / FAT32 file system driver with long file names.
+// FAT12 / FAT16 / FAT32 file system driver with long file names. Files are
+// written in place only: a write must stay inside the file's current size,
+// so no cluster is allocated and no directory entry changes.
 // Written from Microsoft's public "FAT: General Overview of On-Disk Format"
 // specification (boot sector and BPB, FAT type determination by cluster
 // count, cluster chains, directory entries, long name entries and their
@@ -10,7 +12,8 @@
 // The driver registers a control device; the I/O manager sends it
 // IRP_MN_MOUNT_VOLUME for each storage device, and it creates one volume
 // device per FAT volume found. Volume devices handle IRP_MJ_CREATE, READ,
-// QUERY_INFORMATION and CLOSE.
+// WRITE, QUERY_INFORMATION and CLOSE. Callers serialise requests (the I/O
+// manager's file lock).
 
 #include <onoos/iop.h>
 
@@ -62,6 +65,11 @@ typedef struct {
     // Last position looked up, to make sequential reads linear.
     uint32_t HintIndex;       // cluster index in the chain
     uint32_t HintCluster;
+    // Files: every cluster of the chain, built on the first seek backwards
+    // (random access, e.g. the page file, would otherwise walk the chain).
+    uint32_t *Map;
+    uint32_t MapCount;
+    bool MapFailed;
 } FAT_FCB;
 
 static DEVICE_OBJECT *FatControlDevice;
@@ -184,8 +192,48 @@ static uint64_t ClusterOffset(FAT_VOLUME *V, uint32_t Cluster)
 
 // Finds the Index-th cluster of the chain (0 = first). STATUS_END_OF_FILE
 // when the chain is shorter.
+#define FAT_MAP_MAX (1u << 20)      // clusters (4 MiB of map)
+
+static void BuildClusterMap(FAT_VOLUME *V, FAT_FCB *F)
+{
+    uint32_t Count = (uint32_t)(((uint64_t)F->Size + V->ClusterSize - 1) / V->ClusterSize);
+    F->MapFailed = true;
+    if (!Count || Count > FAT_MAP_MAX)
+        return;
+    uint32_t *Map = ExAllocatePoolWithTag((size_t)Count * sizeof(uint32_t), FAT_TAG);
+    if (!Map)
+        return;
+    uint32_t C = F->FirstCluster;
+    for (uint32_t i = 0; i < Count; i++) {
+        if (!IsValidCluster(V, C)) {
+            ExFreePoolWithTag(Map, FAT_TAG);
+            return;
+        }
+        Map[i] = C;
+        if (i + 1 < Count) {
+            uint32_t Next;
+            if (!NT_SUCCESS(NextCluster(V, C, &Next)) || IsEndOfChain(V, Next)) {
+                ExFreePoolWithTag(Map, FAT_TAG);
+                return;
+            }
+            C = Next;
+        }
+    }
+    F->Map = Map;
+    F->MapCount = Count;
+    F->MapFailed = false;
+}
+
 static NTSTATUS SeekCluster(FAT_VOLUME *V, FAT_FCB *F, uint32_t Index, uint32_t *Cluster)
 {
+    if (!F->Directory && !F->Map && !F->MapFailed && F->HintCluster && Index < F->HintIndex)
+        BuildClusterMap(V, F);
+    if (F->Map && Index < F->MapCount) {
+        F->HintIndex = Index;
+        F->HintCluster = F->Map[Index];
+        *Cluster = F->Map[Index];
+        return STATUS_SUCCESS;
+    }
     uint32_t C = F->FirstCluster, I = 0;
     if (F->HintCluster && F->HintIndex <= Index) {
         C = F->HintCluster;
@@ -270,6 +318,50 @@ static NTSTATUS ReadData(FAT_VOLUME *V, FAT_FCB *F, uint64_t Offset, void *Buffe
         Offset += Take;
         Length -= Take;
         *Got += Take;
+    }
+    return STATUS_SUCCESS;
+}
+
+// Drops the cached blocks that overlap [Offset, Offset + Length) after a
+// data write (a block can hold directory clusters next to file clusters).
+static void CacheInvalidate(FAT_VOLUME *V, uint64_t Offset, uint32_t Length)
+{
+    for (unsigned i = 0; i < CACHE_ENTRIES; i++) {
+        FAT_CACHE_BLOCK *C = &V->Cache[i];
+        if (C->Data && C->Offset != ~0ULL && C->Offset < Offset + Length && Offset < C->Offset + C->Length)
+            C->Offset = ~0ULL;
+    }
+}
+
+// Writes file data in place, inside the file's size and cluster chain.
+static NTSTATUS WriteData(FAT_VOLUME *V, FAT_FCB *F, uint64_t Offset, const void *Buffer, uint32_t Length,
+                          uint32_t *Done)
+{
+    *Done = 0;
+    const uint8_t *In = Buffer;
+    if (Offset > F->Size || Length > F->Size - Offset)
+        return STATUS_END_OF_FILE;      // growing files is not supported yet
+    while (Length) {
+        uint32_t Index = (uint32_t)(Offset / V->ClusterSize);
+        uint32_t Within = (uint32_t)(Offset % V->ClusterSize);
+        uint32_t Cluster;
+        NTSTATUS Status = SeekCluster(V, F, Index, &Cluster);
+        if (Status == STATUS_END_OF_FILE)
+            return STATUS_FILE_CORRUPT_ERROR;   // chain shorter than the size
+        if (!NT_SUCCESS(Status))
+            return Status;
+        uint32_t Take = V->ClusterSize - Within;
+        if (Take > Length)
+            Take = Length;
+        uint64_t Where = ClusterOffset(V, Cluster) + Within;
+        Status = IoWriteDeviceBytes(V->Device, Where, In, Take);
+        CacheInvalidate(V, Where, Take);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        In += Take;
+        Offset += Take;
+        Length -= Take;
+        *Done += Take;
     }
     return STATUS_SUCCESS;
 }
@@ -563,6 +655,23 @@ static NTSTATUS FatRead(DEVICE_OBJECT *Device, IRP *Irp)
     return Complete(Irp, Status, Got);
 }
 
+static NTSTATUS FatWrite(DEVICE_OBJECT *Device, IRP *Irp)
+{
+    FAT_VOLUME *V = VolumeOf(Device);
+    IO_STACK_LOCATION *Sp = IoGetCurrentIrpStackLocation(Irp);
+    FAT_FCB *Fcb = Sp->FileObject ? Sp->FileObject->FsContext : NULL;
+    if (!V || !Fcb)
+        return Complete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);
+    if (Fcb->Directory)
+        return Complete(Irp, STATUS_FILE_IS_A_DIRECTORY, 0);
+    if (Fcb->Attributes & ATTR_READ_ONLY)
+        return Complete(Irp, STATUS_ACCESS_DENIED, 0);
+    uint32_t Done = 0;
+    NTSTATUS Status = WriteData(V, Fcb, Sp->Parameters.Write.ByteOffset, Irp->UserBuffer,
+                                Sp->Parameters.Write.Length, &Done);
+    return Complete(Irp, Status, Done);
+}
+
 static NTSTATUS FatQueryInformation(DEVICE_OBJECT *Device, IRP *Irp)
 {
     IO_STACK_LOCATION *Sp = IoGetCurrentIrpStackLocation(Irp);
@@ -570,6 +679,16 @@ static NTSTATUS FatQueryInformation(DEVICE_OBJECT *Device, IRP *Irp)
     FAT_VOLUME *V = VolumeOf(Device);
     if (!V || !Fcb)
         return Complete(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);
+    if (Sp->Parameters.QueryFile.FileInformationClass == FileBasicInformation) {
+        if (Sp->Parameters.QueryFile.Length < sizeof(FILE_BASIC_INFORMATION))
+            return Complete(Irp, STATUS_BUFFER_TOO_SMALL, 0);
+        FILE_BASIC_INFORMATION *Basic = Irp->SystemBuffer;
+        memset(Basic, 0, sizeof(*Basic));       // times are not decoded yet
+        Basic->FileAttributes = Fcb->Attributes & (ATTR_READ_ONLY | ATTR_HIDDEN | ATTR_SYSTEM | ATTR_DIRECTORY | 0x20);
+        if (!Basic->FileAttributes)
+            Basic->FileAttributes = FILE_ATTRIBUTE_NORMAL;
+        return Complete(Irp, STATUS_SUCCESS, sizeof(*Basic));
+    }
     if (Sp->Parameters.QueryFile.FileInformationClass != FileStandardInformation)
         return Complete(Irp, STATUS_NOT_SUPPORTED, 0);
     if (Sp->Parameters.QueryFile.Length < sizeof(FILE_STANDARD_INFORMATION))
@@ -587,6 +706,9 @@ static NTSTATUS FatClose(DEVICE_OBJECT *Device, IRP *Irp)
 {
     FILE_OBJECT *File = IoGetCurrentIrpStackLocation(Irp)->FileObject;
     if (File && File->FsContext) {
+        FAT_FCB *Fcb = File->FsContext;
+        if (Fcb->Map)
+            ExFreePoolWithTag(Fcb->Map, FAT_TAG);
         ExFreePoolWithTag(File->FsContext, FAT_TAG);
         File->FsContext = NULL;
     }
@@ -598,6 +720,7 @@ NTSTATUS FatDriverEntry(DRIVER_OBJECT *Driver)
     Driver->MajorFunction[IRP_MJ_FILE_SYSTEM_CONTROL] = FatFileSystemControl;
     Driver->MajorFunction[IRP_MJ_CREATE] = FatCreate;
     Driver->MajorFunction[IRP_MJ_READ] = FatRead;
+    Driver->MajorFunction[IRP_MJ_WRITE] = FatWrite;
     Driver->MajorFunction[IRP_MJ_QUERY_INFORMATION] = FatQueryInformation;
     Driver->MajorFunction[IRP_MJ_CLOSE] = FatClose;
 

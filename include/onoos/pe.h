@@ -24,6 +24,12 @@
 #define PE_FILE_RELOCS_STRIPPED       0x0001u
 #define PE_FILE_DLL                   0x2000u
 
+// OptionalHeader.DllCharacteristics
+#define PE_DLLCHAR_HIGH_ENTROPY_VA    0x0020u
+#define PE_DLLCHAR_DYNAMIC_BASE       0x0040u
+#define PE_DLLCHAR_FORCE_INTEGRITY    0x0080u
+#define PE_DLLCHAR_NX_COMPAT          0x0100u
+
 // OptionalHeader.Subsystem
 #define PE_SUBSYSTEM_NATIVE           1
 #define PE_SUBSYSTEM_WINDOWS_GUI      2

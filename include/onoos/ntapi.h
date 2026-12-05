@@ -66,6 +66,28 @@ NTSYSAPI NTSTATUS NtQuerySection(HANDLE SectionHandle, ULONG SectionInformationC
                                  SIZE_T Length, SIZE_T *ReturnLength);
 NTSYSAPI NTSTATUS NtQueryInformationProcess(HANDLE ProcessHandle, ULONG ProcessInformationClass,
                                             void *ProcessInformation, ULONG Length, ULONG *ReturnLength);
+NTSYSAPI NTSTATUS NtFlushVirtualMemory(HANDLE ProcessHandle, void **BaseAddress, SIZE_T *RegionSize,
+                                       IO_STATUS_BLOCK *IoStatus);
+
+// Files. Names are "\\SystemRoot\\..." or "\\Device\\<volume>\\..."; files are
+// opened (FILE_OPEN), not created, and writes stay inside their size.
+NTSYSAPI NTSTATUS NtCreateFile(HANDLE *FileHandle, ACCESS_MASK DesiredAccess, const OBJECT_ATTRIBUTES *ObjectAttributes,
+                               IO_STATUS_BLOCK *IoStatusBlock, const LARGE_INTEGER *AllocationSize,
+                               ULONG FileAttributes, ULONG ShareAccess, ULONG CreateDisposition, ULONG CreateOptions,
+                               void *EaBuffer, ULONG EaLength);
+NTSYSAPI NTSTATUS NtOpenFile(HANDLE *FileHandle, ACCESS_MASK DesiredAccess, const OBJECT_ATTRIBUTES *ObjectAttributes,
+                             IO_STATUS_BLOCK *IoStatusBlock, ULONG ShareAccess, ULONG OpenOptions);
+NTSYSAPI NTSTATUS NtReadFile(HANDLE FileHandle, HANDLE Event, void *ApcRoutine, void *ApcContext,
+                             IO_STATUS_BLOCK *IoStatusBlock, void *Buffer, ULONG Length,
+                             const LARGE_INTEGER *ByteOffset, const ULONG *Key);
+NTSYSAPI NTSTATUS NtWriteFile(HANDLE FileHandle, HANDLE Event, void *ApcRoutine, void *ApcContext,
+                              IO_STATUS_BLOCK *IoStatusBlock, const void *Buffer, ULONG Length,
+                              const LARGE_INTEGER *ByteOffset, const ULONG *Key);
+NTSYSAPI NTSTATUS NtQueryInformationFile(HANDLE FileHandle, IO_STATUS_BLOCK *IoStatusBlock, void *FileInformation,
+                                         ULONG Length, ULONG FileInformationClass);
+NTSYSAPI NTSTATUS NtSetInformationFile(HANDLE FileHandle, IO_STATUS_BLOCK *IoStatusBlock,
+                                       const void *FileInformation, ULONG Length, ULONG FileInformationClass);
+
 // User APCs: Routine(Argument1, Argument2, Argument3) runs in the target
 // thread at its next alertable wait or NtTestAlert.
 typedef void (*PPS_APC_ROUTINE)(void *Argument1, void *Argument2, void *Argument3);
@@ -104,9 +126,46 @@ NTSYSAPI NTSTATUS NtQuerySecurityObject(HANDLE Handle, SECURITY_INFORMATION Secu
                                         ULONG *LengthNeeded);
 NTSYSAPI NTSTATUS NtSetSecurityObject(HANDLE Handle, SECURITY_INFORMATION SecurityInformation,
                                       PSECURITY_DESCRIPTOR SecurityDescriptor);
+NTSYSAPI NTSTATUS NtAdjustGroupsToken(HANDLE TokenHandle, BOOLEAN ResetToDefault, TOKEN_GROUPS *NewState,
+                                      ULONG BufferLength, TOKEN_GROUPS *PreviousState, ULONG *ReturnLength);
+NTSYSAPI NTSTATUS NtCreateToken(HANDLE *TokenHandle, ACCESS_MASK DesiredAccess,
+                                const OBJECT_ATTRIBUTES *ObjectAttributes, TOKEN_TYPE TokenType,
+                                LUID *AuthenticationId, LARGE_INTEGER *ExpirationTime, TOKEN_USER *User,
+                                TOKEN_GROUPS *Groups, TOKEN_PRIVILEGES *Privileges, TOKEN_OWNER *Owner,
+                                TOKEN_PRIMARY_GROUP *PrimaryGroup, TOKEN_DEFAULT_DACL *DefaultDacl,
+                                TOKEN_SOURCE *Source);
+NTSYSAPI NTSTATUS NtFilterToken(HANDLE ExistingTokenHandle, ULONG Flags, TOKEN_GROUPS *SidsToDisable,
+                                TOKEN_PRIVILEGES *PrivilegesToDelete, TOKEN_GROUPS *RestrictedSids,
+                                HANDLE *NewTokenHandle);
+NTSYSAPI NTSTATUS NtCompareTokens(HANDLE FirstTokenHandle, HANDLE SecondTokenHandle, BOOLEAN *Equal);
+NTSYSAPI NTSTATUS NtAllocateLocallyUniqueId(LUID *Luid);
+NTSYSAPI NTSTATUS NtAccessCheckByType(PSECURITY_DESCRIPTOR SecurityDescriptor, PSID PrincipalSelfSid,
+                                      HANDLE ClientToken, ACCESS_MASK DesiredAccess,
+                                      const OBJECT_TYPE_LIST *ObjectTypeList, ULONG ObjectTypeListLength,
+                                      const GENERIC_MAPPING *GenericMapping, PRIVILEGE_SET *PrivilegeSet,
+                                      ULONG *PrivilegeSetLength, ACCESS_MASK *GrantedAccess,
+                                      NTSTATUS *AccessStatus);
+NTSYSAPI NTSTATUS NtAccessCheckByTypeResultList(PSECURITY_DESCRIPTOR SecurityDescriptor, PSID PrincipalSelfSid,
+                                                HANDLE ClientToken, ACCESS_MASK DesiredAccess,
+                                                const OBJECT_TYPE_LIST *ObjectTypeList, ULONG ObjectTypeListLength,
+                                                const GENERIC_MAPPING *GenericMapping, PRIVILEGE_SET *PrivilegeSet,
+                                                ULONG *PrivilegeSetLength, ACCESS_MASK *GrantedAccessList,
+                                                NTSTATUS *AccessStatusList);
+
+// Impersonation. NtSetInformationThread supports ThreadImpersonationToken
+// (a token handle, or NULL to stop impersonating).
+NTSYSAPI NTSTATUS NtSetInformationThread(HANDLE ThreadHandle, ULONG ThreadInformationClass,
+                                         void *ThreadInformation, ULONG ThreadInformationLength);
+NTSYSAPI NTSTATUS NtImpersonateThread(HANDLE ServerThreadHandle, HANDLE ClientThreadHandle,
+                                      SECURITY_QUALITY_OF_SERVICE *SecurityQos);
+NTSYSAPI NTSTATUS NtImpersonateAnonymousToken(HANDLE ThreadHandle);
+
 // Enables or disables a privilege in the process token (or, with
-// CurrentThread, the thread token, which does not exist yet: STATUS_NO_TOKEN).
+// CurrentThread, the token the thread impersonates: STATUS_NO_TOKEN if none).
 NTSYSAPI NTSTATUS RtlAdjustPrivilege(ULONG Privilege, BOOLEAN Enable, BOOLEAN CurrentThread, BOOLEAN *WasEnabled);
+// Makes the calling thread impersonate a copy of its process token at the
+// given level (ImpersonateSelf).
+NTSYSAPI NTSTATUS RtlImpersonateSelf(SECURITY_IMPERSONATION_LEVEL ImpersonationLevel);
 
 // NtQueryVirtualMemory information classes, NtDuplicateObject options.
 #define MemoryBasicInformation    0

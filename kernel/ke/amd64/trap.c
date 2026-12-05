@@ -74,6 +74,7 @@ static void UserException(KTRAP_FRAME *Frame, NTSTATUS Code, uint64_t Address)
 }
 
 bool KiIsFrozen(void);
+bool KiEmulateUmip(KTRAP_FRAME *Frame);
 
 static void DispatchException(KTRAP_FRAME *Frame)
 {
@@ -130,6 +131,8 @@ static void DispatchException(KTRAP_FRAME *Frame)
 
     if (Mode == UserMode && Frame->Vector != 2 && Frame->Vector != 8 && Frame->Vector != 18) {
         KeEnableInterrupts();
+        if (Frame->Vector == 13 && KiEmulateUmip(Frame))
+            return;     // SGDT/SIDT/SLDT/SMSW/STR with UMIP on: emulated
         UserException(Frame, ExceptionCode(Frame->Vector), Frame->Rip);
         return;
     }

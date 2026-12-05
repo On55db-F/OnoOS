@@ -10,3 +10,6 @@ target_sources(onokrnl PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/fs/fat/fat.c
     ${CMAKE_CURRENT_SOURCE_DIR}/input/i8042/i8042.c
 )
+
+# Loadable driver images (.sys), each signed after linking.
+add_subdirectory(sample/onotest)

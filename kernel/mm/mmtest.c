@@ -373,6 +373,133 @@ static void TestMappedFile(KPROCESS *A)
     ObDereferenceObject(S);                 // closes the file
 }
 
+// --- The page file -----------------------------------------------------------
+
+static void TestPageFile(KPROCESS *A)
+{
+    if (!MiPageFileActive()) {
+        KdPrint("  (no page file: page file test skipped)\n");
+        return;
+    }
+    enum { Pages = 64 };
+    KAPC_STATE Apc;
+    KeStackAttachProcess(A, &Apc);
+    void *Base = NULL;
+    size_t Size = Pages * PAGE_SIZE;
+    MmAllocateVirtualMemory(NULL, &Base, &Size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    for (uint64_t i = 0; i < Pages; i++) {
+        uint64_t Pattern[2] = { 0x5041474546494C45ULL ^ i, i * 0x0101010101010101ULL };
+        MmCopyToUser((uint8_t *)Base + i * PAGE_SIZE + (i % 8) * 64, Pattern, sizeof(Pattern));
+    }
+    KeUnstackDetachProcess(&Apc);
+
+    MM_SYSTEM_STATISTICS Before;
+    MmQuerySystemStatistics(&Before);
+    uint64_t Resident = A->AddressSpace->ResidentPages;
+    uint64_t Out = MmPageOutProcess(A, MM_TRIM_ALL);
+    uint64_t AfterOut = A->AddressSpace->ResidentPages;
+    MM_SYSTEM_STATISTICS Mid;
+    MmQuerySystemStatistics(&Mid);
+    Check(Out >= Pages && AfterOut <= Resident - Pages && A->AddressSpace->PagedOutPages == Out &&
+          Mid.PageFileInUse >= Before.PageFileInUse + Pages,
+          "page file: written pages of a process go to the page file");
+
+    bool Same = true;
+    for (uint64_t i = 0; i < Pages; i++) {
+        uint64_t Pattern[2] = { 0x5041474546494C45ULL ^ i, i * 0x0101010101010101ULL }, Back[2] = { 0 };
+        ReadIn(A, (uint64_t)Base + i * PAGE_SIZE + (i % 8) * 64, Back, sizeof(Back));
+        Same &= !memcmp(Pattern, Back, sizeof(Back));
+    }
+    MM_SYSTEM_STATISTICS After;
+    MmQuerySystemStatistics(&After);
+    Check(Same && After.PagesReadFromPageFile >= Before.PagesReadFromPageFile + Pages &&
+          A->AddressSpace->PagedOutPages == Out - Pages,
+          "page file: pages come back intact on access");
+
+    // Paged out again, then freed without being touched: slots are released.
+    MmPageOutProcess(A, MM_TRIM_ALL);
+    size_t Zero = 0;
+    MmFreeVirtualMemory(A, &Base, &Zero, MEM_RELEASE);
+    MmQuerySystemStatistics(&After);
+    // Out - Pages other private pages of A (earlier tests) stay paged out.
+    Check(After.PageFileInUse == Before.PageFileInUse + (Out - Pages),
+          "page file: freeing paged-out memory releases its slots");
+}
+
+// --- Writable file mappings ------------------------------------------------------
+
+#define MAP_TEST_FILE "\\Device\\Harddisk0\\Partition1\\ONOMAP.DAT"
+
+static void TestWritableMapping(KPROCESS *A)
+{
+    IO_FILE *File, *Second;
+    if (!NT_SUCCESS(IoOpenFile(MAP_TEST_FILE, &File))) {
+        KdPrint("  (no %s: writable mapping test skipped)\n", MAP_TEST_FILE);
+        return;
+    }
+    if (!NT_SUCCESS(IoOpenFile(MAP_TEST_FILE, &Second))) {
+        IoCloseFile(File);
+        return;
+    }
+    char Key[96];
+    IoGetFileKey(Second, Key, sizeof(Key));
+    SECTION *S, *T;
+    NTSTATUS St = MmCreateFileSection(KernelMode, NULL, 0, PAGE_READWRITE, 0, File, true, &S);
+    NTSTATUS St2 = MmCreateFileSection(KernelMode, NULL, 0, PAGE_READONLY, 0, Second, false, &T);
+    Check(NT_SUCCESS(St) && NT_SUCCESS(St2) && S->Segment == T->Segment,
+          "file: writable section; sections of one file share its pages");
+    if (!NT_SUCCESS(St) || !NT_SUCCESS(St2)) {
+        if (NT_SUCCESS(St)) ObDereferenceObject(S); else IoCloseFile(File);
+        if (NT_SUCCESS(St2)) ObDereferenceObject(T); else IoCloseFile(Second);
+        return;
+    }
+    void *Rw = NULL, *Ro = NULL;
+    size_t SizeRw = 0, SizeRo = 0;
+    uint64_t Off = 0, OffRo = 0;
+    NTSTATUS M1 = MmMapViewOfSection(S, A, &Rw, &Off, &SizeRw, 0, PAGE_READWRITE);
+    NTSTATUS M2 = MmMapViewOfSection(T, A, &Ro, &OffRo, &SizeRo, 0, PAGE_READONLY);
+    static const char Text[] = "kernel mapped write";
+    NTSTATUS W = WriteIn(A, (uint64_t)Rw + 0x2010, Text, sizeof(Text));
+    char Seen[sizeof(Text)] = { 0 };
+    ReadIn(A, (uint64_t)Ro + 0x2010, Seen, sizeof(Seen));
+    Check(NT_SUCCESS(M1) && NT_SUCCESS(M2) && NT_SUCCESS(W) && !memcmp(Seen, Text, sizeof(Text)),
+          "file: a write through a writable view shows in every view of the file");
+
+    MM_SYSTEM_STATISTICS Before;
+    MmQuerySystemStatistics(&Before);
+    MmUnmapViewOfSection(A, Rw);            // the dirty bit is collected here...
+    MiWriteBackDirtyPages();                // ... and the page written back
+    MM_SYSTEM_STATISTICS After;
+    MmQuerySystemStatistics(&After);
+    IO_FILE *Check3;
+    char OnDisk[sizeof(Text)] = { 0 };
+    uint32_t Got = 0;
+    if (NT_SUCCESS(IoOpenFile(MAP_TEST_FILE, &Check3))) {
+        IoReadFile(Check3, 0x2010, OnDisk, sizeof(OnDisk), &Got);
+        IoCloseFile(Check3);
+    }
+    Check(After.MappedPagesWritten > Before.MappedPagesWritten && Got == sizeof(Text) &&
+          !memcmp(OnDisk, Text, sizeof(Text)),
+          "file: modified pages are written back to the file");
+
+    // File writes reach the mapped pages.
+    static const char Late[] = "write after mapping";
+    IO_FILE *Writer;
+    uint32_t Done = 0;
+    NTSTATUS Wf = IoOpenFile(MAP_TEST_FILE, &Writer);
+    if (NT_SUCCESS(Wf)) {
+        Wf = MmWriteFileCoherent(Writer, Key, 0x2100, Late, sizeof(Late), &Done);
+        IoCloseFile(Writer);
+    }
+    char InView[sizeof(Late)] = { 0 };
+    ReadIn(A, (uint64_t)Ro + 0x2100, InView, sizeof(InView));
+    Check(NT_SUCCESS(Wf) && Done == sizeof(Late) && !memcmp(InView, Late, sizeof(Late)),
+          "file: file writes are seen by existing views");
+    MmUnmapViewOfSection(A, Ro);
+    ObDereferenceObject(S);
+    ObDereferenceObject(T);
+}
+
 // --- Zero-page reclaim -------------------------------------------------------------
 
 static void TestZeroPages(KPROCESS *A)
@@ -426,6 +553,8 @@ void MmRunSectionSelfTests(void)
     TestRelocation(B);
     TestMappedFile(A);
     TestZeroPages(A);
+    TestPageFile(A);
+    TestWritableMapping(A);
     DeleteProcess(A);
     DeleteProcess(B);
 
@@ -433,8 +562,8 @@ void MmRunSectionSelfTests(void)
     MmQuerySystemStatistics(&After);
     Check(After.CopyOnWriteFaults >= Before.CopyOnWriteFaults + 3 && After.PageReads > Before.PageReads &&
           After.ZeroPagesReclaimed >= Before.ZeroPagesReclaimed + 3 && After.TrimmedPages > Before.TrimmedPages &&
-          After.Sections == Before.Sections,
-          "stats: copy-on-write, page reads, trimming counters; every section object deleted");
+          After.Sections == Before.Sections && After.PageFileInUse == Before.PageFileInUse,
+          "stats: copy-on-write, page reads, trimming counters; every section object and page file slot released");
 
     // Every page is back, apart from the ntdll pages still cached (dropped
     // now) and the page tables of the system view area, which stay.

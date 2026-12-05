@@ -258,12 +258,23 @@ static void TestTimers(void)
     KeSetTimer(&Timer, Ms(25), &Dpc);
     NTSTATUS S = KeWaitForSingleObject(&Timer, Executive, KernelMode, false, NULL);
     uint64_t Elapsed = (KeQueryInterruptTime() - T0) / 10000;
+    // The timer is signalled and its DPC queued on the processor that expires
+    // timers; with several processors the waiter can resume on another one
+    // before that DPC has run, so give it a moment.
+    for (int i = 0; i < 100 && TimerDpcs == 0; i++) {
+        LARGE_INTEGER Tick = Ms(1);
+        KeDelayExecutionThread(KernelMode, false, &Tick);
+    }
     Check(S == STATUS_WAIT_0 && Elapsed >= 25 && TimerDpcs == 1, "timer: one-shot timer signals and runs its DPC");
 
     KeSetTimerEx(&Timer, Ms(10), 10, &Dpc);
     for (int i = 0; i < 3; i++)
         KeWaitForSingleObject(&Timer, Executive, KernelMode, false, NULL);
     KeCancelTimer(&Timer);
+    for (int i = 0; i < 100 && TimerDpcs < 4; i++) {
+        LARGE_INTEGER Tick = Ms(1);
+        KeDelayExecutionThread(KernelMode, false, &Tick);
+    }
     Check(TimerDpcs >= 4, "timer: periodic timer fires repeatedly");
 }
 

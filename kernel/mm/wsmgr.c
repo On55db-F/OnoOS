@@ -1,17 +1,17 @@
 // SPDX-FileCopyrightText: 2026 OnoOS contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// Working sets without a page file, and memory statistics.
+// Working sets and memory statistics.
 //
-// The working set of a process is the set of its resident user pages. With
-// no page file, a page can be taken away from a process only if it can be
-// brought back without loss:
+// The working set of a process is the set of its resident user pages. A
+// page can be taken away from a process only if it can be brought back
+// without loss:
 //   - a page of a section that the process has not copied (image and file
 //     pages, shared memory): the section keeps it, the process faults it
 //     back in from there;
 //   - a private page that holds only zeroes: it becomes demand-zero again.
-// Other private pages (written data, copied pages) stay resident; a page
-// file or swap partition is a later addition.
+//   - any other private page (written data, copied pages), when a page file
+//     exists: it is written there first (pagefile.c).
 //
 // Pages are aged with the accessed bit of their PTE (Intel SDM vol. 3,
 // 4.8 "Accessed and Dirty Flags"): one pass clears it, the next one trims
@@ -19,9 +19,11 @@
 // least recently used, as described in general terms in "Windows
 // Internals", working set management).
 //
-// The working-set manager thread checks free memory every second. Below the
-// low-water mark it ages and trims every process and frees the file cache
-// pages that no process maps (MmTrimSectionCache).
+// The working-set manager thread runs every second. It writes back the pages
+// modified through writable file views (like a lazy writer), and below the
+// low-water mark it ages and trims every process, frees the file cache
+// pages that no process maps (MmTrimSectionCache) and pages out unused
+// private pages.
 
 #include "mi.h"
 #include <onoos/amd64.h>
@@ -65,9 +67,12 @@ static uint64_t TrimAddressSpace(MM_ADDRESS_SPACE *As, uint32_t Flags)
             bool Shared = V->Type != MEM_PRIVATE && !(State & MI_PAGE_PRIVATE);
 
             if (Candidate && Shared) {
-                // The section keeps the page: drop the process's mapping.
-                *Pte = 0;
+                // The section keeps the page: drop the process's mapping
+                // (a page written through a writable file view is written
+                // back to the file later).
+                uint64_t Was = __atomic_exchange_n(Pte, 0, __ATOMIC_ACQ_REL);
                 MiFlushProcessTlb(P, Va, 1);
+                MiNoteViewPteDirty(V, Va, Was);
                 MiReleasePage(Entry & PTE_ADDR_MASK);
                 As->ResidentPages--;
                 Trimmed++;
@@ -130,6 +135,7 @@ static void WorkingSetManager(void *Context)
     LARGE_INTEGER Second = { .QuadPart = -10000000LL };
     for (;;) {
         KeDelayExecutionThread(KernelMode, false, &Second);
+        MiWriteBackDirtyPages();
         uint64_t Free = MmGetFreePageCount();
         if (Free >= 2 * Low)
             continue;
@@ -140,9 +146,13 @@ static void WorkingSetManager(void *Context)
             Flags |= MM_TRIM_UNUSED | MM_TRIM_ZERO_PAGES;
         uint64_t Trimmed = MmTrimWorkingSets(NULL, Flags);
         uint64_t Cache = Free < Low ? MmTrimSectionCache() : 0;
-        if (Trimmed || Cache)
-            KdPrint("mm: low memory (%llu KiB free): %llu pages trimmed, %llu cache pages freed\n",
-                    (Free * PAGE_SIZE) >> 10, Trimmed, Cache);
+        uint64_t Out = 0;
+        Free = MmGetFreePageCount();
+        if (Free < Low)
+            Out = MiPageOutWorkingSets(MM_TRIM_UNUSED, 2 * Low - Free);
+        if (Trimmed || Cache || Out)
+            KdPrint("mm: low memory (%llu KiB free): %llu pages trimmed, %llu cache pages freed, "
+                    "%llu pages written to the page file\n", (Free * PAGE_SIZE) >> 10, Trimmed, Cache, Out);
     }
 }
 
@@ -166,7 +176,8 @@ void MmQuerySystemStatistics(MM_SYSTEM_STATISTICS *S)
     S->TotalPages = MmGetTotalPageCount();
     S->FreePages = MmGetFreePageCount();
     S->CommittedPages = MiCounters.CommittedPages;
-    S->CommitLimit = S->TotalPages;
+    MiQueryPageFileStatistics(&S->PageFilePages, &S->PageFileInUse, &S->PageFilePeak);
+    S->CommitLimit = S->TotalPages + S->PageFilePages;
     S->SharedPages = MiCountSharedPages();
     S->SectionPages = MiCounters.SectionPages;
     S->Sections = MiCounters.Sections;
@@ -178,4 +189,7 @@ void MmQuerySystemStatistics(MM_SYSTEM_STATISTICS *S)
     S->TrimmedPages = MiCounters.TrimmedPages;
     S->ZeroPagesReclaimed = MiCounters.ZeroPagesReclaimed;
     S->CachePagesFreed = MiCounters.CachePagesFreed;
+    S->PagesWrittenToPageFile = MiCounters.PagesWrittenToPageFile;
+    S->PagesReadFromPageFile = MiCounters.PagesReadFromPageFile;
+    S->MappedPagesWritten = MiCounters.MappedPagesWritten;
 }

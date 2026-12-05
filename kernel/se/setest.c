@@ -4,7 +4,9 @@
 // Boot self-tests for the security reference monitor: SIDs, privileges,
 // the access check (allow, deny, order, owner rights, NULL and empty DACLs,
 // MAXIMUM_ALLOWED, generic mapping, integrity levels), inheritance, token
-// duplication, and access checks wired into the object manager.
+// duplication, logon sessions, restricted, filtered and linked tokens,
+// object ACEs and object type trees, and access checks wired into the
+// object manager. Impersonation needs a user thread: onoinit tests it.
 
 #include <onoos/se.h>
 #include <onoos/ex.h>
@@ -22,7 +24,9 @@ static struct { uint8_t R, C; SID_IDENTIFIER_AUTHORITY A; uint32_t S[5]; } TestU
     SID_REVISION, 5, SECURITY_NT_AUTHORITY, { 21, 1, 2, 3, 1001 }
 };
 
-static TOKEN *MakeUserToken(PSID Integrity)
+static LUID TestLogon;
+
+static TOKEN *MakeUserToken(PSID Integrity, const char *What)
 {
     SID_AND_ATTRIBUTES Groups[] = {
         { SeAliasUsersSid, SE_GROUP_MANDATORY | SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT },
@@ -46,10 +50,10 @@ static TOKEN *MakeUserToken(PSID Integrity)
     T.Privileges = Privileges;
     T.DefaultDacl = Dacl;
     T.TokenType = TokenPrimary;
-    T.AuthenticationId = SeAllocateLuid();
+    T.AuthenticationId = TestLogon;
     T.SourceName = "OnoTest";
     TOKEN *Token = NULL;
-    Check(NT_SUCCESS(SepCreateToken(&T, &Token)), "se: create a user token");
+    Check(NT_SUCCESS(SepCreateToken(&T, &Token)), What);
     return Token;
 }
 
@@ -368,16 +372,235 @@ static void TestObjects(TOKEN *User)
     ObCloseHandle(H, KernelMode);
 }
 
+// --- Logon sessions ------------------------------------------------------------
+
+static void TestLogonSessions(TOKEN *User)
+{
+    Check(SeLogonSessionExists((LUID)SYSTEM_LUID) && SeLogonSessionExists((LUID)ANONYMOUS_LOGON_LUID),
+          "se: well-known logon sessions exist");
+    Check(SeLogonSessionTokenCount(TestLogon) >= 2, "se: tokens count in their logon session");
+    Check(SeDeleteLogonSession((LUID)SYSTEM_LUID) == STATUS_ACCESS_DENIED, "se: well-known sessions cannot end");
+
+    SE_TOKEN_TEMPLATE T = { 0 };
+    T.User = SeLocalServiceSid;
+    T.TokenType = TokenPrimary;
+    T.AuthenticationId = SeAllocateLuid();          // no such session
+    TOKEN *Token = NULL;
+    Check(SepCreateToken(&T, &Token) == STATUS_NO_SUCH_LOGON_SESSION,
+          "se: a token needs an existing logon session");
+
+    LUID Session;
+    Check(NT_SUCCESS(SeCreateLogonSession(&Session)) && SeLogonSessionExists(Session), "se: create a logon session");
+    T.AuthenticationId = Session;
+    Check(NT_SUCCESS(SepCreateToken(&T, &Token)) && SeLogonSessionTokenCount(Session) == 1,
+          "se: token in a new logon session");
+    TOKEN *Copy = NULL;
+    Check(NT_SUCCESS(SeDuplicateToken(Token, TokenPrimary, SecurityAnonymous, false, &Copy)) &&
+              SeLogonSessionTokenCount(Session) == 2,
+          "se: a duplicate stays in the same logon session");
+    Check(NT_SUCCESS(SeDeleteLogonSession(Session)) && !SeLogonSessionExists(Session) &&
+              SepCreateToken(&T, &(TOKEN *){ NULL }) == STATUS_NO_SUCH_LOGON_SESSION,
+          "se: an ended logon session takes no new tokens");
+    if (Copy)
+        ObDereferenceObject(Copy);
+    if (Token)
+        ObDereferenceObject(Token);
+    Check(SeLogonSessionTokenCount(Session) == 0, "se: logon session goes away with its last token");
+    (void)User;
+}
+
+// --- Restricted, filtered and linked tokens -------------------------------------------
+
+static void TestRestricted(TOKEN *User)
+{
+    uint8_t B[128];
+    // Everyone: everything; Users: query only.
+    ACL *Dacl = NewAcl(B, sizeof(B));
+    RtlAddAccessAllowedAce(Dacl, ACL_REVISION, EVENT_ALL_ACCESS, SeWorldSid);
+    RtlAddAccessAllowedAce(Dacl, ACL_REVISION, EVENT_QUERY_STATE, SeAliasUsersSid);
+    PSECURITY_DESCRIPTOR Sd = MakeSd(SeAliasAdminsSid, Dacl, NULL);
+
+    SID_AND_ATTRIBUTES Users = { SeAliasUsersSid, 0 };
+    TOKEN *R = NULL, *W = NULL, *D = NULL, *M = NULL;
+    Check(NT_SUCCESS(SeFilterToken(User, 0, 0, NULL, 0, NULL, 1, &Users, &R)) && SeTokenIsRestricted(R) &&
+              (R->TokenFlags & SEP_TOKEN_FILTERED),
+          "se: NtFilterToken makes a restricted token");
+    if (R) {
+        Check(Allowed(Sd, User, EVENT_MODIFY_STATE) && !Allowed(Sd, R, EVENT_MODIFY_STATE),
+              "se: restricting SIDs must also grant the access");
+        Check(Allowed(Sd, R, EVENT_QUERY_STATE), "se: restricted token keeps what both checks grant");
+        Check(Allowed(Sd, R, MAXIMUM_ALLOWED) && Granted == EVENT_QUERY_STATE,
+              "se: MAXIMUM_ALLOWED for a restricted token is the intersection");
+        ObDereferenceObject(R);
+    }
+    Check(NT_SUCCESS(SeFilterToken(User, WRITE_RESTRICTED, 0, NULL, 0, NULL, 1, &Users, &W)), "se: write-restricted token");
+    if (W) {
+        Check(Allowed(Sd, W, SYNCHRONIZE | EVENT_QUERY_STATE) && !Allowed(Sd, W, EVENT_MODIFY_STATE),
+              "se: write-restricted token: reads unrestricted, writes restricted");
+        ObDereferenceObject(W);
+    }
+    SeReleaseSecurityDescriptor(Sd);
+
+    // Disabled SIDs become deny-only.
+    Dacl = NewAcl(B, sizeof(B));
+    RtlAddAccessAllowedAce(Dacl, ACL_REVISION, EVENT_QUERY_STATE, SeAliasUsersSid);
+    Sd = MakeSd(SeAliasAdminsSid, Dacl, NULL);
+    Check(NT_SUCCESS(SeFilterToken(User, DISABLE_MAX_PRIVILEGE, 1, &Users, 0, NULL, 0, NULL, &D)) &&
+              D->PrivilegeCount == 1 && D->Privileges[0].Luid.LowPart == SE_CHANGE_NOTIFY_PRIVILEGE,
+          "se: DISABLE_MAX_PRIVILEGE keeps only SeChangeNotifyPrivilege");
+    if (D) {
+        Check(Allowed(Sd, User, EVENT_QUERY_STATE) && !Allowed(Sd, D, EVENT_QUERY_STATE),
+              "se: a disabled SID no longer matches allow ACEs");
+        ObDereferenceObject(D);
+    }
+    SeReleaseSecurityDescriptor(Sd);
+
+    // LUA: the limited token of an administrator.
+    Check(NT_SUCCESS(SeFilterToken(SeSystemToken, LUA_TOKEN, 0, NULL, 0, NULL, 0, NULL, &M)) && !SeTokenIsAdmin(M) &&
+              SeTokenIntegrityLevel(M) == SECURITY_MANDATORY_MEDIUM_RID && M->ElevationType == TokenElevationTypeLimited &&
+              !SePrivilegeEnabled(M, SeLuid(SE_TCB_PRIVILEGE), UserMode),
+          "se: LUA token: Administrators deny-only, medium integrity, few privileges");
+
+    // Link an elevated copy and its limited token.
+    TOKEN *Full = NULL;
+    if (M && NT_SUCCESS(SeDuplicateToken(SeSystemToken, TokenPrimary, SecurityAnonymous, false, &Full))) {
+        SeLinkTokens(Full, M);
+        TOKEN *A = SeReferenceLinkedToken(M), *Bk = SeReferenceLinkedToken(Full);
+        Check(A == Full && Bk == M && Full->ElevationType == TokenElevationTypeFull,
+              "se: linked tokens point at each other");
+        if (A)
+            ObDereferenceObject(A);
+        if (Bk)
+            ObDereferenceObject(Bk);
+        ObDereferenceObject(M);                     // the limited token goes away
+        M = NULL;
+        TOKEN *Gone = SeReferenceLinkedToken(Full);
+        Check(!Gone, "se: link is cut when the limited token is deleted");
+        if (Gone)
+            ObDereferenceObject(Gone);
+        ObDereferenceObject(Full);
+    }
+    if (M)
+        ObDereferenceObject(M);
+}
+
+// --- Object ACEs and object type trees -----------------------------------------------
+
+static const SE_GUID GuidRoot = { 0x11111111, 1, 1, { 1 } }, GuidSet = { 0x22222222, 2, 2, { 2 } };
+static const SE_GUID GuidPropA = { 0x33333333, 3, 3, { 3 } }, GuidPropB = { 0x44444444, 4, 4, { 4 } };
+static const SE_GUID GuidOther = { 0x55555555, 5, 5, { 5 } };
+
+static void TestObjectAces(TOKEN *User)
+{
+    // Tree: Root { Set { PropA, PropB }, Other }.
+    SE_OBJECT_TYPE_NODE Tree[] = { { 0, GuidRoot }, { 1, GuidSet }, { 2, GuidPropA }, { 2, GuidPropB },
+                                   { 1, GuidOther } };
+    ACCESS_MASK G[5];
+    NTSTATUS St[5];
+    uint8_t B[256];
+    ACL *Dacl = NewAcl(B, sizeof(B));
+    Check(NT_SUCCESS(RtlAddAccessAllowedObjectAce(Dacl, ACL_REVISION_DS, 0, EVENT_QUERY_STATE, &GuidSet, NULL,
+                                                  SeAliasUsersSid)) &&
+              Dacl->AclRevision == ACL_REVISION_DS && RtlValidAcl(Dacl),
+          "se: build an ACL with an object ACE");
+    PSECURITY_DESCRIPTOR Sd = MakeSd(SeAliasAdminsSid, Dacl, NULL);
+    SeAccessCheckByType(Sd, NULL, User, EVENT_QUERY_STATE, 0, Tree, 5, &EventMapping, UserMode, true, G, St, NULL);
+    Check(St[1] == STATUS_SUCCESS && St[2] == STATUS_SUCCESS && St[3] == STATUS_SUCCESS &&
+              St[4] == STATUS_ACCESS_DENIED && St[0] == STATUS_ACCESS_DENIED,
+          "se: object allow ACE grants its node and the nodes below, not its parent");
+    Check(!Allowed(Sd, User, EVENT_QUERY_STATE), "se: object ACE with a type is skipped without a type tree");
+    SeReleaseSecurityDescriptor(Sd);
+
+    // Both children granted: the root is granted too.
+    RtlAddAccessAllowedObjectAce(Dacl, ACL_REVISION_DS, 0, EVENT_QUERY_STATE, &GuidOther, NULL, SeWorldSid);
+    Sd = MakeSd(SeAliasAdminsSid, Dacl, NULL);
+    SeAccessCheckByType(Sd, NULL, User, EVENT_QUERY_STATE, 0, Tree, 5, &EventMapping, UserMode, false, G, St, NULL);
+    Check(St[0] == STATUS_SUCCESS && G[0] == EVENT_QUERY_STATE, "se: a node whose children are all granted is granted");
+    SeReleaseSecurityDescriptor(Sd);
+
+    // A deny on a property denies it, the nodes above it, not its sibling.
+    Dacl = NewAcl(B, sizeof(B));
+    RtlAddAccessDeniedObjectAce(Dacl, ACL_REVISION_DS, 0, EVENT_MODIFY_STATE, &GuidPropB, NULL, SeWorldSid);
+    RtlAddAccessAllowedAce(Dacl, ACL_REVISION_DS, EVENT_ALL_ACCESS, SeWorldSid);
+    Sd = MakeSd(SeAliasAdminsSid, Dacl, NULL);
+    SeAccessCheckByType(Sd, NULL, User, EVENT_MODIFY_STATE, 0, Tree, 5, &EventMapping, UserMode, true, G, St, NULL);
+    Check(St[3] == STATUS_ACCESS_DENIED && St[1] == STATUS_ACCESS_DENIED && St[0] == STATUS_ACCESS_DENIED &&
+              St[2] == STATUS_SUCCESS && St[4] == STATUS_SUCCESS,
+          "se: object deny ACE denies its node and the nodes above it");
+    SeAccessCheckByType(Sd, NULL, User, MAXIMUM_ALLOWED, 0, Tree, 5, &EventMapping, UserMode, true, G, St, NULL);
+    Check(G[3] == (EVENT_ALL_ACCESS & ~EVENT_MODIFY_STATE) && G[2] == EVENT_ALL_ACCESS,
+          "se: MAXIMUM_ALLOWED per node of the tree");
+    SeReleaseSecurityDescriptor(Sd);
+
+    // An object ACE without an object type is an ordinary ACE.
+    Dacl = NewAcl(B, sizeof(B));
+    RtlAddAccessAllowedObjectAce(Dacl, ACL_REVISION_DS, 0, EVENT_QUERY_STATE, NULL, NULL, SeWorldSid);
+    Sd = MakeSd(SeAliasAdminsSid, Dacl, NULL);
+    Check(Allowed(Sd, User, EVENT_QUERY_STATE), "se: object ACE without a type applies to the whole object");
+    SeReleaseSecurityDescriptor(Sd);
+
+    // PRINCIPAL SELF stands for the SID the caller names.
+    Dacl = NewAcl(B, sizeof(B));
+    RtlAddAccessAllowedAce(Dacl, ACL_REVISION, EVENT_QUERY_STATE, SePrincipalSelfSid);
+    Sd = MakeSd(SeAliasAdminsSid, Dacl, NULL);
+    SeAccessCheckByType(Sd, &TestUser, User, EVENT_QUERY_STATE, 0, NULL, 0, &EventMapping, UserMode, false, G, St,
+                        NULL);
+    NTSTATUS WithSelf = St[0];
+    SeAccessCheckByType(Sd, NULL, User, EVENT_QUERY_STATE, 0, NULL, 0, &EventMapping, UserMode, false, G, St, NULL);
+    Check(WithSelf == STATUS_SUCCESS && St[0] == STATUS_ACCESS_DENIED, "se: PRINCIPAL SELF matches the named SID only");
+    SeReleaseSecurityDescriptor(Sd);
+
+    // Malformed trees are refused.
+    SE_OBJECT_TYPE_NODE Bad[] = { { 0, GuidRoot }, { 2, GuidSet } };
+    SE_OBJECT_TYPE_NODE Twice[] = { { 0, GuidRoot }, { 1, GuidRoot } };
+    Check(SeAccessCheckByType(Sd, NULL, User, 0, 0, Bad, 2, &EventMapping, UserMode, false, G, St, NULL) ==
+                  STATUS_INVALID_PARAMETER &&
+              !SepValidObjectTypeList(Twice, 2),
+          "se: malformed object type trees are refused");
+
+    // Inheritance keeps the object type; an ACE for children of one type
+    // does not apply to an object created without a type.
+    Dacl = NewAcl(B, sizeof(B));
+    RtlAddAccessAllowedObjectAce(Dacl, ACL_REVISION_DS, OBJECT_INHERIT_ACE, EVENT_QUERY_STATE, &GuidSet, NULL,
+                                 SeWorldSid);
+    RtlAddAccessAllowedObjectAce(Dacl, ACL_REVISION_DS, OBJECT_INHERIT_ACE, EVENT_ALL_ACCESS, NULL, &GuidOther,
+                                 SeWorldSid);
+    PSECURITY_DESCRIPTOR Parent = MakeSd(SeAliasAdminsSid, Dacl, NULL), Child = NULL;
+    NTSTATUS S = SeAssignSecurity(Parent, NULL, &Child, false, User, &EventMapping, KernelMode);
+    BOOLEAN Present = false, Defaulted;
+    ACL *Inherited = NULL;
+    if (NT_SUCCESS(S))
+        RtlGetDaclSecurityDescriptor(Child, &Present, &Inherited, &Defaulted);
+    void *Ace = NULL;
+    Check(Present && Inherited && Inherited->AceCount == 1 && Inherited->AclRevision == ACL_REVISION_DS &&
+              NT_SUCCESS(RtlGetAce(Inherited, 0, &Ace)) && RtlAceObjectType(Ace) &&
+              memcmp(RtlAceObjectType(Ace), &GuidSet, sizeof(SE_GUID)) == 0 &&
+              (((ACE_HEADER *)Ace)->AceFlags & INHERITED_ACE),
+          "se: object ACEs are inherited with their object type");
+    SeReleaseSecurityDescriptor(Child);
+    SeReleaseSecurityDescriptor(Parent);
+}
+
 void SeRunSelfTests(void)
 {
-    TOKEN *User = MakeUserToken(SeMediumMandatorySid);
-    TOKEN *Low = MakeUserToken(SeLowMandatorySid);
+    if (!NT_SUCCESS(SeCreateLogonSession(&TestLogon))) {
+        Check(false, "se: create the test logon session");
+        return;
+    }
+    TOKEN *User = MakeUserToken(SeMediumMandatorySid, "se: create a medium-integrity user token");
+    TOKEN *Low = MakeUserToken(SeLowMandatorySid, "se: create a low-integrity user token");
     if (!User || !Low)
         return;
     TestTokens(User);
     TestAccessCheck(User, Low);
     TestAssignment(User, Low);
     TestObjects(User);
+    TestLogonSessions(User);
+    TestRestricted(User);
+    TestObjectAces(User);
     ObDereferenceObject(Low);
     ObDereferenceObject(User);
+    SeDeleteLogonSession(TestLogon);
+    Check(SeLogonSessionTokenCount(TestLogon) == 0, "se: test logon session ends with its tokens");
 }
+

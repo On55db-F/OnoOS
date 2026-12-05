@@ -91,6 +91,10 @@ NORETURN void KeHaltSystem(void);
 #define KE_STOP_SECURITY_SYSTEM       0x00000029
 #define KE_STOP_MEMORY_MANAGEMENT     0x0000001A
 #define KE_STOP_SESSION_INIT_FAILED   0x0000006D   // the first user process failed
+#define KE_STOP_SECURITY_CHECK_FAILURE 0x00000139  // a mitigation caught an exploit attempt or a bug
+// KE_STOP_SECURITY_CHECK_FAILURE parameter 1:
+#define KE_SECURITY_CHECK_STACK_COOKIE  2          // stack buffer overrun (stack protector)
+#define KE_SECURITY_CHECK_CR4           11         // CR0.WP or a protected CR4 bit (SMEP, SMAP, UMIP) was cleared
 
 // mm
 void MmInitialize(LOADER_BLOCK *Lb);
@@ -105,5 +109,12 @@ void *ExAllocatePoolWithTag(size_t Size, uint32_t Tag);   // nonpaged, IRQL <= D
 void *ExAllocatePoolZero(size_t Size, uint32_t Tag);
 void ExFreePoolWithTag(void *Block, uint32_t Tag);
 void ExGetPoolStatistics(uint64_t *BytesInUse, uint64_t *BytesReserved, uint64_t *Allocations);
+typedef struct {
+    uint32_t Tag;
+    int64_t Allocations;            // live blocks
+    int64_t Bytes;                  // live bytes, headers included
+} POOL_TAG_STATISTICS;
+// Copies up to Max per-tag counters; returns how many.
+uint32_t ExGetPoolTagStatistics(POOL_TAG_STATISTICS *Out, uint32_t Max);
 
 #endif

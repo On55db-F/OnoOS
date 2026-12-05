@@ -4,7 +4,9 @@
 // OnoOS UEFI boot loader (x86-64).
 //
 // 1. Reads \ONOOS\SYSTEM\ONOKRNL.EXE (a PE32+ image) from the volume the
-//    loader itself was started from, and places it in physical memory.
+//    loader itself was started from, checks its OnoOS signature (code
+//    integrity, docs/CODE-INTEGRITY.md: an unsigned or modified kernel does
+//    not start), and places it in physical memory.
 //    It also preloads the user-mode system files listed in BootFileNames
 //    (from the same directory) for the kernel, until the kernel can read
 //    files itself.
@@ -18,6 +20,7 @@
 #include <onoos/loaderblock.h>
 #include <onoos/pe.h>
 #include <onoos/version.h>
+#include <onoos/citrust.h>   // generated trust list (cmake/signing.cmake)
 
 void *memset(void *Dest, int Value, size_t Count);
 void *memcpy(void *Dest, const void *Src, size_t Count);
@@ -73,6 +76,35 @@ static EFI_STATUS Fail(const CHAR16 *What, EFI_STATUS Status)
     Print(L")\r\nThe system cannot start. Returning to the firmware in 30 seconds.\r\n");
     gBS->Stall(30ULL * 1000 * 1000);
     return Status;
+}
+
+static void PrintAscii(const char *Text)
+{
+    CHAR16 Buffer[96];
+    unsigned N = 0;
+    while (*Text && N + 1 < sizeof(Buffer) / sizeof(Buffer[0]))
+        Buffer[N++] = (CHAR16)(unsigned char)*Text++;
+    Buffer[N] = 0;
+    Print(Buffer);
+}
+
+// Code integrity for the kernel image: same verifier as the kernel uses for
+// drivers, on the same buffer that is then loaded (no second read).
+static EFI_STATUS VerifyKernelSignature(const void *File, UINTN Size)
+{
+    IMGSIG_RESULT R;
+    IMGSIG_STATUS S = RtlImageSignatureVerify(File, Size, ONOSIG_USAGE_KERNEL, OnoTrustedKeys,
+                                              sizeof(OnoTrustedKeys) / sizeof(OnoTrustedKeys[0]),
+                                              NULL, 0, &R);
+    if (S != IMGSIG_OK) {
+        Print(L"\r\n  signature: ");
+        PrintAscii(RtlImageSignatureStatusText(S));
+        return EFI_SECURITY_VIOLATION;
+    }
+    Print(L"signature ok (");
+    PrintAscii(R.Key->Name);
+    Print(L") ... ");
+    return EFI_SUCCESS;
 }
 
 static int GuidEqual(const EFI_GUID *A, const EFI_GUID *B)
@@ -396,7 +428,10 @@ EFI_STATUS EFIAPI OnoLoaderMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *System
     Print(L"OnoOS loader " ONOOS_VERSION_STRING L" (" ONOOS_ARCH_STRING L")\r\n");
     gST->ConOut->SetAttribute(gST->ConOut, EFI_TEXT_ATTR(EFI_YELLOW, EFI_BLACK));
     Print(L"WARNING: development build for virtual machines and testing only.\r\n"
-          L"It comes with NO WARRANTY. Do not install it on real hardware.\r\n\r\n");
+          L"It comes with NO WARRANTY. Do not install it on real hardware.\r\n");
+    if (ONOOS_TEST_SIGNING)
+        Print(L"TEST-SIGNING build: trusts only the throw-away key of the build that made it.\r\n");
+    Print(L"\r\n");
     gST->ConOut->SetAttribute(gST->ConOut, EFI_TEXT_ATTR(EFI_LIGHTGRAY, EFI_BLACK));
 
     // Kernel image.
@@ -406,6 +441,9 @@ EFI_STATUS EFIAPI OnoLoaderMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *System
     Status = ReadFile(KernelPath, 0, &File, &FileSize);
     if (EFI_ERROR(Status))
         return Fail(L"cannot read the kernel file", Status);
+    Status = VerifyKernelSignature(File, FileSize);
+    if (EFI_ERROR(Status))
+        return Fail(L"the kernel is not signed by a trusted OnoOS key; refusing to start it", Status);
 
     KERNEL_IMAGE Kernel;
     Status = LoadKernelImage(File, FileSize, &Kernel);

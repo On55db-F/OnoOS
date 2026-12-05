@@ -4,7 +4,9 @@
 // The access check.
 //
 // Order of evaluation, as documented on Microsoft Learn ("How DACLs Control
-// Access to an Object", "Mandatory Integrity Control", "Privileges"):
+// Access to an Object", "Mandatory Integrity Control", "Privileges",
+// "Restricted Tokens", "Object-specific ACEs", "AccessCheckByType",
+// "OBJECT_TYPE_LIST"):
 //
 //   1. Generic rights are mapped to specific rights with the type's mapping.
 //   2. ACCESS_SYSTEM_SECURITY needs SeSecurityPrivilege.
@@ -19,22 +21,49 @@
 //      are read in order. An allow ACE grants the bits it lists that are
 //      still wanted; a deny ACE that names a still wanted bit denies the
 //      whole request. Enabled groups match allow and deny ACEs; deny-only
-//      groups match deny ACEs only. Inherit-only ACEs are skipped.
+//      groups match deny ACEs only. Inherit-only ACEs are skipped. A
+//      PRINCIPAL SELF (S-1-5-10) entry stands for the SID the caller passes
+//      as PrincipalSelfSid (NtAccessCheckByType), and matches nothing
+//      otherwise.
 //   6. MAXIMUM_ALLOWED: every ACE is read; the result is what was allowed
 //      before being denied, plus the rights granted above.
+//   7. Restricted tokens: the check is made a second time with the
+//      restricting SIDs in place of the user and groups; only what both
+//      checks grant is granted. A write-restricted token makes the second
+//      check for the write rights only.
 //
-// OnoOS choice (documented in docs/SECURITY.md): no-write-up removes the
+// Object types (NtAccessCheckByType): the caller describes the object as a
+// tree of GUIDs (the object, its property sets, their properties). An
+// object ACE whose object type is in the tree applies to that node: an
+// allow ACE to the node and everything below it, a deny ACE to the node,
+// everything below it and every node above it. A node whose children are
+// all granted a right is granted it too. Plain ACEs, and object ACEs
+// without an object type, apply to the whole tree. Object ACEs whose type
+// is not in the tree, or any object ACE with an object type when no tree
+// is given, are skipped.
+//
+// OnoOS choices (documented in docs/SECURITY.md): no-write-up removes the
 // type's generic-write rights plus DELETE, WRITE_DAC and WRITE_OWNER, but
 // never READ_CONTROL or SYNCHRONIZE; no-read-up and no-execute-up remove the
-// generic read / execute rights except READ_CONTROL and SYNCHRONIZE.
+// generic read / execute rights except READ_CONTROL and SYNCHRONIZE. The
+// "write rights" of a write-restricted token are the same set as
+// no-write-up's.
 
 #include <onoos/se.h>
 
 #define ACE_AT(Acl, Off) ((ACE_HEADER *)((uint8_t *)(Acl) + (Off)))
+#define ACCESS_TAG POOL_TAG('S', 'e', 'A', 'c')
 
 // Token lock held. Deny: the SID may also match a deny-only group.
-static bool SidInToken(TOKEN *Token, PSID Sid, bool Deny)
+// Restricted: match the restricting SIDs instead of the user and groups.
+static bool SidInToken(TOKEN *Token, PSID Sid, bool Deny, bool Restricted)
 {
+    if (Restricted) {
+        for (uint32_t i = 0; i < Token->RestrictedSidCount; i++)
+            if (RtlEqualSid(Token->RestrictedSids[i].Sid, Sid))
+                return true;
+        return false;
+    }
     for (uint32_t i = 0; i < Token->UserAndGroupCount; i++) {
         uint32_t A = Token->UserAndGroups[i].Attributes;
         if (A & SE_GROUP_INTEGRITY)
@@ -92,7 +121,12 @@ bool SePrivilegeEnabled(TOKEN *Token, LUID Privilege, KPROCESSOR_MODE Mode)
 
 bool SeSinglePrivilegeCheck(LUID Privilege, KPROCESSOR_MODE Mode)
 {
-    return SePrivilegeEnabled(SeGetCurrentToken(), Privilege, Mode);
+    if (Mode == KernelMode)
+        return true;
+    TOKEN *Token = SeReferenceEffectiveToken();
+    bool Enabled = SePrivilegeEnabled(Token, Privilege, Mode);
+    ObDereferenceObject(Token);
+    return Enabled;
 }
 
 bool SePrivilegeCheck(PRIVILEGE_SET *Set, TOKEN *Token, KPROCESSOR_MODE Mode)
@@ -118,6 +152,13 @@ bool SePrivilegeCheck(PRIVILEGE_SET *Set, TOKEN *Token, KPROCESSOR_MODE Mode)
 
 bool SepFindMandatoryLabel(PSECURITY_DESCRIPTOR Sd, uint32_t *Rid, ACCESS_MASK *Policy);
 
+// The rights no-write-up removes, and that a write-restricted token checks
+// against its restricting SIDs.
+static ACCESS_MASK WriteRights(const GENERIC_MAPPING *Mapping)
+{
+    return (Mapping->GenericWrite | DELETE | WRITE_DAC | WRITE_OWNER) & ~(READ_CONTROL | SYNCHRONIZE);
+}
+
 // Rights the integrity policy removes for this token on this object.
 static ACCESS_MASK IntegrityDenied(PSECURITY_DESCRIPTOR Sd, TOKEN *Token, const GENERIC_MAPPING *Mapping)
 {
@@ -129,7 +170,7 @@ static ACCESS_MASK IntegrityDenied(PSECURITY_DESCRIPTOR Sd, TOKEN *Token, const 
     const ACCESS_MASK Keep = READ_CONTROL | SYNCHRONIZE;
     ACCESS_MASK Denied = 0;
     if ((Policy & SYSTEM_MANDATORY_LABEL_NO_WRITE_UP) && (Token->MandatoryPolicy & TOKEN_MANDATORY_POLICY_NO_WRITE_UP))
-        Denied |= (Mapping->GenericWrite | DELETE | WRITE_DAC | WRITE_OWNER) & ~Keep;
+        Denied |= WriteRights(Mapping);
     if (Policy & SYSTEM_MANDATORY_LABEL_NO_READ_UP)
         Denied |= Mapping->GenericRead & ~Keep;
     if (Policy & SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP)
@@ -137,22 +178,244 @@ static ACCESS_MASK IntegrityDenied(PSECURITY_DESCRIPTOR Sd, TOKEN *Token, const 
     return Denied;
 }
 
+static bool IsAllowType(uint8_t Type)
+{
+    return Type == ACCESS_ALLOWED_ACE_TYPE || Type == ACCESS_ALLOWED_OBJECT_ACE_TYPE;
+}
+
+static bool IsDenyType(uint8_t Type)
+{
+    return Type == ACCESS_DENIED_ACE_TYPE || Type == ACCESS_DENIED_OBJECT_ACE_TYPE;
+}
+
 static bool DaclHasOwnerRights(ACL *Dacl)
 {
     uint32_t Off = sizeof(ACL);
     for (uint16_t i = 0; i < Dacl->AceCount; i++, Off += ACE_AT(Dacl, Off)->AceSize) {
         ACE_HEADER *H = ACE_AT(Dacl, Off);
-        if ((H->AceType == ACCESS_ALLOWED_ACE_TYPE || H->AceType == ACCESS_DENIED_ACE_TYPE) &&
-            !(H->AceFlags & INHERIT_ONLY_ACE) && RtlEqualSid(RtlAceSid(H), SeOwnerRightsSid))
+        if ((IsAllowType(H->AceType) || IsDenyType(H->AceType)) && !(H->AceFlags & INHERIT_ONLY_ACE) &&
+            RtlEqualSid(RtlAceSid(H), SeOwnerRightsSid))
             return true;
     }
     return false;
 }
 
-bool SeAccessCheck(PSECURITY_DESCRIPTOR Sd, TOKEN *Token, ACCESS_MASK DesiredAccess,
-                   ACCESS_MASK PreviouslyGrantedAccess, const GENERIC_MAPPING *Mapping, KPROCESSOR_MODE Mode,
-                   ACCESS_MASK *GrantedAccess, NTSTATUS *AccessStatus, uint32_t *PrivilegesUsed)
+// --- The evaluation over a tree of object types ----------------------------------
+
+typedef struct {
+    // Inputs.
+    TOKEN *Token;                       // lock held during the evaluation
+    PSID Owner;
+    PSID PrincipalSelf;                 // may be NULL
+    ACL *Dacl;                          // NULL: no DACL or NULL DACL
+    const SE_OBJECT_TYPE_NODE *Nodes;   // NULL: a single node without a GUID
+    uint32_t Count;
+    const GENERIC_MAPPING *Mapping;
+    bool Maximum;
+    ACCESS_MASK Forbidden;              // removed by the integrity policy
+    // Work arrays, Count entries each.
+    ACCESS_MASK *Remaining, *Have, *Allowed, *Denied;
+    bool *Failed;
+} SEP_CHECK;
+
+static int32_t FindNode(const SEP_CHECK *C, const SE_GUID *Guid)
 {
+    if (!C->Nodes)
+        return -1;
+    for (uint32_t i = 0; i < C->Count; i++)
+        if (memcmp(&C->Nodes[i].Guid, Guid, sizeof(SE_GUID)) == 0)
+            return (int32_t)i;
+    return -1;
+}
+
+static uint32_t Level(const SEP_CHECK *C, uint32_t i)
+{
+    return C->Nodes ? C->Nodes[i].Level : 0;
+}
+
+// One past the last node of the subtree rooted at Node.
+static uint32_t SubtreeEnd(const SEP_CHECK *C, uint32_t Node)
+{
+    uint32_t End = Node + 1;
+    while (End < C->Count && Level(C, End) > Level(C, Node))
+        End++;
+    return End;
+}
+
+// Parent of Node, or -1 for a root.
+static int32_t Parent(const SEP_CHECK *C, uint32_t Node)
+{
+    for (int32_t i = (int32_t)Node - 1; i >= 0; i--)
+        if (Level(C, (uint32_t)i) < Level(C, Node))
+            return i;
+    return -1;
+}
+
+static void ApplyAllow(SEP_CHECK *C, uint32_t i, ACCESS_MASK Mask)
+{
+    if (C->Maximum) {
+        C->Allowed[i] |= Mask & ~C->Denied[i];
+    } else {
+        C->Have[i] |= C->Remaining[i] & Mask;
+        C->Remaining[i] &= ~Mask;
+    }
+}
+
+static void ApplyDeny(SEP_CHECK *C, uint32_t i, ACCESS_MASK Mask)
+{
+    if (C->Maximum)
+        C->Denied[i] |= Mask & ~C->Allowed[i];
+    else if (C->Remaining[i] & Mask)
+        C->Failed[i] = true;
+}
+
+// A node whose children all hold a right holds it too: walk up from Node.
+static void PropagateUp(SEP_CHECK *C, uint32_t Node)
+{
+    for (int32_t P = Parent(C, Node); P >= 0; P = Parent(C, (uint32_t)P)) {
+        ACCESS_MASK Common = ~(ACCESS_MASK)0;
+        uint32_t End = SubtreeEnd(C, (uint32_t)P);
+        bool Any = false;
+        for (uint32_t c = (uint32_t)P + 1; c < End; c++) {
+            if (Level(C, c) != Level(C, (uint32_t)P) + 1)
+                continue;                           // grandchildren count through their parent
+            Common &= C->Maximum ? C->Allowed[c] : C->Have[c];
+            Any = true;
+        }
+        if (!Any)
+            break;
+        ApplyAllow(C, (uint32_t)P, Common);
+    }
+}
+
+static bool AllDecided(const SEP_CHECK *C)
+{
+    for (uint32_t i = 0; i < C->Count; i++)
+        if (!C->Failed[i] && C->Remaining[i])
+            return false;
+    return true;
+}
+
+// One pass over the DACL with the user and groups (Restricted false) or the
+// restricting SIDs (true). Wanted: mapped rights still to be decided, without
+// MAXIMUM_ALLOWED and ACCESS_SYSTEM_SECURITY. Leaves in C->Have what the pass
+// grants and in C->Failed whether it denies the request, per node.
+static void EvaluatePass(SEP_CHECK *C, ACCESS_MASK Wanted, bool Restricted, uint32_t *PrivilegesUsed)
+{
+    TOKEN *Token = C->Token;
+    ACCESS_MASK Implicit = 0;
+    bool IsOwner = C->Owner && SidInToken(Token, C->Owner, false, Restricted);
+    if (IsOwner && !(C->Dacl && DaclHasOwnerRights(C->Dacl)))
+        Implicit |= READ_CONTROL | WRITE_DAC;
+    if (((Wanted & WRITE_OWNER) || C->Maximum) && PrivilegeEnabledLocked(Token, SE_TAKE_OWNERSHIP_PRIVILEGE)) {
+        Implicit |= WRITE_OWNER;
+        if (PrivilegesUsed && (Wanted & WRITE_OWNER))
+            *PrivilegesUsed |= SE_USED_TAKE_OWNERSHIP_PRIVILEGE;
+    }
+
+    for (uint32_t i = 0; i < C->Count; i++) {
+        C->Have[i] = Wanted & Implicit;
+        C->Remaining[i] = Wanted & ~Implicit;
+        C->Allowed[i] = Implicit;
+        C->Denied[i] = 0;
+        C->Failed[i] = false;
+    }
+
+    if (!C->Dacl) {
+        for (uint32_t i = 0; i < C->Count; i++) {
+            C->Have[i] = (C->Maximum ? C->Mapping->GenericAll | Wanted : Wanted) & ~C->Forbidden;
+            C->Remaining[i] = 0;
+        }
+        return;
+    }
+
+    ACL *Dacl = C->Dacl;
+    uint32_t Off = sizeof(ACL);
+    for (uint16_t a = 0; a < Dacl->AceCount; a++, Off += ACE_AT(Dacl, Off)->AceSize) {
+        if (!C->Maximum && AllDecided(C))
+            break;
+        ACE_HEADER *H = ACE_AT(Dacl, Off);
+        if (H->AceFlags & INHERIT_ONLY_ACE)
+            continue;
+        bool Deny = IsDenyType(H->AceType);
+        if (!Deny && !IsAllowType(H->AceType))
+            continue;                               // callback ACEs and others: not supported
+
+        // Which nodes the ACE is about.
+        int32_t Node = -1;
+        const SE_GUID *Type = RtlAceObjectType(H);
+        if (Type && (Node = FindNode(C, Type)) < 0)
+            continue;
+
+        PSID Sid = RtlAceSid(H);
+        bool Match;
+        if (RtlEqualSid(Sid, SeOwnerRightsSid))
+            Match = IsOwner;
+        else if (RtlEqualSid(Sid, SePrincipalSelfSid))
+            Match = C->PrincipalSelf && SidInToken(Token, C->PrincipalSelf, Deny, Restricted);
+        else
+            Match = SidInToken(Token, Sid, Deny, Restricted);
+        if (!Match)
+            continue;
+        // MAXIMUM_ALLOWED and ACCESS_SYSTEM_SECURITY are never granted by
+        // an ACE (the latter needs SeSecurityPrivilege, checked earlier).
+        // Found by tests/fuzz/fuzz_security: a DACL ACE listing them gave
+        // both to MAXIMUM_ALLOWED requests.
+        ACCESS_MASK Mask = ((ACCESS_ALLOWED_ACE *)H)->Mask;
+        RtlMapGenericMask(&Mask, C->Mapping);
+        Mask &= ~(MAXIMUM_ALLOWED | ACCESS_SYSTEM_SECURITY);
+
+        uint32_t First = Node < 0 ? 0 : (uint32_t)Node;
+        uint32_t End = Node < 0 ? C->Count : SubtreeEnd(C, (uint32_t)Node);
+        for (uint32_t i = First; i < End; i++) {
+            if (Deny)
+                ApplyDeny(C, i, Mask);
+            else
+                ApplyAllow(C, i, Mask);
+        }
+        if (Node >= 0) {
+            if (Deny) {
+                for (int32_t P = Parent(C, (uint32_t)Node); P >= 0; P = Parent(C, (uint32_t)P))
+                    ApplyDeny(C, (uint32_t)P, Mask);
+            } else {
+                PropagateUp(C, (uint32_t)Node);
+            }
+        }
+    }
+
+    if (C->Maximum)
+        for (uint32_t i = 0; i < C->Count; i++)
+            C->Have[i] = C->Allowed[i] & ~C->Forbidden;
+    else
+        for (uint32_t i = 0; i < C->Count; i++)
+            C->Failed[i] = C->Failed[i] || C->Remaining[i];
+}
+
+bool SepValidObjectTypeList(const SE_OBJECT_TYPE_NODE *Nodes, uint32_t Count)
+{
+    if (Count == 0 || Count > SE_MAX_OBJECT_TYPES || Nodes[0].Level != 0)
+        return false;
+    for (uint32_t i = 1; i < Count; i++) {
+        if (Nodes[i].Level == 0 || Nodes[i].Level > ACCESS_MAX_LEVEL || Nodes[i].Level > Nodes[i - 1].Level + 1)
+            return false;
+        for (uint32_t j = 0; j < i; j++)
+            if (memcmp(&Nodes[i].Guid, &Nodes[j].Guid, sizeof(SE_GUID)) == 0)
+                return false;
+    }
+    return true;
+}
+
+NTSTATUS SeAccessCheckByType(PSECURITY_DESCRIPTOR Sd, PSID PrincipalSelf, TOKEN *Token, ACCESS_MASK DesiredAccess,
+                             ACCESS_MASK PreviouslyGrantedAccess, const SE_OBJECT_TYPE_NODE *Nodes,
+                             uint32_t NodeCount, const GENERIC_MAPPING *Mapping, KPROCESSOR_MODE Mode,
+                             bool ResultList, ACCESS_MASK *GrantedAccess, NTSTATUS *AccessStatus,
+                             uint32_t *PrivilegesUsed)
+{
+    if (Nodes && !SepValidObjectTypeList(Nodes, NodeCount))
+        return STATUS_INVALID_PARAMETER;
+    uint32_t Count = Nodes ? NodeCount : 1;
+    uint32_t Results = ResultList ? Count : 1;
+
     ACCESS_MASK Wanted = DesiredAccess;
     RtlMapGenericMask(&Wanted, Mapping);
     bool Maximum = Wanted & MAXIMUM_ALLOWED;
@@ -161,112 +424,110 @@ bool SeAccessCheck(PSECURITY_DESCRIPTOR Sd, TOKEN *Token, ACCESS_MASK DesiredAcc
         *PrivilegesUsed = 0;
 
     if (Mode == KernelMode || !Sd) {
-        *GrantedAccess = Wanted | PreviouslyGrantedAccess | (Maximum ? Mapping->GenericAll : 0);
-        *AccessStatus = STATUS_SUCCESS;
-        return true;
+        for (uint32_t i = 0; i < Results; i++) {
+            GrantedAccess[i] = Wanted | PreviouslyGrantedAccess | (Maximum ? Mapping->GenericAll : 0);
+            AccessStatus[i] = STATUS_SUCCESS;
+        }
+        return STATUS_SUCCESS;
     }
 
+    // Work arrays: on the stack for the usual single node.
+    ACCESS_MASK SmallMasks[6];
+    bool SmallFlags[2];
+    ACCESS_MASK *Masks = SmallMasks;
+    bool *Flags = SmallFlags;
+    void *Pool = NULL;
+    if (Count > 1) {
+        Pool = ExAllocatePoolZero(Count * (6 * sizeof(ACCESS_MASK) + 2 * sizeof(bool)), ACCESS_TAG);
+        if (!Pool)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        Masks = Pool;
+        Flags = (bool *)(Masks + 6 * Count);
+    }
+    SEP_CHECK C = { 0 };
+    C.Token = Token;
+    C.PrincipalSelf = PrincipalSelf;
+    C.Nodes = Nodes;
+    C.Count = Count;
+    C.Mapping = Mapping;
+    C.Maximum = Maximum;
+    C.Remaining = Masks;
+    C.Have = Masks + Count;
+    C.Allowed = Masks + 2 * Count;
+    C.Denied = Masks + 3 * Count;
+    C.Failed = Flags;
+    ACCESS_MASK *FirstHave = Masks + 4 * Count;
+    bool *FirstFailed = Flags + Count;
+
     BOOLEAN Present, Defaulted;
-    ACL *Dacl = NULL;
-    PSID Owner = NULL;
-    RtlGetDaclSecurityDescriptor(Sd, &Present, &Dacl, &Defaulted);
+    RtlGetDaclSecurityDescriptor(Sd, &Present, &C.Dacl, &Defaulted);
     if (!Present)
-        Dacl = NULL;
-    RtlGetOwnerSecurityDescriptor(Sd, &Owner, &Defaulted);
+        C.Dacl = NULL;
+    RtlGetOwnerSecurityDescriptor(Sd, &C.Owner, &Defaulted);
 
     KIRQL Old;
     KeAcquireSpinLock(&Token->Lock, &Old);
-    ACCESS_MASK Granted = 0;
-    NTSTATUS Status = STATUS_ACCESS_DENIED;
+    ACCESS_MASK Extra = 0;
+    NTSTATUS Denial = STATUS_ACCESS_DENIED;
+    bool AllDenied = false;
 
     // ACCESS_SYSTEM_SECURITY: privilege only, never the DACL.
     if (Wanted & ACCESS_SYSTEM_SECURITY) {
         if (!PrivilegeEnabledLocked(Token, SE_SECURITY_PRIVILEGE)) {
-            Status = STATUS_PRIVILEGE_NOT_HELD;
-            goto Done;
-        }
-        Granted |= ACCESS_SYSTEM_SECURITY;
-        Wanted &= ~ACCESS_SYSTEM_SECURITY;
-        if (PrivilegesUsed)
-            *PrivilegesUsed |= SE_USED_SECURITY_PRIVILEGE;
-    }
-
-    ACCESS_MASK Forbidden = IntegrityDenied(Sd, Token, Mapping);
-    if (Wanted & Forbidden)
-        goto Done;
-
-    // Rights that the DACL cannot take away.
-    ACCESS_MASK Implicit = 0;
-    bool IsOwner = Owner && SidInToken(Token, Owner, false);
-    if (IsOwner && !(Dacl && DaclHasOwnerRights(Dacl)))
-        Implicit |= READ_CONTROL | WRITE_DAC;
-    if ((Wanted & WRITE_OWNER) || Maximum) {
-        if (PrivilegeEnabledLocked(Token, SE_TAKE_OWNERSHIP_PRIVILEGE)) {
-            Implicit |= WRITE_OWNER;
-            if (PrivilegesUsed && (Wanted & WRITE_OWNER))
-                *PrivilegesUsed |= SE_USED_TAKE_OWNERSHIP_PRIVILEGE;
-        }
-    }
-
-    if (!Dacl) {
-        Granted |= Wanted | (Maximum ? Mapping->GenericAll : 0);
-        Granted &= ~Forbidden;
-        Status = STATUS_SUCCESS;
-        goto Done;
-    }
-
-    ACCESS_MASK Remaining = Wanted & ~Implicit;
-    ACCESS_MASK Allowed = Implicit, Denied = 0;
-    Granted |= Wanted & Implicit;
-    uint32_t Off = sizeof(ACL);
-    for (uint16_t i = 0; i < Dacl->AceCount; i++, Off += ACE_AT(Dacl, Off)->AceSize) {
-        if (!Maximum && !Remaining)
-            break;
-        ACE_HEADER *H = ACE_AT(Dacl, Off);
-        if (H->AceFlags & INHERIT_ONLY_ACE)
-            continue;
-        if (H->AceType != ACCESS_ALLOWED_ACE_TYPE && H->AceType != ACCESS_DENIED_ACE_TYPE)
-            continue;                               // object and callback ACEs: not supported
-        bool Deny = H->AceType == ACCESS_DENIED_ACE_TYPE;
-        PSID Sid = RtlAceSid(H);
-        bool Match = RtlEqualSid(Sid, SeOwnerRightsSid) ? IsOwner : SidInToken(Token, Sid, Deny);
-        if (!Match)
-            continue;
-        ACCESS_MASK Mask = ((ACCESS_ALLOWED_ACE *)H)->Mask;
-        RtlMapGenericMask(&Mask, Mapping);
-        if (Maximum) {
-            if (Deny)
-                Denied |= Mask & ~Allowed;
-            else
-                Allowed |= Mask & ~Denied;
-        } else if (Deny) {
-            if (Remaining & Mask)
-                goto Done;
+            Denial = STATUS_PRIVILEGE_NOT_HELD;
+            AllDenied = true;
         } else {
-            Granted |= Remaining & Mask;
-            Remaining &= ~Mask;
+            Extra |= ACCESS_SYSTEM_SECURITY;
+            Wanted &= ~ACCESS_SYSTEM_SECURITY;
+            if (PrivilegesUsed)
+                *PrivilegesUsed |= SE_USED_SECURITY_PRIVILEGE;
         }
     }
+    C.Forbidden = IntegrityDenied(Sd, Token, Mapping);
+    if (Wanted & C.Forbidden)
+        AllDenied = true;
 
-    if (Maximum) {
-        ACCESS_MASK All = Allowed & ~Forbidden;
-        if (Wanted & ~All)
-            goto Done;
-        Granted |= All;
-        if (!Granted)
-            goto Done;                              // nothing at all is allowed
-    } else if (Remaining) {
-        goto Done;
+    if (!AllDenied) {
+        EvaluatePass(&C, Wanted, false, PrivilegesUsed);
+        if (Token->RestrictedSidCount) {
+            // Second pass with the restricting SIDs; a write-restricted
+            // token only checks its write rights there.
+            bool WriteOnly = Token->TokenFlags & SEP_TOKEN_WRITE_RESTRICTED;
+            ACCESS_MASK Checked = WriteOnly ? WriteRights(Mapping) : ~(ACCESS_MASK)0;
+            memcpy(FirstHave, C.Have, Count * sizeof(ACCESS_MASK));
+            memcpy(FirstFailed, C.Failed, Count * sizeof(bool));
+            if (Maximum || (Wanted & Checked)) {
+                EvaluatePass(&C, Wanted & Checked, true, NULL);
+                for (uint32_t i = 0; i < Count; i++) {
+                    C.Have[i] = FirstHave[i] & (C.Have[i] | ~Checked);
+                    C.Failed[i] = FirstFailed[i] || C.Failed[i];
+                }
+            }
+        }
     }
-    Status = STATUS_SUCCESS;
-
-Done:
     KeReleaseSpinLock(&Token->Lock, Old);
-    *AccessStatus = Status;
-    if (!NT_SUCCESS(Status)) {
-        *GrantedAccess = 0;
-        return false;
+
+    for (uint32_t i = 0; i < Results; i++) {
+        bool Ok;
+        if (AllDenied)
+            Ok = false;
+        else if (Maximum)
+            Ok = !(Wanted & ~C.Have[i]) && (C.Have[i] | Extra | PreviouslyGrantedAccess);
+        else
+            Ok = !C.Failed[i];
+        AccessStatus[i] = Ok ? STATUS_SUCCESS : Denial;
+        GrantedAccess[i] = Ok ? (Maximum ? C.Have[i] : Wanted) | Extra | PreviouslyGrantedAccess : 0;
     }
-    *GrantedAccess = Granted | PreviouslyGrantedAccess;
-    return true;
+    if (Pool)
+        ExFreePoolWithTag(Pool, ACCESS_TAG);
+    return STATUS_SUCCESS;
+}
+
+bool SeAccessCheck(PSECURITY_DESCRIPTOR Sd, TOKEN *Token, ACCESS_MASK DesiredAccess,
+                   ACCESS_MASK PreviouslyGrantedAccess, const GENERIC_MAPPING *Mapping, KPROCESSOR_MODE Mode,
+                   ACCESS_MASK *GrantedAccess, NTSTATUS *AccessStatus, uint32_t *PrivilegesUsed)
+{
+    SeAccessCheckByType(Sd, NULL, Token, DesiredAccess, PreviouslyGrantedAccess, NULL, 0, Mapping, Mode, false,
+                        GrantedAccess, AccessStatus, PrivilegesUsed);
+    return NT_SUCCESS(*AccessStatus);
 }

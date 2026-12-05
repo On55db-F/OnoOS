@@ -129,6 +129,22 @@ NTSTATUS MmCreateSection(KPROCESSOR_MODE Mode, const OBJECT_ATTRIBUTES *Attribut
 // File (ownership taken on success) or, if File is NULL, from a copy in
 // memory that stays valid for the life of the system (boot files).
 NTSTATUS MmLookupImageSection(const char *Path, SECTION **Section);
+// Like MmCreateSection on a file; FileWritable says the caller checked that
+// the file was opened for writing, which allows PAGE_READWRITE sections
+// whose views write to the file.
+NTSTATUS MmCreateFileSection(KPROCESSOR_MODE Mode, const OBJECT_ATTRIBUTES *Attributes, uint64_t MaximumSize,
+                             uint32_t PageProtection, uint32_t AllocationAttributes, FILE_OBJECT *File,
+                             bool FileWritable, SECTION **Section);
+// Writes the modified pages of the mapped view at *BaseAddress back to its
+// file (NtFlushVirtualMemory). *RegionSize 0 = the rest of the view.
+NTSTATUS MmFlushVirtualMemory(KPROCESS *Process, void **BaseAddress, size_t *RegionSize);
+// File I/O coherence with mapped views of the file whose key is Key
+// (IoGetFileKey): see section.c.
+void MmSyncFileSegment(const char *Key, uint64_t Offset, void *Buffer, uint32_t Length, bool Write);
+NTSTATUS MmWriteFileCoherent(FILE_OBJECT *File, const char *Key, uint64_t Offset, const void *Buffer,
+                             uint32_t Length, uint32_t *Written);
+// false when the file's image section is in use (cannot open it for writing).
+bool MmFlushImageSection(const char *Key);
 NTSTATUS MmCreateImageSection(const char *Path, FILE_OBJECT *File, const void *Memory, uint64_t MemorySize,
                               SECTION **Section);
 NTSTATUS MmGetImageInformation(SECTION *Section, MM_IMAGE_INFORMATION *Info);
@@ -148,9 +164,10 @@ NTSTATUS MmMapViewInSystemSpace(SECTION *Section, void **MappedBase, size_t *Vie
 NTSTATUS MmUnmapViewInSystemSpace(void *MappedBase);
 
 // ---------------------------------------------------------------------------
-// Working sets and statistics. There is no page file: only pages that can be
-// read again (clean pages of files and images) or rebuilt (all-zero private
-// pages) are taken away from processes when memory runs low.
+// Working sets, the page file and statistics. When memory runs low, pages
+// are taken away from processes: clean pages of files and images (read
+// again), all-zero private pages (rebuilt), and, when \PAGEFILE.SYS exists
+// on a writable boot volume, other private pages (written to the page file).
 // ---------------------------------------------------------------------------
 
 #define MM_TRIM_AGE         0x1u    // clear the accessed bits (start a new period)
@@ -163,16 +180,27 @@ NTSTATUS MmUnmapViewInSystemSpace(void *MappedBase);
 uint64_t MmTrimWorkingSets(KPROCESS *Process, uint32_t Flags);
 // Frees the cached pages of files and images that no process maps.
 uint64_t MmTrimSectionCache(void);
+// Writes every private page of Process that can go to the page file there
+// (Flags: MM_TRIM_ALL, or MM_TRIM_UNUSED for pages not accessed since the
+// last aging). Returns the number of pages written; 0 without a page file.
+uint64_t MmPageOutProcess(KPROCESS *Process, uint32_t Flags);
+// Opens \PAGEFILE.SYS on the boot volume, if present and writable.
+void MmInitializePagingFile(void);
+// Whether Key (IoGetFileKey) names the page file in use.
+bool MmIsPagingFile(const char *Key);
 
 typedef struct {
     uint64_t TotalPages, FreePages;
     uint64_t CommittedPages;        // private committed memory of all processes
-    uint64_t CommitLimit;           // pages (no page file: usable RAM)
+    uint64_t CommitLimit;           // pages: RAM plus the page file
     uint64_t SharedPages;           // pages with more than one user
     uint64_t SectionPages;          // pages held by sections (shared memory, file and image cache)
     uint64_t Sections, ImageSections;
     uint64_t PageFaults, DemandZeroFaults, CopyOnWriteFaults, PageReads;
     uint64_t TrimmedPages, ZeroPagesReclaimed, CachePagesFreed;
+    uint64_t PageFilePages, PageFileInUse, PageFilePeak;   // slots
+    uint64_t PagesWrittenToPageFile, PagesReadFromPageFile;
+    uint64_t MappedPagesWritten;    // dirty pages of writable file views written back
 } MM_SYSTEM_STATISTICS;
 
 void MmQuerySystemStatistics(MM_SYSTEM_STATISTICS *Stats);

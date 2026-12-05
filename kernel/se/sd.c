@@ -260,10 +260,13 @@ Out:
 
 // --- ACL building ------------------------------------------------------------
 
+// ACE types the kernel copies, inherits and evaluates: the plain ones and
+// the object ACEs. Others (callback ACEs) are dropped when a descriptor is
+// rebuilt.
 static bool CommonLayout(uint8_t Type)
 {
     return Type == ACCESS_ALLOWED_ACE_TYPE || Type == ACCESS_DENIED_ACE_TYPE || Type == SYSTEM_AUDIT_ACE_TYPE ||
-           Type == SYSTEM_ALARM_ACE_TYPE || Type == SYSTEM_MANDATORY_LABEL_ACE_TYPE;
+           Type == SYSTEM_ALARM_ACE_TYPE || Type == SYSTEM_MANDATORY_LABEL_ACE_TYPE || RtlIsObjectAceType(Type);
 }
 
 #define ACE_AT(Acl, Off) ((ACE_HEADER *)((uint8_t *)(Acl) + (Off)))
@@ -273,14 +276,27 @@ typedef struct {
     uint8_t *Buffer;
     uint32_t Size, Capacity;
     uint16_t Count;
+    bool HasObjectAces;         // the ACL needs revision ACL_REVISION_DS
     NTSTATUS Status;
 } ACE_LIST;
 
-static void ListAppend(ACE_LIST *L, uint8_t Type, uint8_t Flags, ACCESS_MASK Mask, PSID Sid)
+// Appends an ACE. Object ACEs take their object flags and GUIDs from Like
+// (an ACE of the same type), except the inherited object type GUID when
+// DropInheritedType is set.
+static void ListAppendLike(ACE_LIST *L, uint8_t Type, uint8_t Flags, ACCESS_MASK Mask, PSID Sid,
+                           const ACE_HEADER *Like, bool DropInheritedType)
 {
     if (!NT_SUCCESS(L->Status))
         return;
-    uint32_t Size = 8 + RtlLengthSid(Sid);
+    uint32_t ObjectFlags = 0;
+    const SE_GUID *ObjectType = NULL, *InheritedType = NULL;
+    if (RtlIsObjectAceType(Type) && Like) {
+        ObjectType = RtlAceObjectType(Like);
+        InheritedType = DropInheritedType ? NULL : RtlAceInheritedObjectType(Like);
+        ObjectFlags = (ObjectType ? ACE_OBJECT_TYPE_PRESENT : 0) | (InheritedType ? ACE_INHERITED_OBJECT_TYPE_PRESENT : 0);
+    }
+    uint32_t At = RtlAceSidOffset(Type, ObjectFlags);
+    uint32_t Size = At + RtlLengthSid(Sid);
     if (L->Size + Size + sizeof(ACL) > 0xFFFC) {
         L->Status = STATUS_ALLOTTED_SPACE_EXCEEDED;
         return;
@@ -301,14 +317,30 @@ static void ListAppend(ACE_LIST *L, uint8_t Type, uint8_t Flags, ACCESS_MASK Mas
         L->Buffer = New;
         L->Capacity = Capacity;
     }
-    ACCESS_ALLOWED_ACE *Ace = (ACCESS_ALLOWED_ACE *)(L->Buffer + L->Size);
+    ACCESS_ALLOWED_OBJECT_ACE *Ace = (ACCESS_ALLOWED_OBJECT_ACE *)(L->Buffer + L->Size);
     Ace->Header.AceType = Type;
     Ace->Header.AceFlags = Flags;
     Ace->Header.AceSize = (uint16_t)Size;
     Ace->Mask = Mask;
-    memcpy(RtlAceSid(Ace), Sid, RtlLengthSid(Sid));
+    if (RtlIsObjectAceType(Type)) {
+        uint8_t *P = (uint8_t *)Ace + 12;
+        Ace->Flags = ObjectFlags;
+        if (ObjectType) {
+            memcpy(P, ObjectType, sizeof(SE_GUID));
+            P += sizeof(SE_GUID);
+        }
+        if (InheritedType)
+            memcpy(P, InheritedType, sizeof(SE_GUID));
+        L->HasObjectAces = true;
+    }
+    memcpy((uint8_t *)Ace + At, Sid, RtlLengthSid(Sid));
     L->Size += Size;
     L->Count++;
+}
+
+static void ListAppend(ACE_LIST *L, uint8_t Type, uint8_t Flags, ACCESS_MASK Mask, PSID Sid)
+{
+    ListAppendLike(L, Type, Flags, Mask, Sid, NULL, false);
 }
 
 static void ListFree(ACE_LIST *L)
@@ -326,7 +358,7 @@ static NTSTATUS ListToAcl(ACE_LIST *L, ACL **Acl)
     ACL *A = ExAllocatePoolWithTag(sizeof(ACL) + L->Size, SDTMP_TAG);
     if (!A)
         return STATUS_INSUFFICIENT_RESOURCES;
-    RtlCreateAcl(A, sizeof(ACL) + L->Size, ACL_REVISION);
+    RtlCreateAcl(A, sizeof(ACL) + L->Size, L->HasObjectAces ? ACL_REVISION_DS : ACL_REVISION);
     if (L->Size)
         memcpy(A + 1, L->Buffer, L->Size);
     A->AceCount = L->Count;
@@ -356,6 +388,17 @@ static void Inherit(ACE_LIST *L, ACL *Parent, bool IsContainer, PSID Owner, PSID
         ACCESS_ALLOWED_ACE *Ace = (ACCESS_ALLOWED_ACE *)H;
         PSID Sid = RtlAceSid(Ace);
         uint8_t F = H->AceFlags;
+        // An object ACE meant for children of one object type: the kernel
+        // assigns security without an object type, so the ACE never applies
+        // to the new object itself; a container passes it on, inherit-only.
+        if (RtlAceInheritedObjectType(H)) {
+            if (IsContainer && (F & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)) && !(F & NO_PROPAGATE_INHERIT_ACE))
+                ListAppendLike(L, H->AceType,
+                               (F & (SUCCESSFUL_ACCESS_ACE_FLAG | FAILED_ACCESS_ACE_FLAG)) | INHERITED_ACE |
+                                   INHERIT_ONLY_ACE | (F & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)),
+                               Ace->Mask, Sid, H, false);
+            continue;
+        }
         uint8_t Audit = F & (SUCCESSFUL_ACCESS_ACE_FLAG | FAILED_ACCESS_ACE_FLAG);
         bool ObjectInherit = F & OBJECT_INHERIT_ACE, ContainerInherit = F & CONTAINER_INHERIT_ACE;
         bool NoPropagate = F & NO_PROPAGATE_INHERIT_ACE;
@@ -366,25 +409,25 @@ static void Inherit(ACE_LIST *L, ACL *Parent, bool IsContainer, PSID Owner, PSID
 
         if (!IsContainer) {
             if (ObjectInherit)
-                ListAppend(L, H->AceType, Audit | INHERITED_ACE, Mapped, Effective);
+                ListAppendLike(L, H->AceType, Audit | INHERITED_ACE, Mapped, Effective, H, false);
             continue;
         }
         if (ContainerInherit) {
             if (NoPropagate) {
-                ListAppend(L, H->AceType, Audit | INHERITED_ACE, Mapped, Effective);
+                ListAppendLike(L, H->AceType, Audit | INHERITED_ACE, Mapped, Effective, H, false);
             } else if (Creator || Mapped != Ace->Mask) {
                 // An effective ACE for the container itself, and the original
                 // (inherit-only) for its own children.
-                ListAppend(L, H->AceType, Audit | INHERITED_ACE, Mapped, Effective);
-                ListAppend(L, H->AceType,
+                ListAppendLike(L, H->AceType, Audit | INHERITED_ACE, Mapped, Effective, H, false);
+                ListAppendLike(L, H->AceType,
                            Audit | INHERITED_ACE | INHERIT_ONLY_ACE | (F & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)),
-                           Ace->Mask, Sid);
+                           Ace->Mask, Sid, H, false);
             } else {
-                ListAppend(L, H->AceType, Audit | INHERITED_ACE | (F & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)),
-                           Mapped, Sid);
+                ListAppendLike(L, H->AceType, Audit | INHERITED_ACE | (F & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)),
+                           Mapped, Sid, H, false);
             }
         } else if (ObjectInherit && !NoPropagate) {
-            ListAppend(L, H->AceType, Audit | INHERITED_ACE | INHERIT_ONLY_ACE | OBJECT_INHERIT_ACE, Ace->Mask, Sid);
+            ListAppendLike(L, H->AceType, Audit | INHERITED_ACE | INHERIT_ONLY_ACE | OBJECT_INHERIT_ACE, Ace->Mask, Sid, H, false);
         }
     }
 }
@@ -418,7 +461,7 @@ static void CopyAces(ACE_LIST *L, ACL *Acl, int Which)
         bool Label = H->AceType == SYSTEM_MANDATORY_LABEL_ACE_TYPE;
         if ((Which == COPY_LABELS && !Label) || (Which == COPY_NO_LABELS && Label))
             continue;
-        ListAppend(L, H->AceType, H->AceFlags, ((ACCESS_ALLOWED_ACE *)H)->Mask, RtlAceSid(H));
+        ListAppendLike(L, H->AceType, H->AceFlags, ((ACCESS_ALLOWED_ACE *)H)->Mask, RtlAceSid(H), H, false);
     }
 }
 

@@ -193,6 +193,37 @@ NTSTATUS AtaDispatchRead(DEVICE_OBJECT *Device, IRP *Irp)
     return Complete(Irp, Status, Done * Ss);
 }
 
+// Writes whole sectors of an ATA disk. CD/DVD drives are read-only here.
+NTSTATUS AtaDispatchWrite(DEVICE_OBJECT *Device, IRP *Irp)
+{
+    ATA_PORT *Port = ((ATA_DEVICE_EXTENSION *)Device->DeviceExtension)->Port;
+    IO_STACK_LOCATION *Sp = IoGetCurrentIrpStackLocation(Irp);
+    uint64_t Offset = Sp->Parameters.Write.ByteOffset;
+    uint32_t Length = Sp->Parameters.Write.Length;
+    uint32_t Ss = Port->SectorSize;
+
+    if (Port->Atapi || !Port->WriteSectors)
+        return Complete(Irp, STATUS_MEDIA_WRITE_PROTECTED, 0);
+    if (Offset % Ss || Length % Ss)
+        return Complete(Irp, STATUS_INVALID_PARAMETER, 0);
+    uint64_t Lba = Offset / Ss, Sectors = Length / Ss;
+    if (Lba >= Port->SectorCount || Sectors > Port->SectorCount - Lba)
+        return Complete(Irp, STATUS_END_OF_FILE, 0);
+
+    const uint8_t *In = Irp->UserBuffer;
+    uint32_t PerCommand = Port->MaxTransferBytes / Ss;
+    uint64_t Done = 0;
+    NTSTATUS Status = STATUS_SUCCESS;
+    while (Done < Sectors) {
+        uint32_t N = Sectors - Done > PerCommand ? PerCommand : (uint32_t)(Sectors - Done);
+        Status = Port->WriteSectors(Port, Lba + Done, N, In + Done * Ss);
+        if (!NT_SUCCESS(Status))
+            break;
+        Done += N;
+    }
+    return Complete(Irp, Status, Done * Ss);
+}
+
 NTSTATUS AtaDispatchDeviceControl(DEVICE_OBJECT *Device, IRP *Irp)
 {
     ATA_PORT *Port = ((ATA_DEVICE_EXTENSION *)Device->DeviceExtension)->Port;

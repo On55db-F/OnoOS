@@ -48,6 +48,19 @@ set(ONOOS_FREESTANDING_FLAGS
     -Wno-unused-parameter
 )
 
+# Exploit mitigations of the kernel (docs/HARDENING.md has the costs):
+#   - stack protector on functions with arrays or address-taken locals,
+#     random cookie per boot (kernel/ke/gs.c);
+#   - every local variable zeroed when not initialised: no kernel stack
+#     contents can leak through padding or forgotten fields.
+# Not KCFI (-fsanitize=kcfi): its checks need a type hash in front of every
+# called function, which drivers built elsewhere (Windows drivers) never
+# have, and the kernel calls driver code through many callbacks.
+set(ONOOS_KERNEL_MITIGATION_FLAGS
+    -fstack-protector-strong
+    -ftrivial-auto-var-init=zero
+)
+
 # Flags for user-mode images (ntdll, system DLLs, system programs). Unlike the
 # kernel they may use SSE (the x64 ABI requires it) and keep unwind data.
 set(ONOOS_USER_FLAGS
@@ -84,6 +97,9 @@ include_directories(
 
 configure_file(include/onoos/version.h.in ${CMAKE_BINARY_DIR}/include/onoos/version.h @ONLY)
 
+# Code integrity: onosign, signing key, trust list, onoos_sign_image().
+include(cmake/signing.cmake)
+
 add_subdirectory(boot)
 add_subdirectory(kernel)
 add_subdirectory(drivers)
@@ -95,6 +111,13 @@ add_subdirectory(programs)
 # ---------------------------------------------------------------------------
 set(ONOOS_ISO ${CMAKE_BINARY_DIR}/${ONOOS_ISO_NAME})
 
+# Signed driver images. Test-signing builds also ship an unsigned copy that
+# the kernel must refuse (code integrity self-test).
+set(ONOOS_ISO_DRIVERS --driver $<TARGET_FILE:onotest>)
+if(ONOOS_TEST_SIGNING)
+    list(APPEND ONOOS_ISO_DRIVERS --driver ${ONOTEST_UNSIGNED})
+endif()
+
 add_custom_command(
     OUTPUT ${ONOOS_ISO}
     COMMAND ${CMAKE_SOURCE_DIR}/tools/mkiso.sh
@@ -103,17 +126,48 @@ add_custom_command(
             --kernel $<TARGET_FILE:onokrnl>
             --system-file $<TARGET_FILE:ntdll>
             --system-file $<TARGET_FILE:onoinit>
+            ${ONOOS_ISO_DRIVERS}
             --warning ${CMAKE_SOURCE_DIR}/tools/iso/WARNING.txt
             --version ${PROJECT_VERSION}
             --work ${CMAKE_BINARY_DIR}/iso
             --output ${ONOOS_ISO}
-    DEPENDS osloader onokrnl ia32notice ntdll onoinit
+    DEPENDS osloader onokrnl ia32notice ntdll onoinit onotest
             ${CMAKE_SOURCE_DIR}/tools/mkiso.sh
             ${CMAKE_SOURCE_DIR}/tools/iso/WARNING.txt
     COMMENT "Building ${ONOOS_ISO_NAME}"
     VERBATIM)
 
 add_custom_target(iso ALL DEPENDS ${ONOOS_ISO})
+
+# Fuzzing test ISO: the regular one plus ONOFUZZ.EXE, which the kernel runs
+# several times after onoinit (tools/syscall-fuzz.sh). Not for release.
+string(REPLACE "-vm-test-only.iso" "-syscall-fuzz.iso" ONOOS_FUZZ_ISO_NAME "${ONOOS_ISO_NAME}")
+set(ONOOS_FUZZ_ISO ${CMAKE_BINARY_DIR}/${ONOOS_FUZZ_ISO_NAME})
+add_custom_command(
+    OUTPUT ${ONOOS_FUZZ_ISO}
+    COMMAND ${CMAKE_SOURCE_DIR}/tools/mkiso.sh
+            --loader $<TARGET_FILE:osloader>
+            --ia32-notice $<TARGET_FILE:ia32notice>
+            --kernel $<TARGET_FILE:onokrnl>
+            --system-file $<TARGET_FILE:ntdll>
+            --system-file $<TARGET_FILE:onoinit>
+            --system-file $<TARGET_FILE:onofuzz>
+            ${ONOOS_ISO_DRIVERS}
+            --warning ${CMAKE_SOURCE_DIR}/tools/iso/WARNING.txt
+            --version ${PROJECT_VERSION}
+            --work ${CMAKE_BINARY_DIR}/iso-fuzz
+            --output ${ONOOS_FUZZ_ISO}
+    DEPENDS osloader onokrnl ia32notice ntdll onoinit onofuzz onotest
+            ${CMAKE_SOURCE_DIR}/tools/mkiso.sh
+            ${CMAKE_SOURCE_DIR}/tools/iso/WARNING.txt
+    COMMENT "Building ${ONOOS_FUZZ_ISO_NAME}"
+    VERBATIM)
+add_custom_target(fuzz-iso DEPENDS ${ONOOS_FUZZ_ISO})
+
+add_custom_target(syscall-fuzz
+    COMMAND ${CMAKE_SOURCE_DIR}/tools/syscall-fuzz.sh ${ONOOS_FUZZ_ISO}
+    DEPENDS fuzz-iso
+    USES_TERMINAL)
 
 add_custom_target(run
     COMMAND ${CMAKE_SOURCE_DIR}/tools/run-qemu.sh ${ONOOS_ISO}

@@ -725,4 +725,11 @@ void KiInsertTimer(KTIMER *Timer);
 void KiRemoveTimer(KTIMER *Timer);
 void KiFxInitialize(KFX_SAVE_AREA *Area);
 
+// Random numbers for exploit mitigations (ke/random.c): RDRAND when
+// present, mixed with the time stamp counter. Not for cryptography.
+void KeInitializeRandom(uint64_t BootEntropy);
+uint64_t KeGetRandom64(void);
+bool KeHasHardwareRandom(void);
+void KiInitializeSecurityCookie(void);
+
 #endif

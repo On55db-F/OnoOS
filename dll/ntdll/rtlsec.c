@@ -112,9 +112,26 @@ static bool ValidAce(const ACE_HEADER *Ace, ULONG Room)
             return false;
         return 8 + RtlLengthSid(Sid) <= Ace->AceSize;
     }
+    case ACCESS_ALLOWED_OBJECT_ACE_TYPE:
+    case ACCESS_DENIED_OBJECT_ACE_TYPE:
+    case SYSTEM_AUDIT_OBJECT_ACE_TYPE: {
+        // Header, mask, flags, the GUIDs the flags name, then a whole SID.
+        if (Ace->AceSize < 12)
+            return false;
+        uint32_t Flags = ((const ACCESS_ALLOWED_OBJECT_ACE *)Ace)->Flags;
+        if (Flags & ~(ACE_OBJECT_TYPE_PRESENT | ACE_INHERITED_OBJECT_TYPE_PRESENT))
+            return false;
+        uint32_t At = RtlAceSidOffset(Ace->AceType, Flags);
+        if (At + 8 > Ace->AceSize)
+            return false;
+        SID *Sid = RtlAceSid(Ace);
+        if (Sid->Revision != SID_REVISION || Sid->SubAuthorityCount > SID_MAX_SUB_AUTHORITIES)
+            return false;
+        return At + RtlLengthSid(Sid) <= Ace->AceSize;
+    }
     default:
-        // Other types (object ACEs, callback ACEs, ...) are kept but never
-        // match anything in OnoOS's access check.
+        // Other types (callback ACEs, ...) are kept but never match anything
+        // in OnoOS's access check.
         return true;
     }
 }
@@ -129,6 +146,8 @@ BOOLEAN RtlValidAcl(ACL *Acl)
         const ACE_HEADER *Ace = (const ACE_HEADER *)((const uint8_t *)Acl + Offset);
         if (!ValidAce(Ace, Acl->AclSize - Offset))
             return false;
+        if (RtlIsObjectAceType(Ace->AceType) && Acl->AclRevision < ACL_REVISION_DS)
+            return false;                       // object ACEs need a DS revision ACL
         Offset += Ace->AceSize;
     }
     return true;
@@ -207,6 +226,60 @@ NTSTATUS RtlAddAccessDeniedAce(ACL *Acl, ULONG AceRevision, ACCESS_MASK AccessMa
 NTSTATUS RtlAddAccessDeniedAceEx(ACL *Acl, ULONG AceRevision, ULONG AceFlags, ACCESS_MASK AccessMask, PSID Sid)
 {
     return AddAce(Acl, AceRevision, ACCESS_DENIED_ACE_TYPE, AceFlags, AccessMask, Sid);
+}
+
+static NTSTATUS AddObjectAce(ACL *Acl, ULONG AceRevision, UCHAR Type, ULONG AceFlags, ACCESS_MASK Mask,
+                             const SE_GUID *ObjectType, const SE_GUID *InheritedObjectType, PSID Sid)
+{
+    if (!RtlValidSid(Sid))
+        return STATUS_INVALID_SID;
+    if (!Acl || Acl->AclRevision < MIN_ACL_REVISION || Acl->AclRevision > MAX_ACL_REVISION ||
+        AceRevision != ACL_REVISION_DS)
+        return STATUS_REVISION_MISMATCH;
+    if (AceFlags & ~(VALID_INHERIT_FLAGS | SUCCESSFUL_ACCESS_ACE_FLAG | FAILED_ACCESS_ACE_FLAG))
+        return STATUS_INVALID_PARAMETER;
+    uint8_t *End = AclEnd(Acl);
+    if (!End)
+        return STATUS_INVALID_ACL;
+    uint32_t Flags = (ObjectType ? ACE_OBJECT_TYPE_PRESENT : 0) |
+                     (InheritedObjectType ? ACE_INHERITED_OBJECT_TYPE_PRESENT : 0);
+    uint32_t At = RtlAceSidOffset(Type, Flags);
+    ULONG Size = At + RtlLengthSid(Sid);
+    if ((ULONG)(End - (uint8_t *)Acl) + Size > Acl->AclSize)
+        return STATUS_ALLOTTED_SPACE_EXCEEDED;
+    ACCESS_ALLOWED_OBJECT_ACE *Ace = (ACCESS_ALLOWED_OBJECT_ACE *)End;
+    Ace->Header.AceType = Type;
+    Ace->Header.AceFlags = (uint8_t)AceFlags;
+    Ace->Header.AceSize = (uint16_t)Size;
+    Ace->Mask = Mask;
+    Ace->Flags = Flags;
+    uint8_t *P = End + 12;
+    if (ObjectType) {
+        memcpy(P, ObjectType, sizeof(SE_GUID));
+        P += sizeof(SE_GUID);
+    }
+    if (InheritedObjectType) {
+        memcpy(P, InheritedObjectType, sizeof(SE_GUID));
+        P += sizeof(SE_GUID);
+    }
+    memcpy(P, Sid, RtlLengthSid(Sid));
+    Acl->AclRevision = ACL_REVISION_DS;         // object ACEs need the DS revision
+    Acl->AceCount++;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS RtlAddAccessAllowedObjectAce(ACL *Acl, ULONG AceRevision, ULONG AceFlags, ACCESS_MASK AccessMask,
+                                      const SE_GUID *ObjectTypeGuid, const SE_GUID *InheritedObjectTypeGuid, PSID Sid)
+{
+    return AddObjectAce(Acl, AceRevision, ACCESS_ALLOWED_OBJECT_ACE_TYPE, AceFlags, AccessMask, ObjectTypeGuid,
+                        InheritedObjectTypeGuid, Sid);
+}
+
+NTSTATUS RtlAddAccessDeniedObjectAce(ACL *Acl, ULONG AceRevision, ULONG AceFlags, ACCESS_MASK AccessMask,
+                                     const SE_GUID *ObjectTypeGuid, const SE_GUID *InheritedObjectTypeGuid, PSID Sid)
+{
+    return AddObjectAce(Acl, AceRevision, ACCESS_DENIED_OBJECT_ACE_TYPE, AceFlags, AccessMask, ObjectTypeGuid,
+                        InheritedObjectTypeGuid, Sid);
 }
 
 NTSTATUS RtlAddMandatoryAce(ACL *Acl, ULONG AceRevision, ULONG AceFlags, PSID LabelSid, UCHAR AceType,
@@ -422,6 +495,10 @@ static NTSTATUS GetAcl(SECURITY_DESCRIPTOR *Sd, bool Dacl, BOOLEAN *Present, ACL
     SECURITY_DESCRIPTOR_CONTROL PresentBit = Dacl ? SE_DACL_PRESENT : SE_SACL_PRESENT;
     SECURITY_DESCRIPTOR_CONTROL DefaultedBit = Dacl ? SE_DACL_DEFAULTED : SE_SACL_DEFAULTED;
     *Present = (Sd->Control & PresentBit) != 0;
+    // Not present: the documented outputs are undefined; give defined ones
+    // so that no caller can act on stale stack contents.
+    *Acl = NULL;
+    *Defaulted = false;
     if (*Present) {
         *Acl = Component(Sd, Dacl ? SD_DACL : SD_SACL);
         *Defaulted = (Sd->Control & DefaultedBit) != 0;

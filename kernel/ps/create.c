@@ -378,12 +378,17 @@ static NTSTATUS CreateUserProcess(const char *ImageName, EPROCESS **OutProcess, 
     Process->UniqueProcessId = PspAllocateId();
 
     // Security: the new process runs with a copy of its creator's primary
-    // token; the process object is protected by that token's default DACL.
-    TOKEN *Creator = SeGetCurrentToken();
+    // token (never an impersonation token, as documented for
+    // CreateProcess); the process object is protected by that token's
+    // default DACL.
+    TOKEN *Creator = SeReferencePrimaryToken();
     if (!NT_SUCCESS(Status = SeDuplicateToken(Creator, TokenPrimary, SecurityAnonymous, false, &Process->Token)) ||
         !NT_SUCCESS(Status = ObAssignObjectSecurity(Process->Token, NULL, Creator, KernelMode)) ||
-        !NT_SUCCESS(Status = ObAssignObjectSecurity(Process, NULL, Process->Token, KernelMode)))
+        !NT_SUCCESS(Status = ObAssignObjectSecurity(Process, NULL, Process->Token, KernelMode))) {
+        ObDereferenceObject(Creator);
         goto Fail;
+    }
+    ObDereferenceObject(Creator);
 
     Status = ObCreateObject(KernelMode, PsThreadType, NULL, sizeof(ETHREAD), (void **)&Thread);
     if (!NT_SUCCESS(Status))

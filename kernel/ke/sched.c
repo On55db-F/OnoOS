@@ -223,29 +223,79 @@ void KiFxInitialize(KFX_SAVE_AREA *Area)
     *(uint32_t *)&Area->Data[24] = 0x1F80;     // MXCSR: all SSE exceptions masked
 }
 
+// Stacks (and auto-delete KTHREADs) of terminated threads. Unmapping a stack
+// shoots down the TLBs of the other processors, which needs interrupts
+// enabled (KeIpiGenericCall); a switch can resume a thread with interrupts
+// disabled (from the DISPATCH_LEVEL interrupt, or a new thread before
+// KiThreadMain enables them), so those are queued and freed later by
+// KiReapDeadThreads. The node lives at the top of the dead stack itself.
+typedef struct KI_DEAD_STACK {
+    struct KI_DEAD_STACK *Next;
+    uint64_t StackTop;
+    KTHREAD *Thread;           // freed too when not NULL (AutoDelete)
+} KI_DEAD_STACK;
+
+static KI_DEAD_STACK *volatile KiDeadStacks;
+
+static void KiFreeDeadThread(uint64_t StackTop, KTHREAD *Thread)
+{
+    if (StackTop)
+        MmDeleteKernelStack(StackTop, KE_KERNEL_STACK_SIZE);
+    if (Thread)
+        ExFreePoolWithTag(Thread, POOL_TAG('T', 'h', 'r', 'd'));
+}
+
+// Frees what KiAfterSwitch queued. Interrupts must be enabled.
+static void KiReapDeadThreads(void)
+{
+    if (!__atomic_load_n(&KiDeadStacks, __ATOMIC_RELAXED))
+        return;
+    KI_DEAD_STACK *List = __atomic_exchange_n(&KiDeadStacks, NULL, __ATOMIC_ACQUIRE);
+    while (List) {
+        KI_DEAD_STACK *Next = List->Next;
+        KiFreeDeadThread(List->StackTop, List->Thread);   // frees the node too
+        List = Next;
+    }
+}
+
 // Runs in the resumed (or new) thread right after a switch: releases the
-// dispatcher lock taken by the thread that switched away, and frees the
-// stack of a thread that just terminated. Stays at DISPATCH_LEVEL. Once the
-// lock is released, a waiter on another processor may free the dead
-// KTHREAD: everything needed is read before.
+// dispatcher lock taken by the thread that switched away, and frees (or
+// queues) the stack of a thread that just terminated. Stays at
+// DISPATCH_LEVEL. Once the lock is released, a waiter on another processor
+// may free the dead KTHREAD: everything needed is read before.
 static void KiAfterSwitch(void)
 {
     KPCR *Pcr = KeGetPcr();
     KTHREAD *Dead = Pcr->DeadThread;
     uint64_t StackTop = 0;
-    bool FreeThread = false;
+    KTHREAD *FreeThread = NULL;
     if (Dead) {
         Pcr->DeadThread = NULL;
         if (Dead->StackLimit)
             StackTop = Dead->InitialStack;
         Dead->StackLimit = 0;
-        FreeThread = Dead->AutoDelete;
+        if (Dead->AutoDelete)
+            FreeThread = Dead;
     }
     KeReleaseSpinLockFromDpcLevel(&KiDispatcherLock);
-    if (StackTop)
-        MmDeleteKernelStack(StackTop, KE_KERNEL_STACK_SIZE);
-    if (FreeThread)
-        ExFreePoolWithTag(Dead, POOL_TAG('T', 'h', 'r', 'd'));
+    if (!StackTop && !FreeThread)
+        return;
+    if (KeAreInterruptsEnabled()) {
+        KiFreeDeadThread(StackTop, FreeThread);
+        KiReapDeadThreads();
+        return;
+    }
+    if (!StackTop) {
+        ExFreePoolWithTag(FreeThread, POOL_TAG('T', 'h', 'r', 'd'));   // pool frees need no IPI
+        return;
+    }
+    KI_DEAD_STACK *Node = (KI_DEAD_STACK *)(StackTop - 64);
+    Node->StackTop = StackTop;
+    Node->Thread = FreeThread;
+    Node->Next = __atomic_load_n(&KiDeadStacks, __ATOMIC_RELAXED);
+    while (!__atomic_compare_exchange_n(&KiDeadStacks, &Node->Next, Node, true, __ATOMIC_RELEASE,
+                                        __ATOMIC_RELAXED))
+        ;
 }
 
 // Switches from Old (current) to New. Called with the dispatcher lock held
@@ -291,6 +341,13 @@ static void KiSwitchTo(KTHREAD *Old, KTHREAD *New)
     // interrupt fires once it lowers its IRQL.
     if (New->KernelApcPending)
         HalApicSelfIpi(KI_APC_VECTOR);
+
+    // CR0.WP and the CR4 protections must still be on: a write that bypassed
+    // KeWriteCr0/KeWriteCr4 (an exploit's gadget) is caught here, at the next
+    // switch on this processor. Two register reads per switch.
+    uint64_t Cr4 = KeReadCr4(), Cr0 = KeReadCr0();
+    if ((Cr4 & KiCr4Pinned) != KiCr4Pinned || (Cr0 & KiCr0Pinned) != KiCr0Pinned)
+        KeBugCheck(KE_STOP_SECURITY_CHECK_FAILURE, KE_SECURITY_CHECK_CR4, Cr4, Cr0, KiCr4Pinned);
 
     KiSwapContext(Old, New);
     KiAfterSwitch();
@@ -387,6 +444,7 @@ NORETURN void KiThreadMain(KTHREAD *Thread)
     KiAfterSwitch();
     KeLowerIrql(PASSIVE_LEVEL);
     KeEnableInterrupts();
+    KiReapDeadThreads();
     Thread->StartRoutine(Thread->StartContext);
     KeTerminateThread(STATUS_SUCCESS);
 }
@@ -671,8 +729,11 @@ NORETURN void KeEnterUserMode(uint64_t Rip, uint64_t Rsp, uint64_t Arg1)
 
 void KiIdleLoop(void *Context)
 {
-    for (;;)
+    for (;;) {
+        KeEnableInterrupts();
+        KiReapDeadThreads();
         __asm__ volatile("sti; hlt" ::: "memory");
+    }
 }
 
 // Idle thread of a processor: never in a ready queue, runs when nothing else

@@ -52,6 +52,9 @@ static SEP_STATIC_SID SepSids[] = {
     SEP_SID1(16, SECURITY_MANDATORY_MEDIUM_RID),                        // S-1-16-8192
     SEP_SID1(16, SECURITY_MANDATORY_HIGH_RID),                          // S-1-16-12288
     SEP_SID1(16, SECURITY_MANDATORY_SYSTEM_RID),                        // S-1-16-16384
+    SEP_SID1(5, SECURITY_PRINCIPAL_SELF_RID),                           // S-1-5-10
+    SEP_SID1(5, SECURITY_ANONYMOUS_LOGON_RID),                          // S-1-5-7
+    SEP_SID1(5, SECURITY_RESTRICTED_CODE_RID),                          // S-1-5-12
 };
 
 PSID SeNullSid = &SepSids[0], SeWorldSid = &SepSids[1], SeLocalSid = &SepSids[2];
@@ -61,6 +64,16 @@ PSID SeLocalServiceSid = &SepSids[9], SeNetworkServiceSid = &SepSids[10];
 PSID SeAliasAdminsSid = &SepSids[11], SeAliasUsersSid = &SepSids[12], SeAliasGuestsSid = &SepSids[13];
 PSID SeUntrustedMandatorySid = &SepSids[14], SeLowMandatorySid = &SepSids[15];
 PSID SeMediumMandatorySid = &SepSids[16], SeHighMandatorySid = &SepSids[17], SeSystemMandatorySid = &SepSids[18];
+PSID SePrincipalSelfSid = &SepSids[19], SeAnonymousLogonSid = &SepSids[20], SeRestrictedCodeSid = &SepSids[21];
+static TOKEN *SepAnonymousToken;
+
+// Guards the LinkedToken fields of every token.
+static KSPIN_LOCK SepLinkLock;
+
+typedef struct SEP_LOGON_SESSION SEP_LOGON_SESSION;
+NTSTATUS SepReferenceLogonSession(LUID LogonId, SEP_LOGON_SESSION **Session);
+void SepDereferenceLogonSession(SEP_LOGON_SESSION *Session);
+void SepInitializeLogonSessions(void);
 
 // --- LUIDs -------------------------------------------------------------------
 
@@ -79,6 +92,22 @@ LUID SeAllocateLuid(void)
 static void TokenDelete(void *Object)
 {
     TOKEN *Token = Object;
+    // Break the link: a limited token releases its full token; a full token
+    // being deleted has no limited token left that holds it, but a weak
+    // pointer to it may remain in a token linked later.
+    KIRQL Old;
+    KeAcquireSpinLock(&SepLinkLock, &Old);
+    TOKEN *Linked = Token->LinkedToken;
+    bool Held = Token->LinkHeld;
+    if (Linked && Linked->LinkedToken == Token) {
+        Linked->LinkedToken = NULL;
+        Linked->LinkHeld = false;
+    }
+    Token->LinkedToken = NULL;
+    KeReleaseSpinLock(&SepLinkLock, Old);
+    if (Linked && Held)
+        ObDereferenceObject(Linked);
+    SepDereferenceLogonSession(Token->LogonSession);
     if (Token->Storage)
         ExFreePoolWithTag(Token->Storage, TOKEN_TAG);
     if (Token->DefaultDacl)
@@ -131,8 +160,13 @@ static int32_t FindSid(const SE_TOKEN_TEMPLATE *T, PSID Sid)
 
 NTSTATUS SepCreateToken(const SE_TOKEN_TEMPLATE *T, TOKEN **Result)
 {
-    if (!RtlValidSid(T->User) || T->GroupCount > 256 || T->PrivilegeCount > 256)
+    if (!RtlValidSid(T->User) || T->GroupCount > 256 || T->PrivilegeCount > 256 || T->RestrictedSidCount > 256)
         return STATUS_INVALID_PARAMETER;
+    if (T->TokenType != TokenPrimary && T->TokenType != TokenImpersonation)
+        return STATUS_BAD_TOKEN_TYPE;
+    if (T->TokenType == TokenImpersonation &&
+        (T->ImpersonationLevel < SecurityAnonymous || T->ImpersonationLevel > SecurityDelegation))
+        return STATUS_BAD_IMPERSONATION_LEVEL;
     uint32_t Count = 1 + T->GroupCount;
     uint32_t SidBytes = RtlLengthSid(T->User);
     uint32_t Integrity = UINT32_MAX;
@@ -146,6 +180,11 @@ NTSTATUS SepCreateToken(const SE_TOKEN_TEMPLATE *T, TOKEN **Result)
         }
         SidBytes += (RtlLengthSid(T->Groups[i].Sid) + 3) & ~3u;
     }
+    for (uint32_t i = 0; i < T->RestrictedSidCount; i++) {
+        if (!RtlValidSid(T->RestrictedSids[i].Sid))
+            return STATUS_INVALID_SID;
+        SidBytes += (RtlLengthSid(T->RestrictedSids[i].Sid) + 3) & ~3u;
+    }
     int32_t OwnerIndex = T->Owner ? FindSid(T, T->Owner) : 0;
     int32_t GroupIndex = T->PrimaryGroup ? FindSid(T, T->PrimaryGroup) : 0;
     if (OwnerIndex < 0)
@@ -153,13 +192,22 @@ NTSTATUS SepCreateToken(const SE_TOKEN_TEMPLATE *T, TOKEN **Result)
     if (GroupIndex < 0)
         return STATUS_INVALID_PRIMARY_GROUP;
 
-    TOKEN *Token;
-    NTSTATUS Status = ObCreateObject(KernelMode, SeTokenObjectType, NULL, sizeof(TOKEN), (void **)&Token);
+    SEP_LOGON_SESSION *Session;
+    NTSTATUS Status = SepReferenceLogonSession(T->AuthenticationId, &Session);
     if (!NT_SUCCESS(Status))
         return Status;
+    TOKEN *Token;
+    Status = ObCreateObject(KernelMode, SeTokenObjectType, NULL, sizeof(TOKEN), (void **)&Token);
+    if (!NT_SUCCESS(Status)) {
+        SepDereferenceLogonSession(Session);
+        return Status;
+    }
     memset(Token, 0, sizeof(*Token));
+    Token->LogonSession = Session;              // released by TokenDelete from now on
 
-    size_t Size = Count * sizeof(SID_AND_ATTRIBUTES) + T->PrivilegeCount * sizeof(LUID_AND_ATTRIBUTES) + SidBytes + 8;
+    uint32_t Restricted = T->RestrictedSidCount;
+    size_t Size = (Count + Restricted) * sizeof(SID_AND_ATTRIBUTES) +
+                  T->PrivilegeCount * sizeof(LUID_AND_ATTRIBUTES) + SidBytes + 8;
     uint8_t *Storage = ExAllocatePoolZero(Size, TOKEN_TAG);
     if (!Storage) {
         ObDereferenceObject(Token);
@@ -167,9 +215,20 @@ NTSTATUS SepCreateToken(const SE_TOKEN_TEMPLATE *T, TOKEN **Result)
     }
     Token->Storage = Storage;
     Token->UserAndGroups = (SID_AND_ATTRIBUTES *)Storage;
-    Token->Privileges = (LUID_AND_ATTRIBUTES *)(Storage + Count * sizeof(SID_AND_ATTRIBUTES));
+    Token->RestrictedSids = Token->UserAndGroups + Count;
+    Token->Privileges = (LUID_AND_ATTRIBUTES *)(Token->RestrictedSids + Restricted);
     uint8_t *Sids = (uint8_t *)(Token->Privileges + T->PrivilegeCount);
     Sids = (uint8_t *)(((uintptr_t)Sids + 3) & ~(uintptr_t)3);
+    for (uint32_t i = 0; i < Restricted; i++) {
+        uint32_t L = RtlLengthSid(T->RestrictedSids[i].Sid);
+        memcpy(Sids, T->RestrictedSids[i].Sid, L);
+        Token->RestrictedSids[i].Sid = Sids;
+        Token->RestrictedSids[i].Attributes = SE_GROUP_MANDATORY | SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT;
+        Sids += (L + 3) & ~3u;
+    }
+    Token->RestrictedSidCount = Restricted;
+    Token->TokenFlags = T->TokenFlags;
+    Token->OriginatingLogonSession = T->OriginatingLogonSession;
 
     for (uint32_t i = 0; i < Count; i++) {
         PSID Sid = i == 0 ? T->User : T->Groups[i - 1].Sid;
@@ -195,9 +254,13 @@ NTSTATUS SepCreateToken(const SE_TOKEN_TEMPLATE *T, TOKEN **Result)
     Token->ElevationType = TokenElevationTypeDefault;
     Token->TokenId = SeAllocateLuid();
     Token->ModifiedId = SeAllocateLuid();
-    Token->Source.SourceIdentifier = SeAllocateLuid();
-    for (int i = 0; i < TOKEN_SOURCE_LENGTH && T->SourceName && T->SourceName[i]; i++)
-        Token->Source.SourceName[i] = T->SourceName[i];
+    if (T->HaveSource) {
+        Token->Source = T->Source;
+    } else {
+        Token->Source.SourceIdentifier = SeAllocateLuid();
+        for (int i = 0; i < TOKEN_SOURCE_LENGTH && T->SourceName && T->SourceName[i]; i++)
+            Token->Source.SourceName[i] = T->SourceName[i];
+    }
 
     if (T->DefaultDacl && !NT_SUCCESS(Status = SetDefaultDacl(Token, T->DefaultDacl))) {
         ObDereferenceObject(Token);
@@ -207,21 +270,76 @@ NTSTATUS SepCreateToken(const SE_TOKEN_TEMPLATE *T, TOKEN **Result)
     return STATUS_SUCCESS;
 }
 
-NTSTATUS SeDuplicateToken(TOKEN *Source, TOKEN_TYPE Type, SECURITY_IMPERSONATION_LEVEL Level, bool EffectiveOnly,
-                          TOKEN **NewToken)
+// What NtFilterToken changes in a copy (SepCopyToken).
+typedef struct {
+    uint32_t Flags;                             // DISABLE_MAX_PRIVILEGE, SANDBOX_INERT, LUA_TOKEN, WRITE_RESTRICTED
+    uint32_t DisableCount;
+    const SID_AND_ATTRIBUTES *SidsToDisable;
+    uint32_t DeleteCount;
+    const LUID_AND_ATTRIBUTES *PrivilegesToDelete;
+    uint32_t RestrictCount;
+    const SID_AND_ATTRIBUTES *RestrictingSids;
+} SEP_FILTER;
+
+static bool SidListed(const SID_AND_ATTRIBUTES *List, uint32_t Count, PSID Sid)
 {
-    // The group and privilege arrays never change size after creation, so
-    // the snapshot buffer can be sized before taking the lock; the default
-    // DACL can change, so its copy is retried until it fits.
+    for (uint32_t i = 0; i < Count; i++)
+        if (RtlEqualSid(List[i].Sid, Sid))
+            return true;
+    return false;
+}
+
+// Privileges a LUA (limited administrator) token keeps: the ones a standard
+// user holds (Microsoft Learn, "User Account Control" / "Privilege Constants").
+static bool LuaPrivilege(uint32_t Value)
+{
+    return Value == SE_CHANGE_NOTIFY_PRIVILEGE || Value == SE_SHUTDOWN_PRIVILEGE || Value == SE_UNDOCK_PRIVILEGE ||
+           Value == SE_INC_WORKING_SET_PRIVILEGE || Value == SE_TIME_ZONE_PRIVILEGE;
+}
+
+static bool KeepPrivilege(const SEP_FILTER *F, LUID_AND_ATTRIBUTES P)
+{
+    if (!F)
+        return true;
+    if ((F->Flags & DISABLE_MAX_PRIVILEGE) && !(P.Luid.HighPart == 0 && P.Luid.LowPart == SE_CHANGE_NOTIFY_PRIVILEGE))
+        return false;
+    if ((F->Flags & LUA_TOKEN) && !(P.Luid.HighPart == 0 && LuaPrivilege(P.Luid.LowPart)))
+        return false;
+    for (uint32_t i = 0; i < F->DeleteCount; i++)
+        if (F->PrivilegesToDelete[i].Luid.LowPart == P.Luid.LowPart &&
+            F->PrivilegesToDelete[i].Luid.HighPart == P.Luid.HighPart)
+            return false;
+    return true;
+}
+
+// A group made deny-only keeps only the attributes that describe it.
+static uint32_t DenyOnly(uint32_t Attributes)
+{
+    return (Attributes & ~(SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_OWNER)) |
+           SE_GROUP_USE_FOR_DENY_ONLY;
+}
+
+// Copies Source into a new token. EffectiveOnly drops disabled groups and
+// privileges; Filter (may be NULL) applies NtFilterToken's changes.
+static NTSTATUS SepCopyToken(TOKEN *Source, TOKEN_TYPE Type, SECURITY_IMPERSONATION_LEVEL Level, bool EffectiveOnly,
+                             const SEP_FILTER *Filter, TOKEN **NewToken)
+{
+    // The group, restricted SID and privilege arrays never change size after
+    // creation, so the snapshot buffer can be sized before taking the lock;
+    // the default DACL can change, so its copy is retried until it fits.
     uint32_t Count = Source->UserAndGroupCount, PrivilegeCount = Source->PrivilegeCount;
-    size_t Size = Count * (sizeof(SID_AND_ATTRIBUTES) + SECURITY_MAX_SID_SIZE) +
-                  PrivilegeCount * sizeof(LUID_AND_ATTRIBUTES);
+    uint32_t SourceRestricted = Source->RestrictedSidCount;
+    uint32_t MaxRestricted = SourceRestricted + (Filter ? Filter->RestrictCount : 0);
+    size_t Size = (Count + MaxRestricted) * (sizeof(SID_AND_ATTRIBUTES) + SECURITY_MAX_SID_SIZE) +
+                  PrivilegeCount * sizeof(LUID_AND_ATTRIBUTES) + 8;
     uint8_t *Snapshot = ExAllocatePoolZero(Size, TOKEN_TAG);
     if (!Snapshot)
         return STATUS_INSUFFICIENT_RESOURCES;
     SID_AND_ATTRIBUTES *Groups = (SID_AND_ATTRIBUTES *)Snapshot;
-    uint8_t (*Sids)[SECURITY_MAX_SID_SIZE] = (void *)(Groups + Count);
-    LUID_AND_ATTRIBUTES *Privileges = (LUID_AND_ATTRIBUTES *)(Sids + Count);
+    SID_AND_ATTRIBUTES *Restricted = Groups + Count;
+    uint8_t (*Sids)[SECURITY_MAX_SID_SIZE] = (void *)(Restricted + MaxRestricted);
+    uint8_t (*RestrictedSids)[SECURITY_MAX_SID_SIZE] = Sids + Count;
+    LUID_AND_ATTRIBUTES *Privileges = (LUID_AND_ATTRIBUTES *)(RestrictedSids + MaxRestricted);
     ACL *Dacl = NULL;
     uint32_t DaclCapacity = 0;
 
@@ -246,15 +364,28 @@ NTSTATUS SeDuplicateToken(TOKEN *Source, TOKEN_TYPE Type, SECURITY_IMPERSONATION
     RtlCopySid(SECURITY_MAX_SID_SIZE, Sids[0], Source->UserAndGroups[0].Sid);
     T.User = Sids[0];
     T.UserAttributes = Source->UserAndGroups[0].Attributes;
+    if (Filter && SidListed(Filter->SidsToDisable, Filter->DisableCount, T.User))
+        T.UserAttributes |= SE_GROUP_USE_FOR_DENY_ONLY;
     uint32_t G = 0;
     for (uint32_t i = 1; i < Count; i++) {
         uint32_t A = Source->UserAndGroups[i].Attributes;
         if (EffectiveOnly && !(A & (SE_GROUP_ENABLED | SE_GROUP_INTEGRITY | SE_GROUP_USE_FOR_DENY_ONLY)))
             continue;
-        RtlCopySid(SECURITY_MAX_SID_SIZE, Sids[1 + G], Source->UserAndGroups[i].Sid);
+        PSID Sid = Source->UserAndGroups[i].Sid;
+        if (Filter && (A & SE_GROUP_INTEGRITY) && (Filter->Flags & LUA_TOKEN)) {
+            // A limited token never runs above medium integrity.
+            SID *Label = Sid;
+            if (Label->SubAuthority[0] > SECURITY_MANDATORY_MEDIUM_RID)
+                Sid = SeMediumMandatorySid;
+        } else if (Filter && !(A & SE_GROUP_INTEGRITY)) {
+            if (SidListed(Filter->SidsToDisable, Filter->DisableCount, Sid) ||
+                ((Filter->Flags & LUA_TOKEN) && RtlEqualSid(Sid, SeAliasAdminsSid)))
+                A = DenyOnly(A);
+        }
+        RtlCopySid(SECURITY_MAX_SID_SIZE, Sids[1 + G], Sid);
         Groups[G].Sid = Sids[1 + G];
         Groups[G].Attributes = A;
-        if (i == Source->DefaultOwnerIndex)
+        if (i == Source->DefaultOwnerIndex && !(A & SE_GROUP_USE_FOR_DENY_ONLY))
             T.Owner = Groups[G].Sid;
         if (i == Source->PrimaryGroupIndex)
             T.PrimaryGroup = Groups[G].Sid;
@@ -262,11 +393,43 @@ NTSTATUS SeDuplicateToken(TOKEN *Source, TOKEN_TYPE Type, SECURITY_IMPERSONATION
     }
     T.GroupCount = G;
     T.Groups = Groups;
+
+    // Restricting SIDs: the source's; a filter adds its own, or, when the
+    // source is already restricted, keeps only those in both lists.
+    uint32_t R = 0;
+    if (!Filter || !Filter->RestrictCount) {
+        for (uint32_t i = 0; i < SourceRestricted; i++) {
+            RtlCopySid(SECURITY_MAX_SID_SIZE, RestrictedSids[R], Source->RestrictedSids[i].Sid);
+            Restricted[R].Sid = RestrictedSids[R];
+            Restricted[R++].Attributes = Source->RestrictedSids[i].Attributes;
+        }
+    } else {
+        for (uint32_t i = 0; i < Filter->RestrictCount; i++) {
+            PSID Sid = Filter->RestrictingSids[i].Sid;
+            if (SourceRestricted && !SidListed(Source->RestrictedSids, SourceRestricted, Sid))
+                continue;
+            if (SidListed(Restricted, R, Sid))
+                continue;
+            RtlCopySid(SECURITY_MAX_SID_SIZE, RestrictedSids[R], Sid);
+            Restricted[R].Sid = RestrictedSids[R];
+            Restricted[R++].Attributes = SE_GROUP_MANDATORY | SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT;
+        }
+        if (!R && SourceRestricted) {
+            // Nothing in common: a restricted token that matches nothing.
+            RtlCopySid(SECURITY_MAX_SID_SIZE, RestrictedSids[0], SeNullSid);
+            Restricted[0].Sid = RestrictedSids[0];
+            Restricted[R++].Attributes = SE_GROUP_MANDATORY | SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT;
+        }
+    }
+    T.RestrictedSidCount = R;
+    T.RestrictedSids = Restricted;
+
     for (uint32_t i = 0; i < PrivilegeCount; i++) {
-        uint32_t A = Source->Privileges[i].Attributes;
-        if ((A & SE_PRIVILEGE_REMOVED) || (EffectiveOnly && !(A & SE_PRIVILEGE_ENABLED)))
+        LUID_AND_ATTRIBUTES P = Source->Privileges[i];
+        if ((P.Attributes & SE_PRIVILEGE_REMOVED) || (EffectiveOnly && !(P.Attributes & SE_PRIVILEGE_ENABLED)) ||
+            !KeepPrivilege(Filter, P))
             continue;
-        Privileges[T.PrivilegeCount++] = Source->Privileges[i];
+        Privileges[T.PrivilegeCount++] = P;
     }
     T.Privileges = Privileges;
     if (Source->DefaultDacl) {
@@ -277,9 +440,19 @@ NTSTATUS SeDuplicateToken(TOKEN *Source, TOKEN_TYPE Type, SECURITY_IMPERSONATION
     T.ImpersonationLevel = Level;
     T.AuthenticationId = Source->AuthenticationId;
     T.SessionId = Source->SessionId;
-    char Name[TOKEN_SOURCE_LENGTH + 1] = { 0 };
-    memcpy(Name, Source->Source.SourceName, TOKEN_SOURCE_LENGTH);
-    T.SourceName = Name;
+    T.HaveSource = true;
+    T.Source = Source->Source;
+    T.OriginatingLogonSession = Source->OriginatingLogonSession;
+    T.TokenFlags = Source->TokenFlags;
+    if (Filter) {
+        T.TokenFlags |= SEP_TOKEN_FILTERED;
+        if (Filter->Flags & WRITE_RESTRICTED)
+            T.TokenFlags |= SEP_TOKEN_WRITE_RESTRICTED;
+        if (Filter->Flags & SANDBOX_INERT)
+            T.TokenFlags |= SEP_TOKEN_SANDBOX_INERT;
+        if (Filter->Flags & LUA_TOKEN)
+            T.TokenFlags |= SEP_TOKEN_LUA;
+    }
     uint32_t Policy = Source->MandatoryPolicy;
     TOKEN_ELEVATION_TYPE Elevation = Source->ElevationType;
     KeReleaseSpinLock(&Source->Lock, Old);
@@ -293,9 +466,93 @@ NTSTATUS SeDuplicateToken(TOKEN *Source, TOKEN_TYPE Type, SECURITY_IMPERSONATION
     if (!NT_SUCCESS(Status))
         return Status;
     Token->MandatoryPolicy = Policy;
-    Token->ElevationType = Elevation;
+    Token->ElevationType = (Filter && (Filter->Flags & LUA_TOKEN)) ? TokenElevationTypeLimited : Elevation;
     *NewToken = Token;
     return STATUS_SUCCESS;
+}
+
+NTSTATUS SeDuplicateToken(TOKEN *Source, TOKEN_TYPE Type, SECURITY_IMPERSONATION_LEVEL Level, bool EffectiveOnly,
+                          TOKEN **NewToken)
+{
+    return SepCopyToken(Source, Type, Level, EffectiveOnly, NULL, NewToken);
+}
+
+NTSTATUS SeFilterToken(TOKEN *Source, uint32_t Flags, uint32_t DisableCount, const SID_AND_ATTRIBUTES *SidsToDisable,
+                       uint32_t DeleteCount, const LUID_AND_ATTRIBUTES *PrivilegesToDelete, uint32_t RestrictCount,
+                       const SID_AND_ATTRIBUTES *RestrictingSids, TOKEN **NewToken)
+{
+    if (Flags & ~(DISABLE_MAX_PRIVILEGE | SANDBOX_INERT | LUA_TOKEN | WRITE_RESTRICTED))
+        return STATUS_INVALID_PARAMETER;
+    for (uint32_t i = 0; i < DisableCount; i++)
+        if (!RtlValidSid(SidsToDisable[i].Sid))
+            return STATUS_INVALID_SID;
+    for (uint32_t i = 0; i < RestrictCount; i++)
+        if (!RtlValidSid(RestrictingSids[i].Sid))
+            return STATUS_INVALID_SID;
+    SEP_FILTER F = { Flags, DisableCount, SidsToDisable, DeleteCount, PrivilegesToDelete, RestrictCount,
+                     RestrictingSids };
+    SECURITY_IMPERSONATION_LEVEL Level = Source->ImpersonationLevel;
+    return SepCopyToken(Source, Source->TokenType, Level, false, &F, NewToken);
+}
+
+bool SeTokenIsRestricted(TOKEN *Token)
+{
+    return Token->RestrictedSidCount != 0;
+}
+
+// Link lock held. Breaks T's link in both directions; the references to
+// drop (outside the lock) are added to Drop.
+static void UnlinkLocked(TOKEN *T, TOKEN **Drop, int *N)
+{
+    TOKEN *L = T->LinkedToken;
+    if (!L)
+        return;
+    if (T->LinkHeld)
+        Drop[(*N)++] = L;
+    if (L->LinkedToken == T) {
+        if (L->LinkHeld)
+            Drop[(*N)++] = T;
+        L->LinkedToken = NULL;
+        L->LinkHeld = false;
+    }
+    T->LinkedToken = NULL;
+    T->LinkHeld = false;
+}
+
+void SeLinkTokens(TOKEN *Full, TOKEN *Limited)
+{
+    TOKEN *Drop[4];
+    int N = 0;
+    ObReferenceObject(Full);                    // held by the limited token
+    KIRQL Old;
+    KeAcquireSpinLock(&SepLinkLock, &Old);
+    UnlinkLocked(Limited, Drop, &N);
+    UnlinkLocked(Full, Drop, &N);
+    Limited->LinkedToken = Full;
+    Limited->LinkHeld = true;
+    Full->LinkedToken = Limited;
+    Full->LinkHeld = false;
+    KeReleaseSpinLock(&SepLinkLock, Old);
+    for (int i = 0; i < N; i++)
+        ObDereferenceObject(Drop[i]);
+
+    KeAcquireSpinLock(&Full->Lock, &Old);
+    Full->ElevationType = TokenElevationTypeFull;
+    KeReleaseSpinLock(&Full->Lock, Old);
+    KeAcquireSpinLock(&Limited->Lock, &Old);
+    Limited->ElevationType = TokenElevationTypeLimited;
+    KeReleaseSpinLock(&Limited->Lock, Old);
+}
+
+TOKEN *SeReferenceLinkedToken(TOKEN *Token)
+{
+    KIRQL Old;
+    KeAcquireSpinLock(&SepLinkLock, &Old);
+    TOKEN *Linked = Token->LinkedToken;
+    if (Linked && !ObReferenceObjectSafe(Linked))
+        Linked = NULL;                          // being deleted
+    KeReleaseSpinLock(&SepLinkLock, Old);
+    return Linked;
 }
 
 bool SeTokenIsAdmin(TOKEN *Token)
@@ -310,16 +567,18 @@ bool SeTokenIsAdmin(TOKEN *Token)
     return Admin;
 }
 
-TOKEN *SeGetCurrentToken(void)
+TOKEN *SeReferencePrimaryToken(void)
 {
+    // A process's primary token never changes while the process lives, and
+    // the current thread keeps its process alive.
     KTHREAD *Thread = KeGetCurrentThread();
     KPROCESS *Process = Thread->Process;
-    if (Process && Process != &KiSystemProcess && PsProcessType && ObGetObjectType(Process) == PsProcessType) {
-        TOKEN *Token = ((EPROCESS *)Process)->Token;
-        if (Token)
-            return Token;
-    }
-    return SeSystemToken;
+    TOKEN *Token = SeSystemToken;
+    if (Process && Process != &KiSystemProcess && PsProcessType && ObGetObjectType(Process) == PsProcessType &&
+        ((EPROCESS *)Process)->Token)
+        Token = ((EPROCESS *)Process)->Token;
+    ObReferenceObject(Token);
+    return Token;
 }
 
 // --- The system token ----------------------------------------------------------
@@ -403,8 +662,40 @@ static void CreateSystemToken(void)
 
 void ObpSecureNamespace(void);
 
+// The token of anonymous clients (NtImpersonateAnonymousToken): the
+// ANONYMOUS LOGON user, Everyone as a deny-only group (OnoOS does not let
+// anonymous clients in through Everyone ACEs), untrusted integrity, no
+// privileges.
+static void CreateAnonymousToken(void)
+{
+    SID_AND_ATTRIBUTES Groups[2] = {
+        { SeWorldSid, SE_GROUP_USE_FOR_DENY_ONLY },
+        { SeUntrustedMandatorySid, SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED },
+    };
+    SE_TOKEN_TEMPLATE T = { 0 };
+    T.User = SeAnonymousLogonSid;
+    T.GroupCount = 2;
+    T.Groups = Groups;
+    T.TokenType = TokenImpersonation;
+    T.ImpersonationLevel = SecurityImpersonation;
+    T.AuthenticationId = (LUID)ANONYMOUS_LOGON_LUID;
+    T.SourceName = "*ANON*";
+    if (!NT_SUCCESS(SepCreateToken(&T, &SepAnonymousToken)) ||
+        !NT_SUCCESS(ObAssignObjectSecurity(SepAnonymousToken, NULL, SeSystemToken, KernelMode)))
+        KeBugCheck(KE_STOP_SECURITY_SYSTEM, 0, 13, 0, 0);
+}
+
+TOKEN *SeReferenceAnonymousToken(void)
+{
+    ObReferenceObject(SepAnonymousToken);
+    return SepAnonymousToken;
+}
+
 void SeInitSystem(void)
 {
+    KeInitializeSpinLock(&SepLinkLock);
+    SepInitializeLogonSessions();
+
     OBJECT_TYPE_INITIALIZER Init = { 0 };
     Init.GenericMapping = (GENERIC_MAPPING){ TOKEN_READ, TOKEN_WRITE, TOKEN_EXECUTE, TOKEN_ALL_ACCESS };
     Init.ValidAccessMask = TOKEN_ALL_ACCESS;
@@ -420,6 +711,7 @@ void SeInitSystem(void)
     if (!NT_SUCCESS(ObAssignObjectSecurity(SeSystemToken, NULL, SeSystemToken, KernelMode)))
         KeBugCheck(KE_STOP_SECURITY_SYSTEM, 0, 12, 0, 0);
 
+    CreateAnonymousToken();
     ObpSecureNamespace();
     KdPrint("se: security reference monitor ready (system token, %u privileges, integrity system)\n",
             SeSystemToken->PrivilegeCount);

@@ -89,9 +89,14 @@ NTSTATUS ObpAssignSecurity(void *Object, void *Parent, PSECURITY_DESCRIPTOR Expl
 
     PSECURITY_DESCRIPTOR ParentSd = Parent ? ObGetObjectSecurity(Parent) : NULL;
     PSECURITY_DESCRIPTOR New;
+    TOKEN *Creator = Token;
+    if (!Creator)
+        Creator = SeReferenceEffectiveToken();  // the client's, when impersonating
     NTSTATUS Status = SeAssignSecurity(ParentSd, Explicit ? Explicit : Pending, &New,
-                                       H->Type == ObpDirectoryObjectType, Token ? Token : SeGetCurrentToken(),
+                                       H->Type == ObpDirectoryObjectType, Creator,
                                        &H->Type->TypeInfo.GenericMapping, Mode);
+    if (!Token)
+        ObDereferenceObject(Creator);
     SeReleaseSecurityDescriptor(ParentSd);
     SeReleaseSecurityDescriptor(Pending);
     if (!NT_SUCCESS(Status))
@@ -116,12 +121,26 @@ NTSTATUS ObCheckObjectAccess(void *Object, ACCESS_MASK DesiredAccess, KPROCESSOR
         *GrantedAccess = ObpMapAccess(Type, DesiredAccess);
         return STATUS_SUCCESS;
     }
+    TOKEN *Subject = Token;
+    if (!Subject) {
+        bool Impersonating;
+        SECURITY_IMPERSONATION_LEVEL Level;
+        Subject = SeReferenceEffectiveTokenEx(&Impersonating, &Level);
+        if (Impersonating && Level < SecurityImpersonation) {
+            // Identification and anonymous tokens only say who the client
+            // is; they cannot be used to open objects.
+            ObDereferenceObject(Subject);
+            return STATUS_BAD_IMPERSONATION_LEVEL;
+        }
+    }
     PSECURITY_DESCRIPTOR Sd = ObGetObjectSecurity(Object);
     ACCESS_MASK Granted;
     NTSTATUS Status;
-    bool Ok = SeAccessCheck(Sd, Token ? Token : SeGetCurrentToken(), DesiredAccess, 0,
-                            &Type->TypeInfo.GenericMapping, UserMode, &Granted, &Status, NULL);
+    bool Ok = SeAccessCheck(Sd, Subject, DesiredAccess, 0, &Type->TypeInfo.GenericMapping, UserMode, &Granted,
+                            &Status, NULL);
     SeReleaseSecurityDescriptor(Sd);
+    if (!Token)
+        ObDereferenceObject(Subject);
     if (!Ok)
         return Status;
     if (Type->TypeInfo.ValidAccessMask)

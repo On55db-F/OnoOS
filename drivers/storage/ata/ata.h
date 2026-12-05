@@ -4,7 +4,7 @@
 // Shared ATA / ATAPI device layer used by the AHCI and PCI IDE drivers. A
 // controller driver provides an ATA_PORT with three primitives; this layer
 // identifies the device, creates the disk or CD-ROM device object and
-// handles IRP_MJ_READ and IRP_MJ_DEVICE_CONTROL for it.
+// handles IRP_MJ_READ, IRP_MJ_WRITE and IRP_MJ_DEVICE_CONTROL for it.
 //
 // Command set references: ATA/ATAPI Command Set (ACS-3) public drafts
 // (IDENTIFY DEVICE, IDENTIFY PACKET DEVICE, READ DMA EXT, READ SECTORS),
@@ -20,6 +20,12 @@
 #define ATA_CMD_READ_SECTORS_EXT  0x24
 #define ATA_CMD_READ_DMA_EXT      0x25
 #define ATA_CMD_READ_DMA          0xC8
+#define ATA_CMD_WRITE_SECTORS     0x30
+#define ATA_CMD_WRITE_SECTORS_EXT 0x34
+#define ATA_CMD_WRITE_DMA_EXT     0x35
+#define ATA_CMD_WRITE_DMA         0xCA
+#define ATA_CMD_FLUSH_CACHE       0xE7
+#define ATA_CMD_FLUSH_CACHE_EXT   0xEA
 #define ATA_CMD_PACKET            0xA0
 #define ATA_CMD_IDENTIFY_PACKET   0xA1
 #define ATA_CMD_IDENTIFY          0xEC
@@ -43,6 +49,9 @@ struct ATA_PORT {
     // Reads Count logical sectors of an ATA disk. Count * sector size never
     // exceeds MaxTransferBytes.
     NTSTATUS (*ReadSectors)(ATA_PORT *Port, uint64_t Lba, uint32_t Count, void *Buffer);
+    // Writes Count logical sectors (same limits), then flushes the drive's
+    // write cache so that the data is on the medium when it returns.
+    NTSTATUS (*WriteSectors)(ATA_PORT *Port, uint64_t Lba, uint32_t Count, const void *Buffer);
     // Sends a 12-byte SCSI command packet with an optional data-in phase.
     // STATUS_DEVICE_DATA_ERROR means CHECK CONDITION (sense data available).
     NTSTATUS (*Packet)(ATA_PORT *Port, const uint8_t Cdb[12], void *Buffer, uint32_t Length);
@@ -64,6 +73,7 @@ NTSTATUS AtaRegisterDevice(DRIVER_OBJECT *Driver, ATA_PORT *Port, bool Atapi);
 
 // Dispatch routines to install in the controller driver's object.
 NTSTATUS AtaDispatchRead(DEVICE_OBJECT *Device, IRP *Irp);
+NTSTATUS AtaDispatchWrite(DEVICE_OBJECT *Device, IRP *Irp);
 NTSTATUS AtaDispatchDeviceControl(DEVICE_OBJECT *Device, IRP *Irp);
 
 #endif

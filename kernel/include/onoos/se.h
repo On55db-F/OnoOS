@@ -29,6 +29,9 @@
 #include <onoos/ob.h>
 #include <onoos/rtlsec.h>
 
+struct ETHREAD;
+typedef struct ETHREAD *PETHREAD_OPAQUE;
+
 // --- Tokens ----------------------------------------------------------------
 
 typedef struct TOKEN {
@@ -51,7 +54,22 @@ typedef struct TOKEN {
     LUID_AND_ATTRIBUTES *Privileges;    // in Storage
     ACL *DefaultDacl;                   // separate pool block, or NULL
     void *Storage;                      // one pool block for the variable part
+    uint32_t RestrictedSidCount;        // restricted token: second access check
+    SID_AND_ATTRIBUTES *RestrictedSids; // in Storage
+    uint32_t TokenFlags;                // SEP_TOKEN_*
+    LUID OriginatingLogonSession;       // logon session of the creator
+    struct SEP_LOGON_SESSION *LogonSession; // referenced (AuthenticationId's session)
+    // Linked token (elevation pairs), guarded by the global link lock: the
+    // limited token holds a reference on its full token; the full token
+    // points back without one.
+    struct TOKEN *LinkedToken;
+    bool LinkHeld;                      // LinkedToken is referenced by this token
 } TOKEN;
+
+#define SEP_TOKEN_WRITE_RESTRICTED  0x1u
+#define SEP_TOKEN_SANDBOX_INERT     0x2u
+#define SEP_TOKEN_LUA               0x4u
+#define SEP_TOKEN_FILTERED          0x8u    // made by NtFilterToken
 
 // Describes a token to build (SepCreateToken). SIDs are copied.
 typedef struct {
@@ -69,6 +87,12 @@ typedef struct {
     LUID AuthenticationId;
     const char *SourceName;             // up to 8 characters
     uint32_t SessionId;
+    uint32_t RestrictedSidCount;
+    const SID_AND_ATTRIBUTES *RestrictedSids;
+    uint32_t TokenFlags;                // SEP_TOKEN_*
+    LUID OriginatingLogonSession;
+    bool HaveSource;                    // Source below replaces SourceName
+    TOKEN_SOURCE Source;
 } SE_TOKEN_TEMPLATE;
 
 extern OBJECT_TYPE *SeTokenObjectType;
@@ -80,6 +104,7 @@ extern PSID SeInteractiveSid, SeAuthenticatedUsersSid, SeLocalSystemSid, SeLocal
 extern PSID SeAliasAdminsSid, SeAliasUsersSid, SeAliasGuestsSid;
 extern PSID SeUntrustedMandatorySid, SeLowMandatorySid, SeMediumMandatorySid, SeHighMandatorySid;
 extern PSID SeSystemMandatorySid;
+extern PSID SePrincipalSelfSid, SeAnonymousLogonSid, SeRestrictedCodeSid;
 
 // Creates the token type, the system token and the namespace security.
 // Called once, after ObInitSystem.
@@ -87,16 +112,65 @@ void SeInitSystem(void);
 // Boot self-tests (se/setest.c).
 void SeRunSelfTests(void);
 
-// The token that applies to the current thread: its process's primary
-// token (there is no impersonation yet), or the system token for system
-// threads. Not referenced: valid while the current process lives.
-TOKEN *SeGetCurrentToken(void);
+// The token that applies to the current thread, referenced (release with
+// ObDereferenceObject): the token it impersonates, else its process's
+// primary token, else (system threads) the system token.
+TOKEN *SeReferenceEffectiveToken(void);
+// The current process's primary token (the system token for system
+// threads), referenced.
+TOKEN *SeReferencePrimaryToken(void);
+// Same as SeReferenceEffectiveToken, but also says whether the token is an
+// impersonation token and at which level.
+TOKEN *SeReferenceEffectiveTokenEx(bool *Impersonating, SECURITY_IMPERSONATION_LEVEL *Level);
 
 NTSTATUS SepCreateToken(const SE_TOKEN_TEMPLATE *Template, TOKEN **Token);
 // Copies Source into a new token object. EffectiveOnly drops the disabled
-// groups and privileges.
+// groups and privileges. Restricting SIDs, flags and logon session are
+// kept.
 NTSTATUS SeDuplicateToken(TOKEN *Source, TOKEN_TYPE Type, SECURITY_IMPERSONATION_LEVEL Level,
                           bool EffectiveOnly, TOKEN **NewToken);
+// NtFilterToken: a copy of Source with SidsToDisable made deny-only, the
+// listed privileges deleted (all but SeChangeNotifyPrivilege with
+// DISABLE_MAX_PRIVILEGE), RestrictingSids added, and the flags
+// (SANDBOX_INERT, LUA_TOKEN, WRITE_RESTRICTED) applied.
+NTSTATUS SeFilterToken(TOKEN *Source, uint32_t Flags, uint32_t DisableCount, const SID_AND_ATTRIBUTES *SidsToDisable,
+                       uint32_t DeleteCount, const LUID_AND_ATTRIBUTES *PrivilegesToDelete,
+                       uint32_t RestrictCount, const SID_AND_ATTRIBUTES *RestrictingSids, TOKEN **NewToken);
+bool SeTokenIsRestricted(TOKEN *Token);
+// Links an elevated (full) token and its filtered (limited) token: their
+// elevation types become Full and Limited and TokenLinkedToken returns the
+// other one.
+void SeLinkTokens(TOKEN *Full, TOKEN *Limited);
+// The token linked to Token, referenced, or NULL.
+TOKEN *SeReferenceLinkedToken(TOKEN *Token);
+
+// --- Logon sessions ----------------------------------------------------------
+
+// A logon session groups the tokens made for one logon (AuthenticationId).
+// The well-known sessions (system, local service, network service,
+// anonymous) always exist; others are created by the kernel for a logon
+// and live while a token refers to them.
+NTSTATUS SeCreateLogonSession(LUID *LogonId);
+// Ends a session made by SeCreateLogonSession once its last token is gone.
+NTSTATUS SeDeleteLogonSession(LUID LogonId);
+bool SeLogonSessionExists(LUID LogonId);
+// Number of tokens that refer to the session (self-tests).
+uint32_t SeLogonSessionTokenCount(LUID LogonId);
+
+// --- Impersonation ---------------------------------------------------------------
+
+// Makes Thread impersonate Token (an impersonation token), or stop
+// impersonating if Token is NULL. The rules of "Client Impersonation" and
+// SeImpersonatePrivilege apply: when the caller may not impersonate the
+// client at the token's level, the thread gets an identification-level copy
+// instead. The caller's effective token decides (Mode == UserMode).
+NTSTATUS SeImpersonateClient(PETHREAD_OPAQUE Thread, TOKEN *Token, bool EffectiveOnly, KPROCESSOR_MODE Mode);
+// The token Thread impersonates, referenced, or NULL.
+TOKEN *SeReferenceThreadToken(PETHREAD_OPAQUE Thread, bool *EffectiveOnly);
+// Drops the impersonation token of a dying thread (ps delete routine).
+void SeReleaseThreadSecurity(PETHREAD_OPAQUE Thread);
+// The anonymous logon token (S-1-5-7), referenced.
+TOKEN *SeReferenceAnonymousToken(void);
 // Integrity RID of the token (SECURITY_MANDATORY_*_RID).
 uint32_t SeTokenIntegrityLevel(TOKEN *Token);
 bool SeTokenIsAdmin(TOKEN *Token);
@@ -172,6 +246,26 @@ bool SeAccessCheck(PSECURITY_DESCRIPTOR SecurityDescriptor, TOKEN *Token, ACCESS
                    KPROCESSOR_MODE Mode, ACCESS_MASK *GrantedAccess, NTSTATUS *AccessStatus,
                    uint32_t *PrivilegesUsed);
 
+// NtAccessCheckByType: the object type tree, captured (pre-order, Level 0
+// first). At most SE_MAX_OBJECT_TYPES nodes.
+#define SE_MAX_OBJECT_TYPES 256
+typedef struct {
+    uint16_t Level;
+    SE_GUID Guid;
+} SE_OBJECT_TYPE_NODE;
+bool SepValidObjectTypeList(const SE_OBJECT_TYPE_NODE *Nodes, uint32_t Count);
+// The access check over an object type tree (Nodes may be NULL: the object
+// alone). With ResultList, GrantedAccess and AccessStatus have NodeCount
+// entries, one per node; otherwise one, for the whole object. PrincipalSelf
+// replaces S-1-5-10 in the ACEs (may be NULL). Returns
+// STATUS_INVALID_PARAMETER for a malformed tree, else STATUS_SUCCESS with
+// the results in the arrays.
+NTSTATUS SeAccessCheckByType(PSECURITY_DESCRIPTOR SecurityDescriptor, PSID PrincipalSelf, TOKEN *Token,
+                             ACCESS_MASK DesiredAccess, ACCESS_MASK PreviouslyGrantedAccess,
+                             const SE_OBJECT_TYPE_NODE *Nodes, uint32_t NodeCount,
+                             const GENERIC_MAPPING *GenericMapping, KPROCESSOR_MODE Mode, bool ResultList,
+                             ACCESS_MASK *GrantedAccess, NTSTATUS *AccessStatus, uint32_t *PrivilegesUsed);
+
 // --- Object manager glue (ob/obsec.c) -------------------------------------------
 
 // The object's security descriptor, referenced (release with
@@ -188,8 +282,13 @@ NTSTATUS ObAssignObjectSecurity(void *Object, PSECURITY_DESCRIPTOR ExplicitDescr
 // ObInsertObject will secure; ObCreateObject does it from OBJECT_ATTRIBUTES.
 NTSTATUS ObpCaptureCreationSecurity(void *Object, PSECURITY_DESCRIPTOR Explicit);
 // Access check for a new handle to Object with Token (NULL: the current
-// thread's token).
+// thread's effective token; an impersonation token below
+// SecurityImpersonation cannot open objects: STATUS_BAD_IMPERSONATION_LEVEL).
 NTSTATUS ObCheckObjectAccess(void *Object, ACCESS_MASK DesiredAccess, KPROCESSOR_MODE Mode, TOKEN *Token,
                              ACCESS_MASK *GrantedAccess);
+// ObOpenObjectByPointer with the access check made for Subject (NULL: the
+// current thread's effective token).
+NTSTATUS ObOpenObjectByPointerAs(void *Object, uint32_t HandleAttributes, ACCESS_MASK DesiredAccess,
+                                 OBJECT_TYPE *Type, KPROCESSOR_MODE Mode, TOKEN *Subject, HANDLE *Handle);
 
 #endif

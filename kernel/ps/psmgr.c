@@ -48,6 +48,7 @@ static void PspDeleteProcess(void *Object)
 static void PspDeleteThread(void *Object)
 {
     ETHREAD *Thread = Object;
+    SeReleaseThreadSecurity(Thread);
     if (Thread->Process)
         ObDereferenceObject(Thread->Process);
 }
@@ -105,9 +106,16 @@ NORETURN void PspExitThread(NTSTATUS ExitStatus)
 
 NTSTATUS PsRunInitialProcess(void)
 {
+    return PsRunSystemProgram(PS_INITIAL_PROCESS);
+}
+
+// Runs a system program (\SystemRoot\SYSTEM\ImageName) to its end and
+// returns its exit status, or the reason it could not start.
+NTSTATUS PsRunSystemProgram(const char *ImageName)
+{
     EPROCESS *Process;
     ETHREAD *Thread;
-    NTSTATUS Status = PsCreateUserProcess(PS_INITIAL_PROCESS, &Process, &Thread);
+    NTSTATUS Status = PsCreateUserProcess(ImageName, &Process, &Thread);
     if (!NT_SUCCESS(Status))
         return Status;
 

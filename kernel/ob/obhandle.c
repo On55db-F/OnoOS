@@ -145,15 +145,15 @@ NTSTATUS ObpCreateHandle(void *Object, ACCESS_MASK GrantedAccess, uint32_t Attri
     return Status;
 }
 
-NTSTATUS ObOpenObjectByPointer(void *Object, uint32_t HandleAttributes, ACCESS_MASK DesiredAccess,
-                               OBJECT_TYPE *Type, KPROCESSOR_MODE Mode, HANDLE *Handle)
+NTSTATUS ObOpenObjectByPointerAs(void *Object, uint32_t HandleAttributes, ACCESS_MASK DesiredAccess,
+                                 OBJECT_TYPE *Type, KPROCESSOR_MODE Mode, struct TOKEN *Subject, HANDLE *Handle)
 {
     if (Type && ObGetObjectType(Object) != Type)
         return STATUS_OBJECT_TYPE_MISMATCH;
     ACCESS_MASK Granted;
     KPROCESSOR_MODE CheckMode = (Mode == UserMode || (HandleAttributes & OBJ_FORCE_ACCESS_CHECK)) ? UserMode
                                                                                                  : KernelMode;
-    NTSTATUS Status = ObCheckObjectAccess(Object, DesiredAccess, CheckMode, NULL, &Granted);
+    NTSTATUS Status = ObCheckObjectAccess(Object, DesiredAccess, CheckMode, Subject, &Granted);
     if (!NT_SUCCESS(Status))
         return Status;
     ObReferenceObject(Object);
@@ -161,6 +161,12 @@ NTSTATUS ObOpenObjectByPointer(void *Object, uint32_t HandleAttributes, ACCESS_M
     if (!NT_SUCCESS(Status))
         ObDereferenceObject(Object);
     return Status;
+}
+
+NTSTATUS ObOpenObjectByPointer(void *Object, uint32_t HandleAttributes, ACCESS_MASK DesiredAccess,
+                               OBJECT_TYPE *Type, KPROCESSOR_MODE Mode, HANDLE *Handle)
+{
+    return ObOpenObjectByPointerAs(Object, HandleAttributes, DesiredAccess, Type, Mode, NULL, Handle);
 }
 
 // The current process/thread, if it is an object (the system process and

@@ -151,7 +151,7 @@ static void RecoverPort(AHCI_PORT *P)
 
 // Issues one command in slot 0 and polls for its completion. Data (if any)
 // goes through the bounce buffer.
-static NTSTATUS Issue(AHCI_PORT *P, const uint8_t Fis[20], const uint8_t *Cdb, uint32_t Length)
+static NTSTATUS Issue(AHCI_PORT *P, const uint8_t Fis[20], const uint8_t *Cdb, uint32_t Length, bool Write)
 {
     if (Length > BOUNCE_BYTES)
         return STATUS_INVALID_PARAMETER;
@@ -172,7 +172,8 @@ static NTSTATUS Issue(AHCI_PORT *P, const uint8_t Fis[20], const uint8_t *Cdb, u
     }
 
     AHCI_CMD_HEADER *H = &P->CmdList[0];
-    H->Flags = 5 /* CFL: 20-byte FIS */ | (Cdb ? (1u << 5) : 0) | ((Length ? 1u : 0u) << 16);
+    H->Flags = 5 /* CFL: 20-byte FIS */ | (Cdb ? (1u << 5) : 0) | (Write ? (1u << 6) : 0) |
+               ((Length ? 1u : 0u) << 16);
     H->Prdbc = 0;
     IoMemoryBarrier();
 
@@ -226,7 +227,7 @@ static NTSTATUS AhciIdentify(ATA_PORT *Ata, bool Packet, void *Buffer)
     uint8_t Fis[20];
     BuildFis(Fis, Packet ? ATA_CMD_IDENTIFY_PACKET : ATA_CMD_IDENTIFY, 0, 0, 0);
     Fis[7] = 0;
-    NTSTATUS Status = Issue(P, Fis, NULL, 512);
+    NTSTATUS Status = Issue(P, Fis, NULL, 512, false);
     if (NT_SUCCESS(Status))
         memcpy(Buffer, P->Bounce, 512);
     return Status;
@@ -246,10 +247,35 @@ static NTSTATUS AhciReadSectors(ATA_PORT *Ata, uint64_t Lba, uint32_t Count, voi
         Fis[8] = Fis[9] = Fis[10] = 0;
     }
     uint32_t Bytes = Count * Ata->SectorSize;
-    NTSTATUS Status = Issue(P, Fis, NULL, Bytes);
+    NTSTATUS Status = Issue(P, Fis, NULL, Bytes, false);
     if (NT_SUCCESS(Status))
         memcpy(Buffer, P->Bounce, Bytes);
     return Status;
+}
+
+static NTSTATUS AhciWriteSectors(ATA_PORT *Ata, uint64_t Lba, uint32_t Count, const void *Buffer)
+{
+    AHCI_PORT *P = (AHCI_PORT *)Ata;
+    uint8_t Fis[20];
+    if (Ata->Lba48) {
+        BuildFis(Fis, ATA_CMD_WRITE_DMA_EXT, 0, Lba, (uint16_t)Count);
+    } else {
+        if (Lba + Count > (1u << 28))
+            return STATUS_INVALID_PARAMETER;
+        BuildFis(Fis, ATA_CMD_WRITE_DMA, 0, Lba & 0xFFFFFF, (uint16_t)Count);
+        Fis[7] = 0x40 | (uint8_t)((Lba >> 24) & 0x0F);
+        Fis[8] = Fis[9] = Fis[10] = 0;
+    }
+    uint32_t Bytes = Count * Ata->SectorSize;
+    memcpy(P->Bounce, Buffer, Bytes);
+    IoMemoryBarrier();
+    NTSTATUS Status = Issue(P, Fis, NULL, Bytes, true);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    // Flush the drive's write cache (no data phase).
+    BuildFis(Fis, Ata->Lba48 ? ATA_CMD_FLUSH_CACHE_EXT : ATA_CMD_FLUSH_CACHE, 0, 0, 0);
+    Fis[7] = 0;
+    return Issue(P, Fis, NULL, 0, false);
 }
 
 static NTSTATUS AhciPacket(ATA_PORT *Ata, const uint8_t Cdb[12], void *Buffer, uint32_t Length)
@@ -259,7 +285,7 @@ static NTSTATUS AhciPacket(ATA_PORT *Ata, const uint8_t Cdb[12], void *Buffer, u
     // Features bit 0 = DMA; the byte count limit (LBA mid/high) matters for PIO only.
     BuildFis(Fis, ATA_CMD_PACKET, Length ? 1 : 0, (uint64_t)0xFFFE << 8, 0);
     Fis[7] = 0;
-    NTSTATUS Status = Issue(P, Fis, Cdb, Length);
+    NTSTATUS Status = Issue(P, Fis, Cdb, Length, false);
     if (NT_SUCCESS(Status) && Length)
         memcpy(Buffer, P->Bounce, Length);
     return Status;
@@ -366,6 +392,7 @@ static void SetupPort(DRIVER_OBJECT *Driver, const PCI_DEVICE *Pci, volatile uin
 
     P->Ata.Identify = AhciIdentify;
     P->Ata.ReadSectors = AhciReadSectors;
+    P->Ata.WriteSectors = AhciWriteSectors;
     P->Ata.Packet = AhciPacket;
     P->Ata.MaxTransferBytes = BOUNCE_BYTES;
     AtaRegisterDevice(Driver, &P->Ata, Atapi);
@@ -405,6 +432,7 @@ static void StartController(DRIVER_OBJECT *Driver, PCI_DEVICE *Pci)
 NTSTATUS AhciDriverEntry(DRIVER_OBJECT *Driver)
 {
     Driver->MajorFunction[IRP_MJ_READ] = AtaDispatchRead;
+    Driver->MajorFunction[IRP_MJ_WRITE] = AtaDispatchWrite;
     Driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = AtaDispatchDeviceControl;
 
     unsigned Found = 0;

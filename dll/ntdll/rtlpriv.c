@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 //
 // RtlAdjustPrivilege: enable or disable one privilege of the caller's token,
-// on top of NtOpenProcessToken / NtAdjustTokenPrivileges.
+// on top of NtOpenProcessToken / NtAdjustTokenPrivileges; RtlImpersonateSelf
+// (ImpersonateSelf) on top of NtDuplicateToken / NtSetInformationThread.
 
 #include "ntdllp.h"
 
@@ -28,4 +29,23 @@ NTSTATUS RtlAdjustPrivilege(ULONG Privilege, BOOLEAN Enable, BOOLEAN CurrentThre
     if (WasEnabled)
         *WasEnabled = Old.PrivilegeCount ? (Old.Privileges[0].Attributes & SE_PRIVILEGE_ENABLED) != 0 : Enable;
     return STATUS_SUCCESS;
+}
+
+NTSTATUS RtlImpersonateSelf(SECURITY_IMPERSONATION_LEVEL ImpersonationLevel)
+{
+    HANDLE Process, Copy;
+    NTSTATUS Status = NtOpenProcessToken(NtCurrentProcess(), TOKEN_DUPLICATE, &Process);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    SECURITY_QUALITY_OF_SERVICE Qos = { sizeof(Qos), ImpersonationLevel, SECURITY_STATIC_TRACKING, false, 0 };
+    OBJECT_ATTRIBUTES Attributes = { 0 };
+    Attributes.Length = sizeof(Attributes);
+    Attributes.SecurityQualityOfService = &Qos;
+    Status = NtDuplicateToken(Process, TOKEN_IMPERSONATE, &Attributes, false, TokenImpersonation, &Copy);
+    NtClose(Process);
+    if (!NT_SUCCESS(Status))
+        return Status;
+    Status = NtSetInformationThread(NtCurrentThread(), ThreadImpersonationToken, &Copy, sizeof(Copy));
+    NtClose(Copy);
+    return Status;
 }

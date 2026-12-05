@@ -33,6 +33,7 @@
 #define CR4_OSXMMEXCPT  (1ULL << 10)
 #define CR4_SMEP        (1ULL << 20)
 #define CR4_SMAP        (1ULL << 21)
+#define CR4_UMIP        (1ULL << 11)
 
 #define RFLAGS_IF       (1ULL << 9)
 #define RFLAGS_AC       (1ULL << 18)
@@ -80,10 +81,28 @@ static inline void KeCpuid(uint32_t Leaf, uint32_t Sub, uint32_t Regs[4])
     {                                                                   \
         __asm__ volatile("mov %0, %%cr" #n : : "r"(Value) : "memory");  \
     }
-KE_READ_CR(0) KE_WRITE_CR(0)
+KE_READ_CR(0)
 KE_READ_CR(2)
 KE_READ_CR(3) KE_WRITE_CR(3)
-KE_READ_CR(4) KE_WRITE_CR(4)
+KE_READ_CR(4)
+
+// Control register bits pinned once set at boot (ke/amd64/cpu.c): CR0.WP,
+// CR4.SMEP, SMAP and UMIP. Writes through these helpers always keep them,
+// so code that only reaches KeWriteCr0/KeWriteCr4 (a corrupted call, a
+// gadget chain through them) cannot turn the protections off.
+extern uint64_t KiCr0Pinned, KiCr4Pinned;
+
+static inline void KeWriteCr0(uint64_t Value)
+{
+    Value |= KiCr0Pinned;
+    __asm__ volatile("mov %0, %%cr0" : : "r"(Value) : "memory");
+}
+
+static inline void KeWriteCr4(uint64_t Value)
+{
+    Value |= KiCr4Pinned;
+    __asm__ volatile("mov %0, %%cr4" : : "r"(Value) : "memory");
+}
 
 static inline uint64_t KeReadTsc(void)
 {
