@@ -24,6 +24,8 @@ BUILD="$(cd "${1:?usage: $0 BUILD_DIR [timeout-seconds]}" && pwd)"
 TIMEOUT="${2:-240}"
 QEMU="${QEMU:-qemu-system-x86_64}"
 ONOVOL="$BUILD/host/onovol"
+# The host tool is not part of the iso target: build it if needed.
+[ -x "$ONOVOL" ] || cmake --build "$BUILD" --target onovol >/dev/null
 ISO="$(ls "$BUILD"/onoos-*-x86_64-vm-test-only.iso | head -1)"
 find_ovmf
 export MTOOLS_SKIP_CHECK=1
