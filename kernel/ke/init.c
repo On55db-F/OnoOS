@@ -76,14 +76,23 @@ static void KiRunSyscallFuzzer(void)
 
 static void KiPhase1Initialize(LOADER_BLOCK *Lb);
 
-void KiSelfTestCheck(bool Ok, const char *What)
+// STOP 0xE2 parameters: 1 = the check's description (printed on the STOP
+// screen), 2 = its number counted from 1 in boot order (a good boot's serial
+// log lists the checks in the same order), 3 = the address of the code that
+// made it, 4 = the kernel image base (3 - 4 = offset in ONOKRNL.EXE).
+extern const uint8_t __ImageBase[];   // the kernel's own image (lld-link)
+static uint32_t KiSelfTestNumber;
+
+__attribute__((noinline)) void KiSelfTestCheck(bool Ok, const char *What)
 {
+    uint32_t Number = ++KiSelfTestNumber;
     VidSetColor(Ok ? VID_COLOR_OK : VID_COLOR_WARNING, VID_COLOR_BG);
     KdPrint("  [%s] ", Ok ? " OK " : "FAIL");
     VidSetColor(VID_COLOR_TEXT, VID_COLOR_BG);
     KdPrint("%s\n", What);
     if (!Ok)
-        KeBugCheck(KE_STOP_SELF_TEST_FAILED, (uint64_t)What, 0, 0, 0);   // shown on the STOP screen
+        KeBugCheck(KE_STOP_SELF_TEST_FAILED, (uint64_t)What, Number, (uint64_t)__builtin_return_address(0),
+                   (uint64_t)__ImageBase);
 }
 #define Check KiSelfTestCheck
 
@@ -112,9 +121,15 @@ static void TestInterrupts(void)
     Check(Deferred && DpcRuns == 1 && DpcIrql == DISPATCH_LEVEL,
           "dpc: deferred while at DISPATCH_LEVEL, run at DISPATCH_LEVEL on lowering");
 
+    // At least 5 ticks within a 20 ms stall measured by the TSC, waiting up
+    // to 500 ms more: on a loaded host or under a hypervisor that delivers
+    // timer interrupts late (VirtualBox on Hyper-V) the two clocks drift,
+    // which is not what this check is about.
     uint64_t T0 = KeTickCount;
     uint64_t C0 = KeQueryPerformanceCounter(NULL);
     KeStallExecutionProcessor(20000);
+    for (int Ms = 0; Ms < 500 && KeTickCount - T0 < 5; Ms++)
+        KeStallExecutionProcessor(1000);
     uint64_t Ticks = KeTickCount - T0;
     uint64_t Us = (KeQueryPerformanceCounter(NULL) - C0) * 1000000 / HalTscFrequency();
     KdPrint("  (20 ms stall: %llu clock ticks, %llu us by TSC)\n", Ticks, Us);

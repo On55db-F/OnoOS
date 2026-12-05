@@ -6,8 +6,11 @@
 // The IRQL lives in CR8 (the local APIC task priority), so raising it masks
 // device interrupts in hardware, and lowering it below DISPATCH_LEVEL lets a
 // pending DISPATCH_LEVEL software interrupt (DPCs, rescheduling) fire at
-// once. Spin locks are test-and-test-and-set locks taken at DISPATCH_LEVEL or
-// above; on one processor they only check for recursion.
+// once. KeLowerIrql also checks for that pending work in software, because
+// not every hypervisor delivers the held-back self-IPI on the CR8 write
+// (see KiDeliverPendingSoftwareInterrupts). Spin locks are
+// test-and-test-and-set locks taken at DISPATCH_LEVEL or above; on one
+// processor they only check for recursion.
 
 #include <onoos/ke.h>
 #include <onoos/amd64.h>
@@ -27,6 +30,8 @@ void KeLowerIrql(KIRQL NewIrql)
     if (NewIrql > Current)
         KeBugCheck(KE_STOP_IRQL_NOT_LESS_OR_EQUAL, Current, NewIrql, 2, 0);
     KiSetIrql(NewIrql);
+    if (NewIrql < DISPATCH_LEVEL && Current >= APC_LEVEL)
+        KiDeliverPendingSoftwareInterrupts(NewIrql);
 }
 
 KIRQL KeRaiseIrqlToDpcLevel(void)

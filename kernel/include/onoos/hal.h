@@ -16,6 +16,9 @@ void HalInitializeLocalApic(void);
 void HalApicEoi(void);
 uint32_t HalApicId(void);
 void HalApicSelfIpi(uint8_t Vector);
+#ifdef ONOOS_DEBUG_LAZY_SELF_IPI
+void HalFlushLazySelfIpis(void);
+#endif
 bool HalIsX2Apic(void);
 // Fixed-vector IPI to one processor, NMI to all others (bug check).
 void HalSendIpi(uint32_t ApicId, uint8_t Vector);

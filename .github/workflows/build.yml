@@ -145,6 +145,21 @@ jobs:
           SCREENSHOT: build/smp4-screen.ppm
         run: tools/smoke-test.sh build/onoos-*-x86_64-vm-test-only.iso 240
 
+      # VirtualBox on Hyper-V delivers the DISPATCH_LEVEL / APC_LEVEL
+      # self-IPIs late (STOP 0xE2 seen there): boot a kernel that holds them
+      # back until the next interrupt, so nothing relies on prompt delivery.
+      - name: Boot test, late software interrupts (VirtualBox on Hyper-V), 1 and 2 processors
+        env:
+          SERIAL_LOG: build-lazy/lazy-serial.log
+          SCREENSHOT: build-lazy/lazy-screen.ppm
+        run: |
+          cmake -S . -B build-lazy -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-x86_64-onoos.cmake \
+            -DONOOS_LLVM_SUFFIX=-18 -DONOOS_DEBUG_LAZY_SELF_IPI=ON
+          cmake --build build-lazy --target iso
+          ONOOS_QEMU_SMP=1 tools/smoke-test.sh build-lazy/onoos-*-x86_64-vm-test-only.iso 180
+          ONOOS_QEMU_SMP=2 SERIAL_LOG=build-lazy/lazy-smp2-serial.log tools/smoke-test.sh build-lazy/onoos-*-x86_64-vm-test-only.iso 180
+
       - name: System call fuzzing (onofuzz, 2 processors)
         env:
           ONOOS_QEMU_SMP: 2
@@ -187,6 +202,7 @@ jobs:
             build/*-screen.ppm
             build/io-test-*.log
             build/syscall-fuzz-serial.log
+            build-lazy/*-serial.log
           if-no-files-found: ignore
           retention-days: 14
 

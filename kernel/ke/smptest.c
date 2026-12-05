@@ -27,7 +27,7 @@ static KTHREAD *StartThread(KSTART_ROUTINE Routine, void *Context, KPRIORITY Pri
 {
     KTHREAD *T = ExAllocatePoolZero(sizeof(KTHREAD), POOL_TAG('T', 'e', 's', 't'));
     if (!T || !NT_SUCCESS(KeInitializeThread(T, NULL, Routine, Context, Priority, Name)))
-        KeBugCheck(KE_STOP_SELF_TEST_FAILED, (uint64_t)"smp: create a test thread", 0, 0, 0);
+        KiSelfTestCheck(false, "smp: create a test thread");
     T->Affinity = T->UserAffinity = Affinity;
     KeReadyThread(T);
     return T;

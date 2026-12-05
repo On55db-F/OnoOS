@@ -710,6 +710,7 @@ void KiInitializeInterrupts(void);
 void KiInitializeScheduler(void);
 void KiInitializeClock(void);
 void KiDispatchInterrupt(void);
+void KiDeliverPendingSoftwareInterrupts(KIRQL NewIrql);
 void KiClockInterrupt(KTRAP_FRAME *Frame);
 void KiRequestDispatchInterrupt(void);
 void KiSetKernelStack(uint64_t InitialStack);

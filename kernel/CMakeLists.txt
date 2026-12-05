@@ -79,6 +79,15 @@ add_executable(onokrnl
     vid/font.c
 )
 set_target_properties(onokrnl PROPERTIES OUTPUT_NAME "ONOKRNL" SUFFIX ".EXE")
+
+# Test build only: the local APIC's DISPATCH_LEVEL and APC_LEVEL self-IPIs
+# are held back until the next interrupt, the way VirtualBox on Hyper-V
+# delivers them late. CI boots such a kernel so that no code relies on the
+# hypervisor delivering them the moment the IRQL drops.
+option(ONOOS_DEBUG_LAZY_SELF_IPI "Test kernel: deliver software interrupts late, like some hypervisors" OFF)
+if(ONOOS_DEBUG_LAZY_SELF_IPI)
+    target_compile_definitions(onokrnl PRIVATE ONOOS_DEBUG_LAZY_SELF_IPI=1)
+endif()
 target_include_directories(onokrnl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(onokrnl PRIVATE $<$<COMPILE_LANGUAGE:C>:${ONOOS_FREESTANDING_FLAGS} ${ONOOS_KERNEL_MITIGATION_FLAGS}>)
 target_link_options(onokrnl PRIVATE

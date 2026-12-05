@@ -112,7 +112,7 @@ NORETURN void KeBugCheck(uint32_t Code, uint64_t P1, uint64_t P2, uint64_t P3, u
         KdPrint("    Processor %u of %u\n", KeGetCurrentProcessorNumber(), KeNumberProcessors);
     // The STOP screen clears the boot log: name the failed check on it.
     if (Code == KE_STOP_SELF_TEST_FAILED && P1 >= 0xFFFF800000000000ull)
-        KdPrint("    Failed check: %s\n", (const char *)P1);
+        KdPrint("    Failed check #%llu: %s\n", P2, (const char *)P1);
     KdPrint("\n");
     KiDumpLastTrapFrame();
     KdPrint("\n");
