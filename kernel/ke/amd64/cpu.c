@@ -233,7 +233,8 @@ void KiCetPrintStatus(void);
 static void EnableFeatures(bool Boot)
 {
     // x87/SSE for user mode (x64 code always uses SSE). The kernel itself is
-    // built without SSE; the user state is saved with FXSAVE on thread switch.
+    // built without SSE; the user state (with AVX and later: ke/xstate.c) is
+    // saved on thread switch.
     uint64_t Cr0 = KeReadCr0();
     Cr0 = (Cr0 | CR0_MP | CR0_NE | CR0_WP) & ~(CR0_EM | CR0_TS);
     KeWriteCr0(Cr0);
@@ -244,6 +245,7 @@ static void EnableFeatures(bool Boot)
         // Same features as the boot processor (processors of one system
         // are assumed to be identical; the MmCopy* routines rely on it).
         KeWriteCr4(Cr4 | KiCr4Features);
+        KiXStateInitializeProcessor(false);
         KiCetInitializeProcessor(false);
         return;
     }
@@ -267,6 +269,8 @@ static void EnableFeatures(bool Boot)
         }
     }
     KeWriteCr4(Cr4 | KiCr4Features);
+    // XSAVE state for AVX, AVX-512 and AMX (ke/xstate.c).
+    KiXStateInitializeProcessor(true);
     // CET (ke/amd64/cet.c): CR0.WP is set, as CR4.CET requires.
     KiCetInitializeProcessor(true);
     // From now on these bits cannot be cleared through KeWriteCr0/Cr4.

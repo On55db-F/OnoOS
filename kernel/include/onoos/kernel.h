@@ -102,6 +102,8 @@ NORETURN void KeHaltSystem(void);
 void MmInitialize(LOADER_BLOCK *Lb);
 uint64_t MmAllocatePhysicalPages(uint64_t Count);   // returns 0 on failure
 void MmFreePhysicalPages(uint64_t Pa, uint64_t Count);
+// Count contiguous pages starting at a multiple of Align pages (a power of two).
+uint64_t MmAllocatePhysicalPagesAligned(uint64_t Count, uint64_t Align);
 uint64_t MmGetFreePageCount(void);
 uint64_t MmGetTotalPageCount(void);
 

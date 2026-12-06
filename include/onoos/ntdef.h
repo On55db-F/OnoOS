@@ -195,6 +195,7 @@ typedef enum {
 #define MEM_RESET         0x00080000u
 #define MEM_TOP_DOWN      0x00100000u
 #define MEM_IMAGE         0x01000000u
+#define MEM_LARGE_PAGES   0x20000000u     // 2 MiB pages, needs SeLockMemoryPrivilege
 
 #define PAGE_NOACCESS          0x001u
 #define PAGE_READONLY          0x002u

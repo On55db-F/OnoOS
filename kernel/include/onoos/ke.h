@@ -432,6 +432,12 @@ typedef struct __attribute__((aligned(16))) {
     uint8_t Data[512];
 } KFX_SAVE_AREA;
 
+// Bytes of the XSAVE image (standard format) kept inside every KTHREAD: up
+// to the end of the AMX tile configuration (offset 2752 + 64), which covers
+// x87, SSE, AVX and AVX-512. AMX tile data (8 KiB) lives in the pool, and
+// only for threads that use it.
+#define KI_XSTATE_INLINE_SIZE 2816
+
 struct KTHREAD {
     DISPATCHER_HEADER Header;       // signalled when the thread terminates
 
@@ -499,7 +505,14 @@ struct KTHREAD {
     uint64_t ContextSwitches;
     char Name[16];
 
-    KFX_SAVE_AREA FxState;          // user x87/SSE state
+    // User vector state (x87, SSE, AVX, AVX-512, AMX tile configuration):
+    // an XSAVE image in the standard format, 64-byte aligned, kept in
+    // XStateBuffer. A thread that starts using AMX tiles moves to a pool
+    // block big enough for them (XStateExtended). ke/xstate.c.
+    uint8_t *XStateArea;
+    uint64_t XStateMask;            // components saved and restored on a switch
+    void *XStateExtended;           // pool block of the AMX-sized area, or NULL
+    uint8_t XStateBuffer[KI_XSTATE_INLINE_SIZE + 64];
 };
 
 // Processor control region, reached through GS in kernel mode. The first four
@@ -732,6 +745,14 @@ void KiReadyThreadLocked(KTHREAD *Thread);
 void KiInsertTimer(KTIMER *Timer);
 void KiRemoveTimer(KTIMER *Timer);
 void KiFxInitialize(KFX_SAVE_AREA *Area);
+
+// Extended processor state (ke/xstate.c).
+void KiXStateInitializeProcessor(bool Boot);
+void KiXStateInitializeThread(KTHREAD *Thread);
+void KiXStateSwitch(KTHREAD *Old, KTHREAD *New);
+void KiXStateReleaseThread(KTHREAD *Thread);
+bool KiXStateDeviceNotAvailable(void);
+void KiXStateSelfTest(void (*Check)(bool Ok, const char *What));
 
 // Random numbers for exploit mitigations (ke/random.c): RDRAND when
 // present, mixed with the time stamp counter. Not for cryptography.

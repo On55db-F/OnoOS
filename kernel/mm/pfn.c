@@ -160,6 +160,47 @@ uint64_t MmAllocatePhysicalPages(uint64_t Count)
     return Pa;
 }
 
+// Large pages (mm/largepage.c): a run of Count free pages whose first page
+// number is a multiple of Align. Whole bytes of the bitmap are tested at a
+// time when the run is byte aligned (2 MiB = 64 bitmap bytes).
+uint64_t MmAllocatePhysicalPagesAligned(uint64_t Count, uint64_t Align)
+{
+    if (!Count || !Align || (Align & (Align - 1)))
+        return 0;
+    KIRQL Old;
+    KeAcquireSpinLock(&PfnLock, &Old);
+    uint64_t Found = 0;
+    if (Count <= FreePages) {
+        for (uint64_t First = ALIGN_UP(LOW_RESERVED_PAGES, Align); First + Count <= PageCount; First += Align) {
+            uint64_t p = First;
+            while (p < First + Count) {
+                if (!(p & 7) && p + 8 <= First + Count) {
+                    if (Bitmap[p / 8])
+                        break;
+                    p += 8;
+                } else {
+                    if (IsUsed(p))
+                        break;
+                    p++;
+                }
+            }
+            if (p == First + Count) {
+                Found = First;
+                break;
+            }
+        }
+    }
+    if (Found) {
+        for (uint64_t q = Found; q < Found + Count; q++) {
+            SetUsed(q);
+            RefCounts[q] = 1;
+        }
+        FreePages -= Count;
+    }
+    KeReleaseSpinLock(&PfnLock, Old);
+    return Found * PAGE_SIZE;
+}
+
 void MmFreePhysicalPages(uint64_t Pa, uint64_t Count)
 {
     KIRQL Old;

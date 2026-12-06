@@ -33,6 +33,7 @@ void SeRunSelfTests(void);
 void SbInitSystem(void);
 void SbRunSelfTests(void);
 void SbRunSandboxedProgramTest(void);
+void SbRunLocalAiTest(void);
 const char *CrRunSelfTests(void (*Report)(bool Ok, const char *What));
 void CrSetBootEntropy(const uint8_t *Seed, size_t Length);   // crypto/crenv.c
 void CrZeroize(void *Buffer, size_t Length);
@@ -248,6 +249,10 @@ static void RunSelfTests(void)
     KiGuardSelfTest(KiSelfTestCheck);
     KdPrint("CET self-tests:\n");
     KiCetSelfTest(KiSelfTestCheck);
+    KdPrint("Extended processor state self-tests:\n");
+    KiXStateSelfTest(KiSelfTestCheck);
+    KdPrint("Large page self-tests:\n");
+    MmRunLargePageSelfTests(KiSelfTestCheck);
 }
 
 // Never returns, and is live while the stack cookie changes: no stack
@@ -369,6 +374,8 @@ static void KiPhase1Initialize(LOADER_BLOCK *Lb)
         KeBugCheck(KE_STOP_SESSION_INIT_FAILED, (uint64_t)(uint32_t)InitStatus, 0, 0, 0);
     // App Sandbox: a strict app checks its confinement from user mode.
     SbRunSandboxedProgramTest();
+    // Local AI: vector state, compute kernels, large pages, from user mode.
+    SbRunLocalAiTest();
     KiRunSyscallFuzzer();
     if (Lsa) {
         // The LSA must still be serving: it stops only when told to.

@@ -27,12 +27,14 @@ static KPROCESS *ResolveProcess(KPROCESS *Process)
     return Process ? Process : KeGetCurrentThread()->ActiveProcess;
 }
 
-static void AddCommitted(MM_ADDRESS_SPACE *As, int64_t Pages)
+void MiAddCommitted(MM_ADDRESS_SPACE *As, int64_t Pages)
 {
     As->CommittedPages += Pages;
     MI_COUNT(CommittedPages, Pages);
     MiNotePrivate(As);
 }
+
+#define AddCommitted MiAddCommitted
 
 // ---------------------------------------------------------------------------
 // Protections
@@ -360,6 +362,10 @@ void MiRemoveVad(MM_ADDRESS_SPACE *As, MMVAD *V)
 void MiReleaseRange(KPROCESS *P, MMVAD *V, uint64_t Start, uint64_t End)
 {
     MM_ADDRESS_SPACE *As = P->AddressSpace;
+    if (V->LargePages) {
+        MiReleaseLargePages(P, V);      // always the whole VAD
+        return;
+    }
     for (uint64_t Va = Start; Va < End; Va += PAGE_SIZE) {
         uint16_t *State = &V->PageState[(Va - V->Start) / PAGE_SIZE];
         uint16_t Was = *State;
@@ -496,7 +502,8 @@ uint64_t MmGetUserPagePhysical(KPROCESS *Process, uint64_t Va)
     KIRQL Old;
     KeAcquireSpinLock(&As->Lock, &Old);
     uint64_t *Pte = MiGetPte(P->DirectoryTableBase, Va, false);
-    uint64_t Pa = (Pte && (*Pte & PTE_PRESENT)) ? (*Pte & PTE_ADDR_MASK) : 0;
+    uint64_t Pa = (Pte && (*Pte & PTE_PRESENT)) ? (*Pte & PTE_ADDR_MASK)
+                                                : MiGetLargePagePhysical(P->DirectoryTableBase, Va & ~(PAGE_SIZE - 1));
     KeReleaseSpinLock(&As->Lock, Old);
     return Pa;
 }
@@ -512,6 +519,8 @@ NTSTATUS MmAllocateVirtualMemory(KPROCESS *Process, void **BaseAddress, size_t *
     MM_ADDRESS_SPACE *As = P->AddressSpace;
     if (!As)
         return STATUS_INVALID_PARAMETER;
+    if (AllocationType & MEM_LARGE_PAGES)
+        return MiAllocateLargePages(P, BaseAddress, RegionSize, AllocationType, Protect);
     if (!(AllocationType & (MEM_COMMIT | MEM_RESERVE)) ||
         (AllocationType & ~(MEM_COMMIT | MEM_RESERVE | MEM_TOP_DOWN | MEM_RESET)))
         return STATUS_INVALID_PARAMETER;
@@ -583,7 +592,7 @@ NTSTATUS MmAllocateVirtualMemory(KPROCESS *Process, void **BaseAddress, size_t *
             Status = V ? STATUS_CONFLICTING_ADDRESSES : STATUS_MEMORY_NOT_ALLOCATED;
             goto Out;
         }
-        if (V->Type != MEM_PRIVATE || V->ShadowStack) {
+        if (V->Type != MEM_PRIVATE || V->ShadowStack || V->LargePages) {
             Status = STATUS_CONFLICTING_ADDRESSES;   // views are committed as a whole
             goto Out;
         }
@@ -663,8 +672,10 @@ NTSTATUS MmFreeVirtualMemory(KPROCESS *Process, void **BaseAddress, size_t *Regi
         Status = FreeType == MEM_RELEASE ? STATUS_UNABLE_TO_DELETE_SECTION : STATUS_UNABLE_TO_FREE_VM;
         goto Out;
     }
-    if (V->ShadowStack) {
-        Status = STATUS_UNABLE_TO_FREE_VM;      // freed with its thread's process only
+    if (V->ShadowStack || (V->LargePages && FreeType == MEM_DECOMMIT)) {
+        // Shadow stacks go with their thread's process; large pages are
+        // released as a whole.
+        Status = STATUS_UNABLE_TO_FREE_VM;
         goto Out;
     }
     if (FreeType == MEM_RELEASE) {
@@ -724,9 +735,10 @@ NTSTATUS MmProtectVirtualMemory(KPROCESS *Process, void **BaseAddress, size_t *R
         goto Out;
     }
     uint32_t Stored = NewProtect;
-    if (V->ShadowStack || MiIsSharedUserDataVad(V)) {
-        // A writable shadow stack would defeat it; the shared user data
-        // page stays read-only (userdata.c).
+    if (V->ShadowStack || V->LargePages || MiIsSharedUserDataVad(V)) {
+        // A writable shadow stack would defeat it; large pages keep the
+        // protection they were allocated with; the shared user data page
+        // stays read-only (userdata.c).
         Status = STATUS_INVALID_PAGE_PROTECTION;
         goto Out;
     }
@@ -874,8 +886,8 @@ Retry:;
     MI_COUNT(PageFaults, 1);
     NTSTATUS Status = STATUS_ACCESS_VIOLATION;
     MMVAD *V = MiFindVad(As, Va);
-    if (!V)
-        goto Out;
+    if (!V || V->LargePages)
+        goto Out;       // large pages are always mapped: a fault there is a protection fault
     uint16_t *State = &V->PageState[(Va - V->Start) / PAGE_SIZE];
     uint32_t Prot = *State & MI_PROTECT_MASK;
     if (!(*State & MI_PAGE_COMMITTED) || !ProtCanRead(Prot))

@@ -35,6 +35,24 @@
 #define CR4_SMAP        (1ULL << 21)
 #define CR4_UMIP        (1ULL << 11)
 #define CR4_CET         (1ULL << 23)   // control-flow enforcement (needs CR0.WP)
+#define CR4_OSXSAVE     (1ULL << 18)   // XSAVE/XRSTOR and XGETBV/XSETBV, XCR0 (AVX and later)
+
+// Extended processor state (XSAVE): Intel SDM vol. 1, chapter 13, and AMD
+// APM vol. 2, "XSAVE/XRSTOR". XCR0 selects the user state components the
+// processor lets software use; IA32_XFD arms a #NM on first use of a
+// component (extended feature disable) and IA32_XFD_ERR says which one.
+#define XSTATE_X87          (1ULL << 0)
+#define XSTATE_SSE          (1ULL << 1)
+#define XSTATE_AVX          (1ULL << 2)    // upper halves of YMM0-15
+#define XSTATE_OPMASK       (1ULL << 5)    // AVX-512 k0-k7
+#define XSTATE_ZMM_HI256    (1ULL << 6)    // upper halves of ZMM0-15
+#define XSTATE_HI16_ZMM     (1ULL << 7)    // ZMM16-31
+#define XSTATE_TILECFG      (1ULL << 17)   // AMX tile configuration
+#define XSTATE_TILEDATA     (1ULL << 18)   // AMX tiles (8 KiB)
+#define XSTATE_AVX512       (XSTATE_OPMASK | XSTATE_ZMM_HI256 | XSTATE_HI16_ZMM)
+#define XSTATE_AMX          (XSTATE_TILECFG | XSTATE_TILEDATA)
+#define MSR_XFD             0x000001C4u
+#define MSR_XFD_ERR         0x000001C5u
 
 // Control-flow enforcement technology (CET): Intel SDM vol. 1, chapter 17,
 // and vol. 3A, "Control-flow Enforcement Technology". U_CET / S_CET hold the

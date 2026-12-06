@@ -22,6 +22,7 @@ add_executable(onokrnl
     ke/amd64/apstart.S
     ke/mp.c
     ke/apc.c
+    ke/xstate.c
     ke/smptest.c
     ke/random.c
     ke/measure.c
@@ -38,6 +39,7 @@ add_executable(onokrnl
     mm/sysva.c
     mm/fault.c
     mm/usercopy.S
+    mm/largepage.c
     mm/virtual.c
     mm/image.c
     mm/vmsvc.c
@@ -69,6 +71,7 @@ add_executable(onokrnl
     se/condexpr.c
     se/setest.c
     sb/sandbox.c
+    sb/aitest.c
     sb/sbtest.c
     ${CMAKE_SOURCE_DIR}/dll/ntdll/rtlsec.c
     rtl/unicode.c

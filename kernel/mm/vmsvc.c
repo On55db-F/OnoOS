@@ -7,6 +7,7 @@
 #include <onoos/mm.h>
 #include <onoos/ps.h>
 #include <onoos/ob.h>
+#include <onoos/se.h>
 
 // References the target process; release with ObDereferenceObject.
 static NTSTATUS ReferenceProcess(HANDLE Handle, ACCESS_MASK Access, KPROCESS **Process)
@@ -28,6 +29,9 @@ NTSTATUS NtAllocateVirtualMemory(HANDLE ProcessHandle, void **UserBase, ULONG_PT
 
     if (ZeroBits)
         return STATUS_INVALID_PARAMETER;   // not supported yet
+    // Large pages are locked in memory: same privilege as on Windows.
+    if ((AllocationType & MEM_LARGE_PAGES) && !SeSinglePrivilegeCheck(SeLuid(SE_LOCK_MEMORY_PRIVILEGE), UserMode))
+        return STATUS_PRIVILEGE_NOT_HELD;
     if (!NT_SUCCESS(Status = MmCopyFromUser(&Base, UserBase, sizeof(Base))) ||
         !NT_SUCCESS(Status = MmCopyFromUser(&Size, UserSize, sizeof(Size))) ||
         !NT_SUCCESS(Status = ReferenceProcess(ProcessHandle, PROCESS_VM_OPERATION, &Process)))

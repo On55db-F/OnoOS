@@ -313,6 +313,7 @@ static void KiAfterSwitch(void)
     KTHREAD *FreeThread = NULL;
     if (Dead) {
         Pcr->DeadThread = NULL;
+        KiXStateReleaseThread(Dead);   // its AMX area, if any (pool: no IPI)
         if (Dead->StackLimit)
             StackTop = Dead->InitialStack;
         Dead->StackLimit = 0;
@@ -372,8 +373,7 @@ static void KiSwitchTo(KTHREAD *Old, KTHREAD *New)
     else
         __atomic_and_fetch(&KiIdleSummary, ~Pcr->SetMember, __ATOMIC_RELAXED);
 
-    __asm__ volatile("fxsave64 %0" : "=m"(Old->FxState));
-    __asm__ volatile("fxrstor64 %0" : : "m"(New->FxState));
+    KiXStateSwitch(Old, New);      // x87, SSE, AVX, AVX-512, AMX (ke/xstate.c)
     // CET user shadow stacks: the user SSP lives in IA32_PL3_SSP while a
     // thread runs (the processor saves it there on every entry to the
     // kernel and reloads it on the return). Two MSR accesses per switch
@@ -566,7 +566,7 @@ static void InitializeThreadCommon(KTHREAD *Thread, KPROCESS *Process, KPRIORITY
     KeInitializeTimer(&Thread->Timer);
     for (unsigned i = 0; i < ARRAY_SIZE(Thread->WaitBlock); i++)
         InitializeListHead(&Thread->WaitBlock[i].WaitListEntry);
-    KiFxInitialize(&Thread->FxState);
+    KiXStateInitializeThread(Thread);
     if (Name) {
         size_t n = strlen(Name);
         if (n >= sizeof(Thread->Name))
@@ -645,6 +645,7 @@ void KeDeleteThread(KTHREAD *Thread)
         if (Thread->StackLimit)
             MmDeleteKernelStack(Thread->InitialStack, KE_KERNEL_STACK_SIZE);
     }
+    KiXStateReleaseThread(Thread);
     if (!Thread->AutoDelete)
         ExFreePoolWithTag(Thread, 0);
 }

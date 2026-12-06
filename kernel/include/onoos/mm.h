@@ -219,6 +219,7 @@ NTSTATUS MmQueryProcessVmCounters(KPROCESS *Process, VM_COUNTERS_EX *Counters);
 // Starts the working-set manager thread and creates the Section type.
 void MmInitSystemPhase1(void);
 void MmRunSectionSelfTests(void);
+void MmRunLargePageSelfTests(void (*Check)(bool Ok, const char *What));
 
 // Page fault entry (from the trap handler). Returns STATUS_SUCCESS when the
 // fault is resolved, otherwise the exception code to raise.

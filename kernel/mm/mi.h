@@ -81,6 +81,10 @@ typedef struct MMVAD {
     // stack instructions may write. User mode can neither free nor
     // re-protect it.
     bool ShadowStack;
+    // MEM_LARGE_PAGES (largepage.c): private, committed, mapped at once with
+    // 2 MiB pages that stay resident (never trimmed or paged out). Freed as
+    // a whole only; no protection change, no decommit.
+    bool LargePages;
 } MMVAD;
 
 struct MM_ADDRESS_SPACE {
@@ -122,6 +126,13 @@ void MiInsertVad(MM_ADDRESS_SPACE *As, MMVAD *Vad);
 void MiRemoveVad(MM_ADDRESS_SPACE *As, MMVAD *Vad);
 // Unmaps [Start, End) of V and releases its pages. Caller holds As->Lock.
 void MiReleaseRange(KPROCESS *P, MMVAD *V, uint64_t Start, uint64_t End);
+// Large pages (largepage.c).
+#define MI_LARGE_PAGE_SIZE (2ULL << 20)
+NTSTATUS MiAllocateLargePages(KPROCESS *P, void **BaseAddress, size_t *RegionSize, uint32_t AllocationType,
+                              uint32_t Protect);
+void MiReleaseLargePages(KPROCESS *P, MMVAD *V);
+uint64_t MiGetLargePagePhysical(uint64_t Pml4Pa, uint64_t Va);
+void MiAddCommitted(MM_ADDRESS_SPACE *As, int64_t Pages);
 static inline void MiNoteResident(MM_ADDRESS_SPACE *As)
 {
     if (++As->ResidentPages > As->PeakResidentPages)

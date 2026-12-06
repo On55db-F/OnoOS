@@ -157,6 +157,10 @@ static void DispatchException(KTRAP_FRAME *Frame)
         }
     }
 
+    // #NM: a thread's first AMX instruction (IA32_XFD, ke/xstate.c).
+    if (Frame->Vector == 7 && Mode == UserMode && KiXStateDeviceNotAvailable())
+        return;
+
     if (Mode == UserMode && Frame->Vector != 2 && Frame->Vector != 8 && Frame->Vector != 18) {
         KeEnableInterrupts();
         if (Frame->Vector == 13 && KiEmulateUmip(Frame))
