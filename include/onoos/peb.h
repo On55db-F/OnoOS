@@ -27,7 +27,23 @@ typedef struct _ONOOS_PEB {
     void    *ProcessParameters;              // 0x20
     void    *SubSystemData;                  // 0x28
     void    *ProcessHeap;                    // 0x30
-    uint8_t  Reserved[0x1000 - 0x38];
+    uint8_t  Reserved0[0xB8 - 0x38];
+    uint32_t NumberOfProcessors;             // 0xB8
+    uint32_t NtGlobalFlag;                   // 0xBC
+    uint8_t  Reserved1[0x118 - 0xC0];
+    // NT version the process sees (include/onoos/ntversion.h). RtlGetVersion
+    // and GetVersionEx read these, so a compatibility layer can change what
+    // one process is told without touching the rest of the system.
+    uint32_t OSMajorVersion;                 // 0x118
+    uint32_t OSMinorVersion;                 // 0x11C
+    uint16_t OSBuildNumber;                  // 0x120
+    uint16_t OSCSDVersion;                   // 0x122
+    uint32_t OSPlatformId;                   // 0x124
+    uint32_t ImageSubsystem;                 // 0x128 PE optional header of the executable
+    uint32_t ImageSubsystemMajorVersion;     // 0x12C
+    uint32_t ImageSubsystemMinorVersion;     // 0x130
+    uint32_t Padding1;
+    uint8_t  Reserved2[0x1000 - 0x138];
 } ONOOS_PEB;
 
 typedef struct _ONOOS_TEB {
@@ -53,6 +69,12 @@ typedef struct _ONOOS_TEB {
 
 _Static_assert(__builtin_offsetof(ONOOS_PEB, ImageBaseAddress) == 0x10, "PEB layout");
 _Static_assert(__builtin_offsetof(ONOOS_PEB, ProcessParameters) == 0x20, "PEB layout");
+_Static_assert(__builtin_offsetof(ONOOS_PEB, NumberOfProcessors) == 0xB8, "PEB layout");
+_Static_assert(__builtin_offsetof(ONOOS_PEB, OSMajorVersion) == 0x118, "PEB layout");
+_Static_assert(__builtin_offsetof(ONOOS_PEB, OSBuildNumber) == 0x120, "PEB layout");
+_Static_assert(__builtin_offsetof(ONOOS_PEB, OSPlatformId) == 0x124, "PEB layout");
+_Static_assert(__builtin_offsetof(ONOOS_PEB, ImageSubsystemMinorVersion) == 0x130, "PEB layout");
+_Static_assert(sizeof(ONOOS_PEB) == 0x1000, "PEB size");
 _Static_assert(__builtin_offsetof(ONOOS_TEB, Self) == 0x30, "TEB layout");
 _Static_assert(__builtin_offsetof(ONOOS_TEB, UniqueProcess) == 0x40, "TEB layout");
 _Static_assert(__builtin_offsetof(ONOOS_TEB, ProcessEnvironmentBlock) == 0x60, "TEB layout");

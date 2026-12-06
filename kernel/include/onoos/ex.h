@@ -37,6 +37,12 @@ extern OBJECT_TYPE *ExSemaphoreObjectType;
 extern OBJECT_TYPE *ExTimerObjectType;
 void ExInitializeExecutiveObjects(void);
 
+// KUSER_SHARED_DATA contents (ex/shareddata.c): set up once in phase 1,
+// before the first user process; the clock updates the times every tick.
+void ExInitializeSharedUserData(bool SecureBoot);
+void ExUpdateSharedUserTime(uint64_t Tick);
+extern bool ExSecureBootEnabled;
+
 // Capture of user-mode OBJECT_ATTRIBUTES for system services (ex/obsvc.c):
 // the structure, its name, its security descriptor (as a counted kernel
 // descriptor, see se.h) and its security quality of service are copied into

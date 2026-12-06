@@ -93,7 +93,8 @@
     X(0x0055, NtAlpcImpersonateClientOfPort, 3) \
     X(0x0056, NtAlpcDisconnectPort, 2)         \
     X(0x0057, NtGetRandomBytes, 2)             \
-    X(0x0058, NtSecurePrompt, 3)
+    X(0x0058, NtSecurePrompt, 3)               \
+    X(0x0059, NtQuerySystemInformation, 4)
 
 #define ONOOS_SYSTEM_SERVICE_COUNT 0x70
 

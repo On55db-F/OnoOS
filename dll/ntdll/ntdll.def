@@ -23,6 +23,17 @@ EXPORTS
     NtCreateLogonSession
     NtCreateLowBoxToken
     NtSecurePrompt
+    NtQuerySystemInformation
+    ; NT 10.0 version and shared user data readers (rtlver.c, no system call)
+    NtGetTickCount
+    NtQueryPerformanceCounter
+    RtlGetVersion
+    RtlGetNtVersionNumbers
+    RtlVerifyVersionInfo
+    VerSetConditionMask
+    RtlQueryPerformanceCounter
+    RtlQueryPerformanceFrequency
+    RtlIsProcessorFeaturePresent
     NtAlpcCreatePort
     NtAlpcConnectPort
     NtAlpcAcceptConnectPort
@@ -89,12 +100,14 @@ EXPORTS
     ZwCreateEvent=NtCreateEvent
     ZwCreateLowBoxToken=NtCreateLowBoxToken
     ZwSecurePrompt=NtSecurePrompt
-    ZtAlpcCreatePort=NtAlpcCreatePort
-    ZtAlpcConnectPort=NtAlpcConnectPort
-    ZtAlpcAcceptConnectPort=NtAlpcAcceptConnectPort
-    ZtAlpcSendWaitReceivePort=NtAlpcSendWaitReceivePort
-    ZtAlpcImpersonateClientOfPort=NtAlpcImpersonateClientOfPort
-    ZtAlpcDisconnectPort=NtAlpcDisconnectPort
+    ZwQuerySystemInformation=NtQuerySystemInformation
+    ZwQueryPerformanceCounter=NtQueryPerformanceCounter
+    ZwAlpcCreatePort=NtAlpcCreatePort
+    ZwAlpcConnectPort=NtAlpcConnectPort
+    ZwAlpcAcceptConnectPort=NtAlpcAcceptConnectPort
+    ZwAlpcSendWaitReceivePort=NtAlpcSendWaitReceivePort
+    ZwAlpcImpersonateClientOfPort=NtAlpcImpersonateClientOfPort
+    ZwAlpcDisconnectPort=NtAlpcDisconnectPort
     ZwCreateFile=NtCreateFile
     ZwCreateSection=NtCreateSection
     ZwCreateLogonSession=NtCreateLogonSession

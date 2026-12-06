@@ -238,6 +238,10 @@ typedef struct {
 extern MI_COUNTERS MiCounters;
 #define MI_COUNT(Field, N) __atomic_add_fetch(&MiCounters.Field, (uint64_t)(N), __ATOMIC_RELAXED)
 
+// Shared user data page (userdata.c).
+NTSTATUS MiMapSharedUserData(KPROCESS *Process);
+bool MiIsSharedUserDataVad(const MMVAD *V);
+
 // Image helpers (image.c).
 #include <onoos/image.h>
 

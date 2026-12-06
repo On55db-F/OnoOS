@@ -46,6 +46,7 @@ add_executable(onokrnl
     mm/sectsvc.c
     mm/wsmgr.c
     mm/mmtest.c
+    mm/userdata.c
     ex/pool.c
     ex/worker.c
     ex/exobj.c
@@ -73,6 +74,8 @@ add_executable(onokrnl
     rtl/unicode.c
     ex/display.c
     ex/obsvc.c
+    ex/shareddata.c
+    ex/sysinfo.c
     ps/create.c
     ps/psmgr.c
     ps/sysfile.c

@@ -327,6 +327,7 @@ static void KiPhase1Initialize(LOADER_BLOCK *Lb)
     AlpcInitSystem();
     ExInitializeExecutiveObjects();
     MmInitSystemPhase1();   // section objects, working-set manager
+    ExInitializeSharedUserData(Lb->BootFlags & LB_BOOT_SECURE_BOOT);   // NT 10.0 KUSER_SHARED_DATA
 
     RunSelfTests();
 

@@ -23,7 +23,7 @@ For scale: [ReactOS](https://reactos.org), started in 1998 and with a long list 
 What this means for OnoOS:
 
 - **Full control and a clean licence model**, at the cost of a **much longer road to the first bootable image**. This is accepted.
-- **No legacy.** We start directly with x86-64, UEFI, and NT 6+ / Windows 10-11 interfaces as the target, instead of carrying 32-bit and NT 5.x code.
+- **No legacy.** We start directly with x86-64, UEFI, and the **NT 10.0** interface (the Windows 10 and 11 API level, reported as 10.0.26100) as the target, instead of carrying 32-bit, NT 5.x or NT 6.x code. See [docs/NT10.md](docs/NT10.md).
 - **64-bit only (decision, 2026-12-04).** OnoOS targets **x86-64 only**. There is no 32-bit kernel, no 32-bit build and no native 32-bit user mode. 32-bit and 16-bit Windows applications are **not supported and never will be** (decision of 2026-12-05, see [section 12](#12-out-of-scope-for-now)): the extra ABI and compatibility-mode paths are too much attack surface. Reasons: much less work, one clean ABI (the Microsoft x64 calling convention, 64-bit pointers everywhere), and hardware memory protection that is always available, because every x86-64 CPU OnoOS supports has the NX/XD (no-execute) bit.
 - **Each phase must end with something that boots and that we can measure.** No phase is "done" on paper.
 - **Small team, narrow focus.** One CPU architecture (x86-64), one firmware type (UEFI), and a short list of virtual and then real hardware.
@@ -49,7 +49,7 @@ What this means for OnoOS:
 | **1. First boot** | OnoOS's own UEFI loader starts the OnoOS kernel from a bootable ISO in a VM | The ISO boots in QEMU (OVMF) and the kernel reports over the serial port, checked by CI | 🟡 |
 | **2. Kernel core** | Executive basics and the first user-mode process | A native user-mode program runs on top of `ntdll`, checked by CI | 🟡 |
 | **3. Win32 base** | Win32 subsystem, console and first graphics | A defined list of console and simple GUI apps runs in a VM | ⬜ |
-| **4. Modern NT** | NT 6+ APIs, storage, file systems, security model | A defined list of "modern" apps (milestone M4) installs and runs | ⬜ |
+| **4. Modern NT** | NT 10.0 APIs, storage, file systems, security model | A defined list of "modern" apps (milestone M4) installs and runs | ⬜ |
 | **5. Apps and games** | DirectX via Vulkan, GPU drivers, modern runtimes | A defined list of games and office apps runs, with published frame rates | ⬜ |
 | **6. Real hardware** | Drivers (WDM/KMDF), power management, Wi-Fi, USB 3 | OnoOS runs as a daily driver on 3 reference machines | ⬜ |
 | **7. Product 1.0** | Shell, installer, updates, docs | Public 1.0 release | ⬜ |
@@ -137,7 +137,7 @@ Goal: an NT-style executive that can run a first user-mode process.
 - **Executive:** object manager and namespace, handles, process and thread manager, scheduler (SMP-ready design from the start), synchronisation objects, virtual memory manager, I/O manager with IRPs. Status (2026-12-04): ✅ multiprocessor support (application processors started from the MADT, per-processor KPCR/GDT/TSS, IPIs, TLB shootdown, affinity, CI boots with 1, 2 and 4 processors), ✅ kernel and user APCs, alertable waits, `NtQueueApcThread`/`NtContinue`, ✅ priority boosts, ✅ terminating other threads and processes; ⬜ device interrupts spread over processors, ⬜ per-processor ready queues, ⬜ thread suspension, ⬜ I/O completion queues.
 - **Memory manager:** Status (2026-12-04): ✅ per-process address spaces (VADs), demand-zero pages, guard pages and stack growth, ✅ section objects (shared memory, read-only file mappings read on demand, image sections cached per file so that every process shares the pages of `ntdll` and other DLLs), ✅ copy-on-write, ✅ working-set aging and trimming (shared pages, all-zero pages, file cache) and memory statistics (`ProcessVmCounters`), ✅ page file (`PAGEFILE.SYS`, transition pages, page-in on fault), ✅ writable file mappings written back in place and coherent with `NtReadFile`/`NtWriteFile`, ✅ user-mode file handles (`NtCreateFile`/`NtOpenFile`/`NtReadFile`/`NtWriteFile`) and file sections (`NtCreateSection` on a file, data and `SEC_IMAGE`); ⬜ creating and growing files, ⬜ commit limits, ⬜ ASLR. See [docs/KERNEL.md](docs/KERNEL.md).
 - **Security reference monitor:** Status (2026-12-04): ✅ SIDs, access tokens (user, groups, privileges, integrity level, default DACL), system token, security descriptors with inheritance, `SeAccessCheck` (DACLs, owner rights, `MAXIMUM_ALLOWED`, mandatory integrity) wired into object open, creation and handle duplication, namespace security, token and object-security system services, no auditing by design. Status (2026-12-05): ✅ thread impersonation (levels, `SeImpersonatePrivilege` rules, integrity and restriction limits), ✅ logon sessions and `NtCreateToken`, ✅ restricted, write-restricted and LUA tokens (`NtFilterToken`, two-pass access check), ✅ linked (elevated/limited) tokens, ✅ object ACEs and `NtAccessCheckByType(ResultList)`; ✅ impersonation scope guards (revoked on every path and at thread exit), linked tokens checked as subsets (no cycle, no leak, no climb from a restricted token), bounded non-recursive object type trees; ✅ minimal user-mode LSA (accounts, logon sessions via `NtCreateLogonSession`/`NtDeleteLogonSession`, user, administrator (UAC pair) and service tokens); ⬜ credential store, LSA as its own process. See [docs/SECURITY.md](docs/SECURITY.md).
-- **System calls:** the native system-call interface, designed for NT 6+ semantics, entered only through `SYSCALL`/`SYSRET` (no `int 2e` path, no 32-bit entry points).
+- **System calls:** the native system-call interface, designed for NT 10.0 semantics, entered only through `SYSCALL`/`SYSRET` (no `int 2e` path, no 32-bit entry points).
 - **Minimal drivers:** storage for the VM (AHCI or virtio), a first read-only file system, keyboard, serial. Status (2026-12-04): ✅ ACPI static tables (MADT, FADT, MCFG), ✅ PCI/PCIe enumeration, ✅ I/O manager skeleton (driver/device objects, synchronous IRPs, mounting), ✅ AHCI (SATA disks, ATAPI) and PCI IDE (PIO), ✅ MBR/GPT/El Torito partitions, ✅ read-only FAT12/16/32 with long names and the kernel file API, ✅ PS/2 keyboard (IRQ 1); ⬜ virtio, ⬜ asynchronous I/O, ⬜ object-manager namespace for devices.
 - **User mode:** PE32+ loader (64-bit images only; 32-bit images are refused with a clear error), `ntdll` with the native API, a native "init" process (in the spirit of `smss`). *Started (2026-12-04):* `SYSCALL` entry and generated service table, kernel image mapper on image sections (shared pages, relocations, dependent DLLs, W^X), `ntdll` start-up loader (imports, forwarders), first process `onoinit` checked by the CI boot test. See [docs/USERMODE.md](docs/USERMODE.md).
 - **Tests:** kernel unit tests and a user-mode native test suite run in QEMU by CI.
@@ -164,11 +164,11 @@ Goal: real Windows programs start, first in a console, then with a simple GUI.
 
 ## 8. Phase 4 — Modern NT
 
-Goal: the kernel and user mode expose enough of NT 6+ (Vista to Windows 11) for modern applications to install and run.
+Goal: the kernel and user mode expose enough of NT 10.0 (the Windows 10 and Windows 11 API level; older NT 6.x behaviour only where NT 10.0 itself keeps it) for modern applications to install and run.
 
 - **Boot and disks:** GPT, installer-friendly disk layout.
-- **Kernel/executive:** SMP stability, memory manager features, the NT 6+ system calls and kernel objects that modern software relies on.
-- **User mode:** `kernelbase` / API sets, NT 6+ Win32 APIs, modern loader features, Unicode and locale updates.
+- **Kernel/executive:** SMP stability, memory manager features, the NT 10.0 system calls and kernel objects that modern software relies on. Status (2026-12-05): ✅ NT 10.0 version reporting (PEB, `RtlGetVersion`, `RtlVerifyVersionInfo`), ✅ `KUSER_SHARED_DATA` (read-only, tick count and performance counter without a system call), ✅ `NtQuerySystemInformation` (basic, processor, time of day, debugger, code integrity, Secure Boot); ⬜ the other information classes, ⬜ API set schema.
+- **User mode:** `kernelbase` / API sets, NT 10.0 Win32 APIs, modern loader features, Unicode and locale updates.
 - **Storage and file systems:** NVMe/AHCI, NTFS read-write as a first-class file system (written from the public on-disk format documentation).
 - **Security model:** enough of tokens, ACLs and integrity levels for installers and modern apps (the core exists since Phase 2, with impersonation, restricted and linked tokens: see [docs/SECURITY.md](docs/SECURITY.md); and a minimal logon service; still needed: a credential store and UAC prompts on top of linked tokens).
 
@@ -279,6 +279,7 @@ Every question that was open now has an answer. ✅ rows are decided; 🟡 rows 
 
 | Question | Decision or recommendation | Why | Status |
 | --- | --- | --- | --- |
+| NT version | NT 10.0 only, reported as 10.0.26100 (Windows 11 24H2 SDK API level); no NT 6.x target (2026-12-05) | Recent apps, games and runtimes check for 10.0 and a minimum build; one modern ABI (`KUSER_SHARED_DATA`, PEB, version APIs) instead of several | ✅ |
 | CPU architecture | x86-64 only; no 32-bit or 16-bit applications, ever (2026-12-05) | Less work, one clean ABI, NX/XD always available, no second ABI to attack | ✅ |
 | TPM | Not supported | User privacy: opaque chip, remote attestation; passphrase + ML-KEM recovery key instead | ✅ |
 | Secure Boot | Mandatory for release images; OnoOS's own db key, not Microsoft's third-party CA; hybrid Ed25519 + ML-DSA-65 after the firmware | A verified chain from firmware to the last driver, controlled by OnoOS and the user | ✅ |

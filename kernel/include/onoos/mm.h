@@ -74,6 +74,10 @@ uint64_t MmGetPhysicalAddress(const void *Va);
 
 // Process address spaces.
 NTSTATUS MmCreateProcessAddressSpace(KPROCESS *Process);
+// KUSER_SHARED_DATA (mm/userdata.c): creates the page and returns its
+// writable kernel alias; every address space created afterwards maps it
+// read-only at MM_SHARED_USER_DATA_VA.
+void *MmInitializeSharedUserData(void);
 void MmDeleteProcessAddressSpace(KPROCESS *Process);   // the process must not be active
 uint64_t MmGetKernelDirectoryTableBase(void);
 
@@ -116,6 +120,8 @@ typedef struct {
     uint32_t EntryPointRva;
     uint16_t Characteristics;       // PE_FILE_*
     uint16_t Subsystem;
+    uint16_t SubsystemMajorVersion;  // PE optional header (PEB ImageSubsystem*Version)
+    uint16_t SubsystemMinorVersion;
 } MM_IMAGE_INFORMATION;
 
 // Creates a section object (not inserted in a handle table: pass it to

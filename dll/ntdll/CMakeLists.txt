@@ -12,6 +12,7 @@ add_executable(ntdll
     rtlsec.c
     rtlpriv.c
     rtlappc.c
+    rtlver.c
     ${CMAKE_SOURCE_DIR}/lib/crypto/sha2.c
     print.c
 )

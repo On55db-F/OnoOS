@@ -422,6 +422,13 @@ NTSTATUS MmCreateProcessAddressSpace(KPROCESS *Process)
     KeAcquireSpinLock(&MiAddressSpaceListLock, &Old);
     InsertTailList(&MiAddressSpaceList, &As->Link);
     KeReleaseSpinLock(&MiAddressSpaceListLock, Old);
+
+    // KUSER_SHARED_DATA first, so that nothing else can take its address.
+    NTSTATUS Status = MiMapSharedUserData(Process);
+    if (!NT_SUCCESS(Status)) {
+        MmDeleteProcessAddressSpace(Process);
+        return Status;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -717,8 +724,10 @@ NTSTATUS MmProtectVirtualMemory(KPROCESS *Process, void **BaseAddress, size_t *R
         goto Out;
     }
     uint32_t Stored = NewProtect;
-    if (V->ShadowStack) {
-        Status = STATUS_INVALID_PAGE_PROTECTION;   // a writable shadow stack would defeat it
+    if (V->ShadowStack || MiIsSharedUserDataVad(V)) {
+        // A writable shadow stack would defeat it; the shared user data
+        // page stays read-only (userdata.c).
+        Status = STATUS_INVALID_PAGE_PROTECTION;
         goto Out;
     }
     if (V->Type == MEM_PRIVATE) {

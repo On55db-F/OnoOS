@@ -24,6 +24,7 @@
 #include <onoos/ob.h>
 #include <onoos/se.h>
 #include <onoos/sb.h>
+#include <onoos/ntversion.h>
 
 #define PS_MIN_STACK        (64ULL << 10)
 #define PS_MAX_STACK        (256ULL << 20)
@@ -46,6 +47,7 @@ typedef struct {
     uint64_t StackReserve;
     uint64_t StackCommit;
     bool CetCompatible;             // the executable was linked with /CETCOMPAT
+    uint16_t Subsystem, SubsystemMajor, SubsystemMinor;   // of the executable
 } PSP_BUILD;
 
 // "kernel32" -> "KERNEL32.DLL"; "onoinit.exe" -> "ONOINIT.EXE".
@@ -147,6 +149,17 @@ static NTSTATUS LoadModule(PSP_BUILD *B, const char *RawName, bool IsExecutable)
         ObDereferenceObject(Section);
         return STATUS_INVALID_IMAGE_FORMAT;
     }
+    // NT 10.0 (include/onoos/ntversion.h): an executable that asks for a
+    // newer subsystem version than the system's is refused, as NT does.
+    if (IsExecutable && (ImageInfo.SubsystemMajorVersion > ONOOS_NT_MAX_SUBSYSTEM_MAJOR ||
+                         (ImageInfo.SubsystemMajorVersion == ONOOS_NT_MAX_SUBSYSTEM_MAJOR &&
+                          ImageInfo.SubsystemMinorVersion > ONOOS_NT_MAX_SUBSYSTEM_MINOR))) {
+        KdPrint("ps: %s: needs subsystem version %u.%u, OnoOS is NT %u.%u\n", Name,
+                ImageInfo.SubsystemMajorVersion, ImageInfo.SubsystemMinorVersion, ONOOS_NT_MAJOR_VERSION,
+                ONOOS_NT_MINOR_VERSION);
+        ObDereferenceObject(Section);
+        return STATUS_INVALID_IMAGE_FORMAT;
+    }
 
     // A kernel view of the image to read its imports and exports.
     void *View;
@@ -208,6 +221,9 @@ static NTSTATUS LoadModule(PSP_BUILD *B, const char *RawName, bool IsExecutable)
         B->StackReserve = ImageInfo.StackReserve;
         B->StackCommit = ImageInfo.StackCommit;
         B->CetCompatible = MiImageIsCetCompatible(Image, Size);
+        B->Subsystem = ImageInfo.Subsystem;
+        B->SubsystemMajor = ImageInfo.SubsystemMajorVersion;
+        B->SubsystemMinor = ImageInfo.SubsystemMinorVersion;
     }
 
     ONOOS_START_MODULE *M = &B->Info.Modules[B->Info.ModuleCount++];
@@ -299,6 +315,15 @@ static NTSTATUS BuildProcess(PSP_BUILD *B, const char *ImageName, ETHREAD *Threa
     static ONOOS_TEB KTeb;
     memset(&KPeb, 0, sizeof(KPeb));
     KPeb.ImageBaseAddress = Process->SectionBaseAddress;
+    KPeb.NumberOfProcessors = KeNumberProcessors;
+    KPeb.OSMajorVersion = ONOOS_NT_MAJOR_VERSION;
+    KPeb.OSMinorVersion = ONOOS_NT_MINOR_VERSION;
+    KPeb.OSBuildNumber = (uint16_t)ONOOS_NT_BUILD_NUMBER;
+    KPeb.OSCSDVersion = ONOOS_NT_CSD_VERSION;
+    KPeb.OSPlatformId = VER_PLATFORM_WIN32_NT;
+    KPeb.ImageSubsystem = B->Subsystem;
+    KPeb.ImageSubsystemMajorVersion = B->SubsystemMajor;
+    KPeb.ImageSubsystemMinorVersion = B->SubsystemMinor;
     memset(&KTeb, 0, sizeof(KTeb));
     KTeb.StackBase = (void *)StackTop;
     KTeb.StackLimit = (void *)(StackTop - Commit);   // lowest committed address

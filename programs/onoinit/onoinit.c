@@ -1201,6 +1201,8 @@ NTSTATUS NtProcessStartup(ONOOS_PEB *Peb)
     }
     if (!CheckVirtualMemory())
         return STATUS_UNSUCCESSFUL;
+    if (!CheckNt10())
+        return STATUS_UNSUCCESSFUL;
 
     if (!CheckSecurity())
         return STATUS_UNSUCCESSFUL;

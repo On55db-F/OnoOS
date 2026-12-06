@@ -10,6 +10,7 @@
 #include <onoos/ke.h>
 #include <onoos/hal.h>
 #include <onoos/amd64.h>
+#include <onoos/ex.h>
 
 volatile uint64_t KeTickCount;
 volatile uint64_t KiNextTimerDue = ~0ULL;   // interrupt time of the first timer
@@ -83,6 +84,7 @@ void KiClockInterrupt(KTRAP_FRAME *Frame)
 
     if (Pcr->Number == 0) {
         uint64_t Tick = __atomic_add_fetch(&KeTickCount, 1, __ATOMIC_RELAXED);
+        ExUpdateSharedUserTime(Tick);   // KUSER_SHARED_DATA times (GetTickCount without a system call)
         if (Tick * KE_100NS_PER_TICK >= KiNextTimerDue) {
             Pcr->TimerExpiryPending = true;
             Request = true;

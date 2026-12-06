@@ -38,7 +38,7 @@ Reading ReactOS source code and transcribing it, even with renamed variables or 
 ### Priorities
 
 - x86-64 only, UEFI only (see [Target platform](#target-platform))
-- NT 6+ / Windows 10-11 APIs as the target, not NT 5.x
+- NT 10.0 (Windows 10/11 API level, 10.0.26100) as the target, not NT 5.x or NT 6.x: see [NT10.md](NT10.md)
 - Performance and low resource usage
 - Privacy (no telemetry component at all)
 - Testability: every component comes with tests that can run in CI

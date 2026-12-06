@@ -942,6 +942,8 @@ NTSTATUS MmCreateImageSection(const char *Path, FILE_OBJECT *File, const void *M
         .EntryPointRva = Opt->AddressOfEntryPoint,
         .Characteristics = Nt->FileHeader.Characteristics,
         .Subsystem = Opt->Subsystem,
+        .SubsystemMajorVersion = Opt->MajorSubsystemVersion,
+        .SubsystemMinorVersion = Opt->MinorSubsystemVersion,
     };
     memcpy(Seg->Name, Key, sizeof(Seg->Name));
     const char *Short = Key;
@@ -1126,9 +1128,9 @@ NTSTATUS MmUnmapViewOfSection(KPROCESS *Process, void *BaseAddress)
     KIRQL Old;
     KeAcquireSpinLock(&As->Lock, &Old);
     MMVAD *V = MiFindVad(As, (uint64_t)BaseAddress);
-    if (!V || V->Type == MEM_PRIVATE) {
+    if (!V || V->Type == MEM_PRIVATE || MiIsSharedUserDataVad(V)) {
         KeReleaseSpinLock(&As->Lock, Old);
-        return STATUS_NOT_MAPPED_VIEW;
+        return STATUS_NOT_MAPPED_VIEW;   // the shared user data page stays (userdata.c)
     }
     MiReleaseRange(P, V, V->Start, V->End);
     MiRemoveVad(As, V);

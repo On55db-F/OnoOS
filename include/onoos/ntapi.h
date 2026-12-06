@@ -13,6 +13,8 @@
 #include <onoos/peb.h>
 #include <onoos/ntseapi.h>
 #include <onoos/context.h>
+#include <onoos/ntsysinfo.h>
+#include <onoos/ntversion.h>
 
 #ifdef ONOOS_BUILDING_NTDLL
 #define NTSYSAPI
@@ -160,6 +162,20 @@ NTSYSAPI NTSTATUS NtDeleteLogonSession(const LUID *LogonId);
 
 // Random bytes from the kernel's generator (at most 4096 per call).
 NTSYSAPI NTSTATUS NtGetRandomBytes(void *Buffer, ULONG Length);
+NTSYSAPI NTSTATUS NtQuerySystemInformation(ULONG SystemInformationClass, void *SystemInformation, ULONG Length,
+                                           ULONG *ReturnLength);
+
+// NT 10.0 version and KUSER_SHARED_DATA readers (ntdll, no system call).
+NTSYSAPI ULONG NtGetTickCount(void);
+NTSYSAPI NTSTATUS NtQueryPerformanceCounter(LARGE_INTEGER *PerformanceCounter, LARGE_INTEGER *PerformanceFrequency);
+NTSYSAPI BOOLEAN RtlQueryPerformanceCounter(LARGE_INTEGER *PerformanceCounter);
+NTSYSAPI BOOLEAN RtlQueryPerformanceFrequency(LARGE_INTEGER *PerformanceFrequency);
+NTSYSAPI BOOLEAN RtlIsProcessorFeaturePresent(ULONG ProcessorFeature);
+NTSYSAPI NTSTATUS RtlGetVersion(RTL_OSVERSIONINFOW *VersionInformation);
+NTSYSAPI void RtlGetNtVersionNumbers(ULONG *MajorVersion, ULONG *MinorVersion, ULONG *BuildNumber);
+NTSYSAPI NTSTATUS RtlVerifyVersionInfo(RTL_OSVERSIONINFOEXW *VersionInformation, ULONG TypeMask,
+                                       uint64_t ConditionMask);
+NTSYSAPI uint64_t VerSetConditionMask(uint64_t ConditionMask, ULONG TypeMask, uint8_t Condition);
 
 // Asks the person at the console about Request, still pending on
 // PortHandle (ntseapi.h ONO_SECURE_PROMPT). SeTcbPrivilege only.
