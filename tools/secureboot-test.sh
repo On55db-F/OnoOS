@@ -80,6 +80,7 @@ for entry in "${cases[@]}"; do
     iso="$work/$name.iso"
     "$here/mkiso.sh" --shim "$s" --loader "$l" --kernel "$BUILD/kernel/ONOKRNL.EXE" \
         --system-file "$BUILD/dll/ntdll/NTDLL.DLL" --system-file "$BUILD/programs/onoinit/ONOINIT.EXE" \
+        --system-file "$BUILD/programs/onolsa/ONOLSA.EXE" \
         --warning "$here/iso/WARNING.txt" --version test --work "$work/iso-$name" --output "$iso" >/dev/null 2>&1
     cp "$work/vars-enrolled.fd" "$work/vars-$name.fd"
     log="$work/$name.log"
